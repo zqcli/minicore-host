@@ -285,7 +285,6 @@ impl SessionController {
     fn check_compact_admissible(&self, state: &SessionState, rev: u64) -> Result<(), Fault> {
         Self::open(state)?;
         self.access.ensure_execution_owned()?;
-        Self::check_team_admission(state)?;
         if state.lifecycle.host_draining || !state.agent_enabled.load(Ordering::SeqCst) {
             return Err(err(
                 FaultKind::AgentLifecycleUnavailable,
@@ -535,7 +534,7 @@ impl SessionController {
                             .fail_compaction(&binding, failure("compaction worker panicked"))
                             .await;
                     }
-                    owner.handoff_delegation_owned();
+                    owner.notify_idle_owned();
                     if wake_after {
                         owner.wake();
                     }

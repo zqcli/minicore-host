@@ -211,7 +211,7 @@ fn full_config(main_endpoint: &str, child_endpoint: Option<&str>) -> HostConfig 
         listen: None,
         access_key_env: Some("TASK053_REMOTE_KEY".into()),
     };
-    config.max_active_team_members = NonZeroUsize::new(1).unwrap();
+    config.max_active_delegations = NonZeroUsize::new(1).unwrap();
     config
 }
 
@@ -260,6 +260,7 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
     logging.level = tracing::Level::DEBUG;
     logging.output = Output::File(log_path.clone());
     let (dispatch, guard) = minicore_host_runtime::diagnostics::prepare(logging).unwrap();
+    let (dispatch, emissions) = observe_diagnostics(dispatch, log_path.clone());
     let default_guard = tracing::dispatcher::set_default(&dispatch);
 
     let (data_dir, config_dir, workspace, bad_agent_id, main_ref, forked_ref) = async {
@@ -280,7 +281,7 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
                 "agent",
                 json!({
                     "action": "create",
-                    "member": "worker-alpha",
+                    "alias": "worker-alpha",
                     "model": "diagnostic/child",
                     "text": BODY
                 }),
@@ -291,7 +292,7 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
                 "agent",
                 json!({
                     "action": "create",
-                    "member": "worker-beta",
+                    "alias": "worker-beta",
                     "model": "diagnostic/child",
                     "text": BODY
                 }),
@@ -553,7 +554,15 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
             .unwrap()
             .unwrap()
             .forget();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout(
+            WAIT,
+            emissions.wait_for(|rows| {
+                rows.iter()
+                    .any(|row| row["event"] == "delegation.wait_started")
+            }),
+        )
+        .await
+        .expect("wait must capture the active delegation before settlement");
         child_gate.add_permits(1);
         let turn2_done = latest_result(&main_session, prior).await;
         assert_eq!(
@@ -872,7 +881,7 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
     assert_eq!(del_cap.len(), 1);
     assert_eq!(del_cap[0]["level"], "WARN");
     assert_eq!(del_cap[0]["attributes"]["delegation_name"], "worker-beta");
-    assert_eq!(del_cap[0]["attributes"]["max_members"], 1);
+    assert_eq!(del_cap[0]["attributes"]["max_active_delegations"], 1);
 
     let wait_started = by_event("delegation.wait_started");
     assert_eq!(wait_started.len(), 1);
@@ -882,7 +891,7 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
     assert_eq!(wait_finished[0]["level"], "DEBUG");
     assert!(matches!(
         wait_finished[0]["attributes"]["wake_reason"].as_str(),
-        Some("all_settled" | "input_available")
+        Some("delegation_settled" | "input_available")
     ));
 
     let del_settled = by_event("delegation.settled");

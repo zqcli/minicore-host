@@ -109,6 +109,11 @@ impl SessionController {
                 "Turn is not held by this Session",
             ));
         }
+        if policy.is_some() {
+            for state in &mut initial {
+                state.strip_automation_delegations();
+            }
+        }
         Ok((initial, watermarks))
     }
 
@@ -215,7 +220,7 @@ impl SessionController {
                 pending_reconcile_operation_id: state.pending_reconcile_op.clone(),
                 binding_revision: state.binding.binding_revision,
                 external_continuity: state.external.current().clone(),
-                delegation: state.team.projected_delegation(),
+                delegation: Self::projected_delegation(state),
                 owned_work: Self::owned_work(state),
                 end_reason: state.lifecycle.end_reason.clone(),
                 mode: state.info.mode,
@@ -289,7 +294,6 @@ impl SessionController {
             Ok(SessionSubscription {
                 owner: Arc::downgrade(self),
                 snapshots: self.snapshots.subscribe(),
-                revocation: caller.revocation(),
                 access: Arc::clone(&self.access),
                 caller: caller.clone(),
             })
@@ -466,7 +470,6 @@ pub(in crate::session) fn turn_tool(
 pub struct SessionSubscription {
     owner: Weak<SessionController>,
     snapshots: watch::Receiver<SessionSnapshot>,
-    revocation: watch::Receiver<bool>,
     access: Arc<ConnectionRegistry>,
     caller: CallerContext,
 }
@@ -483,7 +486,7 @@ impl SessionSubscription {
     pub async fn changed(&mut self) -> Result<(), Fault> {
         self.snapshot()?;
         tokio::select! {
-            _ = self.revocation.changed() => Err(err(FaultKind::HostAccessInvalid, "subscription connection is no longer valid")),
+            _ = transcript::read::read_revoked(&self.caller) => Err(err(FaultKind::HostAccessInvalid, "subscription connection is no longer valid")),
             changed = self.snapshots.changed() => { changed.map_err(|_| err(FaultKind::SessionLifecycleClosed, "state subscription owner has ended"))?; self.snapshot().map(|_| ()) }
         }
     }

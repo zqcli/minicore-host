@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.26.13` · **Updated**: `2026-12-25`
+> - **Baseline**: `0.27.0` · **Updated**: `2026-12-29`
 > - **Update when**: Changing `host.json`/`extensions.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -29,7 +29,7 @@ separate data root.
 
 | Path | Meaning | Reader and owner |
 | --- | --- | --- |
-| `host.json` | Host name, shared instructions, providers, models, `default_model`, team limit, tools, workspace roots, network and logging | `host-core` `config` loader; Host applies values |
+| `host.json` | Host name, shared instructions, providers, models, `default_model`, delegation limits, tools, workspace roots, network and logging | `host-core` `config` loader; Host applies values |
 | `extensions.json` | Optional package declarations keyed by ID | Host reads `enabled`, `depends_on` and `backend`; frontends own `ui` |
 | `agents/*.json` | One declared Agent per file | Loader resolves references; Host and Agent owners apply values |
 | `roles/*.json` | One reusable Role per file | Loader expands the selected Role into each native Agent configuration |
@@ -279,7 +279,8 @@ one provider while keeping unique MiniCore selection `name` aliases:
 {
   "name": "Local Host",
   "default_model": "provider/chat",
-  "max_active_team_members": 12,
+  "max_active_delegations": 12,
+  "max_delegation_depth": 4,
   "model_retries": 1,
   "providers": {
     "gateway": {
@@ -316,7 +317,8 @@ one provider while keeping unique MiniCore selection `name` aliases:
 | Field | Use |
 | --- | --- |
 | `default_model` | Optional fallback model alias; must match a `models[].name` entry. |
-| `max_active_team_members` | Positive cap per root delegation scope (default `12`), shared by the root and authorized Leads. Pending admissions and active members count, excluding the root; ordinary messages and settled retained Sessions do not. New admissions use the currently published value, and lower limits do not evict members or invalidate existing reservations. |
+| `max_active_delegations` | Positive Host-wide limit on simultaneous delegations (default `12`), shared across callers. Ordinary messages and idle Sessions do not consume slots. In 0.27.0 replace `max_active_team_members` in `host.json` with this key. |
+| `max_delegation_depth` | Positive maximum delegation chain depth (default `4`). |
 | `default_network` | Optional Host-wide default outbound network name (`"direct"` or a key in `network`); defaults to `"direct"`. |
 | `providers.<key>.baseurl` | Upstream API root including prefixes like `/v1` (no method suffix). HTTPS, or HTTP on numeric loopback only. |
 | `providers.<key>.api` | `chat_completions`, `responses`, a tagged extension model object (above), or an external driver ID matching the Agent's `source`. Host appends `/chat/completions` or `/responses` for HTTP LLM APIs. |
@@ -344,8 +346,7 @@ Address a Session with `target: {session_id}`. Use `session.rebind.preview`
 to inspect the target Agent, model compatibility, tools, approval changes,
 history coverage and backend disclosure. Omitted overrides preserve the
 Session's model and workspace. If the model is incompatible, explicitly choose
-a replacement and preview again. Retire an active team with `team.retire_scope`
-only when intended. Confirm with `session.rebind` using the preview revisions.
+a replacement and preview again. Confirm with `session.rebind` using the preview revisions.
 Refresh on conflict; use `session.reconcile` for an uncertain publication.
 
 For a send tied to an observed binding, pass `binding: {mode: "revision",
@@ -574,14 +575,10 @@ Ordinary native requests assemble the System prefix in this order:
    Host never automatically reads the workspace root `AGENTS.md`. Top-level and
    delegated Agents read the rules applicable to the actual project and task.
 4. **Collaboration** (with the built-in `agent` tool, omitted from summaries).
-   `<session_context>` includes Host, Agent and Session IDs. Top-level Sessions
-   and delegates with `allow_delegation: true` also receive `available_models`
-   and `available_agents`. Delegates get `delegation` and any nonblank
-   `prompts.subagent` protocol.
-
-Use `agent(action: "inspect", target: "team")` for live members, capacity and
-catalogs. [team/schema.rs](../crates/host-core/src/team/schema.rs) defines the
-`agent` actions and arguments.
+   `<session_context>` contains stable Host, Agent and Session IDs. Native and
+   external ACP (AGY) Turns receive dynamic delegation facts in `Input context`.
+   Changes appear at the prompt tail in `<delegations>`, keeping the static
+   prefix reusable across Turns.
 
 New Sessions use the latest prompts after an applied `host.reload` or restart.
 Explicit `session.update` or `session.rebind` prompt changes apply next Turn.
@@ -590,6 +587,33 @@ or automatic compaction refreshes Host instructions, inherited Role and Agent
 instructions, and collaboration catalogs. Explicit Session overrides for Role
 and `instructions` survive independently, even after restart and compaction.
 Manual compaction also refreshes the prefix when no summary is needed (`Unchanged`).
+
+### Cross-Session collaboration
+
+Treat a 100-bit `session_id` as a transferable capability. Sessions on one
+Host share a local trust domain, not a multi-tenant sandbox. The same address
+works across Agents, creation origins (`user`, `agent`, `automation`) and
+storage modes. A persistent Session keeps its ID after restart; memory
+Sessions and live delegations do not survive restart. Optional aliases are
+local to the caller and never change the target title or `MessageSource.member`.
+Relative addresses include `self`, `parent` and `children` where applicable.
+
+```jsonl
+{"action":"create","alias":"reviewer"}
+{"action":"delegate","target":"reviewer","text":"Review the staged diff."}
+{"action":"wait"}
+{"action":"inspect","target":"overview"}
+```
+
+Pass `text` to `create` to reserve the first Turn for the task. Omit it for
+an idle Session. `delegate` keeps the target's Agent profile; optional `model`
+and `reasoning` apply only to the delegated native Turn. ACP targets reject
+these overrides. Use `send` for ordinary messages without a completion
+notification. `inspect` defaults to your collaboration overview; reading
+another Session's history requires approval in `ask` mode. `control(cancel)`
+only targets an active delegation you issued. `control(close)` can close a
+memory Session or a persistent Session you created. Check `execution` and
+`delivery` separately via `session.delegations` after `session.delegate`.
 
 ## Explicit reload
 
@@ -656,7 +680,7 @@ Host rejects invalid indexes without changing the file.
 
 The production Host enforces `execution.approval` with two modes:
 
-| Value | Read-only tools | Mutating tools |
+| Value | Exempt calls | Calls subject to approval |
 | --- | --- | --- |
 | `ask` (default) | Execute | Wait for one approval per invocation |
 | `auto` | Execute | Execute without asking |
@@ -668,11 +692,23 @@ follows whole-field replacement on Session updates and freezes per public Turn.
 
 ### Tool classification
 
-- **Read-only built-ins**: `read`, `find_history`, `agent(inspect)` and `agent(wait)`.
-- **Mutating built-ins**: `write`, `edit`, `apply_patch`, `bash` (always mutating regardless of
-  command text), and `agent(create | send | control)`.
+- **Exempt built-ins**: `read` and `find_history`.
+- **Mutating built-ins**: `write`, `edit`, `apply_patch` and `bash` (always
+  mutating regardless of command text).
 - **External statically registered tools**: conservatively classified as
   mutating even if named `read` or `agent`.
+
+The built-in `agent` tool checks the action and target on each call:
+
+| Action | Approval in `ask` mode |
+| --- | --- |
+| `inspect` with no target, `overview` or `self`; `wait` | Exempt |
+| Cross-Session `inspect` by `parent`, alias or `session_id` | Medium risk |
+| `create`, `delegate`, `send`, `control(cancel)` | Medium risk |
+| `control(close)` | High risk |
+
+When `delegate` overrides the model for one Turn, the approval prompt warns
+that the selected model provider may receive the target Session's history.
 
 This policy controls trusted compiled tools and is not an OS sandbox.
 
@@ -729,7 +765,7 @@ collide at commit rather than during validation. Check `applied`, `failed` and
 
 ### Approval interaction flow
 
-When `ask` blocks a mutating call, Runtime evaluates synchronous `ToolPolicy`
+When `ask` requires approval, Runtime evaluates synchronous `ToolPolicy`
 and emits `interaction.requested` with `ApprovalRisk` (`low`, `medium`, or
 `high`) and records it in `session.state.pending_interactions`. Clients
 inspect `toolcall.get` for full arguments and answer via `interaction.answer`

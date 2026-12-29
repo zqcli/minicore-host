@@ -210,19 +210,31 @@ impl SessionController {
         if let Some(o) = result.info.outcome {
             s.runner.last_outcome = Some(o);
         }
-        {
-            let s = &mut *s;
-            if s.team.active_child.is_some() || s.team.retained_spec.is_some() {
-                s.team.record_turn_result(
-                    &result,
-                    s.transcript
-                        .records
-                        .as_deref()
-                        .map(Vec::as_slice)
-                        .unwrap_or_default(),
-                );
+        let settlement = active.delegation.map(|task| {
+            let records = s
+                .transcript
+                .records
+                .as_deref()
+                .and_then(|r| r.get(active.start_record..))
+                .unwrap_or_default();
+            let (response_text, partial_text) = delegation::extract_turn_texts(records, turn_id);
+            s.pending_settlements += 1;
+            crate::ExecutedSettlement {
+                task_message_id: task.task_message_id,
+                target: SessionRef {
+                    agent_id: s.binding.agent_id.clone(),
+                    session_id: self.id.clone(),
+                },
+                turn_id: turn_id.clone(),
+                outcome: result.info.outcome.expect("terminal outcome was claimed"),
+                response_text,
+                partial_text,
+                fault: result.info.fault.clone(),
+                cleanup_faults: result.info.cleanup_faults.clone(),
+                closed: s.lifecycle.lifecycle != SessionLifecycle::Open
+                    || s.lifecycle.host_stopping,
             }
-        }
+        });
         if let Some(obs) = s.live_output.turns.get_mut(turn_id) {
             obs.evict_finished();
         }
@@ -240,6 +252,13 @@ impl SessionController {
         diagnostic::emit(interaction_records);
         record.emit();
         diagnostic::emit(closed);
-        self.handoff_delegation_owned();
+        if let Some(payload) = settlement {
+            if let Ok(host) = self.access.host_owned() {
+                host.collaboration.settle_executed(payload);
+            }
+            self.complete_settlements(1);
+        } else {
+            self.notify_idle_owned();
+        }
     }
 }

@@ -1,12 +1,13 @@
 //! Cross-session usage query aggregation and rate computation.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use minicore_host_protocol::usage::{
     DailyUsageRow, KeyUsageRow, ModelUsageRow, SessionUsageRow, ToolUsageRow, UsageAmount,
     UsageMessageTotals, UsageQueryRequest, UsageQueryResult, UsageRangeKind, UsageRateTotals,
     UsageTokenTotals,
 };
+use minicore_host_protocol::{Fault, SessionId};
 
 use super::bucket::{CacheReadRatio, ModelRollupKey, ModelRollupStats, ReportedSum, UsageKind};
 use super::calendar::{compute_streaks, format_date, local_parts, month_abbr};
@@ -63,21 +64,60 @@ struct KeyAcc<'a> {
     last_used_ms: i64,
 }
 
+#[cfg(test)]
 pub(crate) fn aggregate_usage(
     sessions: &[(&SessionUsageEntry, Option<&SessionUsageLabels>)],
     request: &UsageQueryRequest,
     now_ms: i64,
 ) -> UsageQueryResult {
+    aggregate_usage_checked(sessions, request, now_ms, &BTreeMap::new()).unwrap()
+}
+
+pub(super) fn aggregate_usage_checked(
+    sessions: &[(&SessionUsageEntry, Option<&SessionUsageLabels>)],
+    request: &UsageQueryRequest,
+    now_ms: i64,
+    faults: &BTreeMap<SessionId, Fault>,
+) -> Result<UsageQueryResult, Fault> {
     let (today_days, today_y, today_m, today_d, now_hour) =
         local_parts(now_ms, request.tz_offset_minutes);
     let min_day = request.range.window_days().map(|d| today_days - (d - 1));
 
     let mut available_models = BTreeSet::new();
     let mut available_keys = BTreeSet::new();
-    for &(s, _) in sessions {
+    let creation_root = request
+        .root_session
+        .as_ref()
+        .filter(|_| request.session.is_none() && request.include_delegated);
+    // Build from the complete ledger before applying usage filters: a reclaimed
+    // Session or one without matching rollups can still link its descendants.
+    let mut children: HashMap<&SessionId, Vec<&SessionId>> = HashMap::new();
+    for &(s, live) in sessions {
+        if creation_root.is_some() {
+            let creator = live.map_or(&s.created_by_session_id, |l| &l.created_by_session_id);
+            let parent = live.map_or(&s.delegated_by, |l| &l.delegated_by);
+            let root = live.map_or(&s.delegation_root, |l| &l.delegation_root);
+            for id in creator
+                .iter()
+                .chain(parent.iter().chain(root).map(|r| &r.session_id))
+            {
+                children.entry(id).or_default().push(&s.session_id);
+            }
+        }
         for key in s.model_rollups.keys() {
             available_models.insert(key.model.clone());
             available_keys.insert(key.key_profile());
+        }
+    }
+
+    // Follow mixed legacy and creation edges at most once, even for cyclic data.
+    let mut descendants = HashSet::new();
+    let mut pending: Vec<_> = creation_root.into_iter().collect();
+    while let Some(id) = pending.pop() {
+        if descendants.insert(id)
+            && let Some(ids) = children.remove(id)
+        {
+            pending.extend(ids);
         }
     }
 
@@ -107,8 +147,12 @@ pub(crate) fn aggregate_usage(
             delegated_by.as_ref(),
             delegation_root.as_ref(),
             is_delegated,
-        ) {
+        ) && !descendants.contains(&s.session_id)
+        {
             continue;
+        }
+        if let Some(fault) = faults.get(&s.session_id) {
+            return Err(fault.clone());
         }
         let s_key = s.session_id.as_str();
         let (mut sess_matched_any, mut sess_reqs, mut sess_last_ms) = (false, 0u64, 0i64);
@@ -366,7 +410,7 @@ pub(crate) fn aggregate_usage(
         .collect();
     by_tool.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.name.cmp(&b.name)));
 
-    UsageQueryResult {
+    Ok(UsageQueryResult {
         tokens,
         rates,
         sessions_total: main_sessions.saturating_add(delegated_sessions),
@@ -393,7 +437,7 @@ pub(crate) fn aggregate_usage(
         available_keys: available_keys.into_iter().collect(),
         messages,
         by_tool,
-    }
+    })
 }
 
 #[derive(Default)]

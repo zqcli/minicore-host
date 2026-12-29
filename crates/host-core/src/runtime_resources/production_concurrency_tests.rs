@@ -7,7 +7,6 @@ use crate::*;
 use minicore_host_protocol::*;
 use minicore_host_provider::SecretApiKey;
 use serde_json::{Value, json};
-use std::collections::HashSet;
 use tokio::sync::{Semaphore, mpsc};
 
 mod support {
@@ -198,28 +197,23 @@ mod support {
         )
         .unwrap();
     }
-    pub(super) async fn settled(
+    pub(super) async fn completed(
         host: &Host,
         caller: &CallerContext,
         target: &SessionRef,
-        count: usize,
-    ) -> Vec<TurnOutcome> {
+        after: Option<&TurnId>,
+    ) -> TurnId {
         let mut states = host.session_states(caller, &target.into()).unwrap();
-        let mut seen = HashSet::new();
-        let mut outcomes = Vec::new();
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let snapshot = states.snapshot().unwrap();
                 if snapshot.data.status == SessionStatus::Idle
                     && snapshot.data.active_turn_id.is_none()
-                    && let Some(last) = &snapshot.data.last_result
-                    && seen.insert(last.turn_id.clone())
-                    && let Some(outcome) = snapshot.data.last_outcome
+                    && let Some(last) = snapshot.data.last_result
+                    && after != Some(&last.turn_id)
                 {
-                    outcomes.push(outcome);
-                    if outcomes.len() == count {
-                        return outcomes;
-                    }
+                    assert_eq!(snapshot.data.last_outcome, Some(TurnOutcome::Completed));
+                    return last.turn_id;
                 }
                 states.changed().await.unwrap();
             }
@@ -230,12 +224,52 @@ mod support {
 }
 use support::*;
 
+fn delegate(host: &Host, caller: &CallerContext, target: &SessionRef) -> MessageId {
+    host.session_delegate(
+        caller,
+        SessionDelegateRequest {
+            target: target.into(),
+            binding: BindingExpectation::Current {},
+            operation_id: OperationId::new().unwrap(),
+            text: "delegated request".into(),
+            message_id: None,
+            model: None,
+            reasoning: None,
+        },
+    )
+    .unwrap()
+    .result
+    .task_message_id
+}
+
+fn assert_static_context(prompt: &str, target: &SessionRef) {
+    assert!(prompt.contains("<subagent_protocol>"), "{prompt}");
+    assert!(!prompt.contains("<delegations>"), "{prompt}");
+    let context = prompt
+        .split_once("<session_context>\n")
+        .unwrap()
+        .1
+        .split_once("\n</session_context>")
+        .unwrap()
+        .0;
+    let payload: Value = serde_json::from_str(context).unwrap();
+    assert_eq!(payload.as_object().unwrap().len(), 5, "{payload}");
+    assert!(payload["host_id"].is_string());
+    assert_eq!(payload["agent_id"], json!(target.agent_id));
+    assert_eq!(payload["session_id"], json!(target.session_id));
+    assert_eq!(payload["available_models"], json!(["custom/provider/chat"]));
+    assert!(payload["available_agents"].is_array());
+}
+
 #[tokio::test]
-async fn peer_work_preserves_scope_and_detach_clears_delegation_prompts() {
-    use crate::runtime_resources::prompt::PrefixConfigKey;
-    use minicore_host_runtime::model::ModelMessage;
+async fn delegated_and_independent_turns_share_the_pinned_native_prefix() {
     let dir = tempfile::tempdir().unwrap();
-    let mut server = Server::start(vec![(answer("independent"), None)]).await;
+    let gate = Arc::new(Semaphore::new(0));
+    let mut server = Server::start(vec![
+        (answer("delegated"), Some(gate.clone())),
+        (answer("independent"), None),
+    ])
+    .await;
     let builder = HostResourceBuilder::builtins().unwrap();
     let mut cfg = config(&server.endpoint);
     cfg.tools = selection(&["agent"]);
@@ -246,8 +280,7 @@ async fn peer_work_preserves_scope_and_detach_clears_delegation_prompts() {
     .unwrap();
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    let root = create(&host, &caller, selection(&["agent"]), None).await;
-    let child = create_mode(
+    let target = create_mode(
         &host,
         &caller,
         selection(&["agent"]),
@@ -256,115 +289,44 @@ async fn peer_work_preserves_scope_and_detach_clears_delegation_prompts() {
         AgentSource::Native,
     )
     .await;
-    builder
-        .scopes
-        .install_idle_member(root.clone(), child.clone(), false);
-    let target = SessionTarget::from(&child);
-    let control = || SessionControlRequest {
-        target: target.clone(),
-        binding: BindingExpectation::Current {},
-        operation_id: OperationId::new().unwrap(),
+    let task_id = delegate(&host, &caller, &target);
+    let prefix = |body: Value| {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take_while(|message| message["role"] == "system")
+            .map(|message| message["content"].as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n\n")
     };
-    let retire = || TeamRetireScopeRequest {
-        target: (&root).into(),
-        binding: BindingExpectation::Current {},
-        operation_id: OperationId::new().unwrap(),
-        drain_handoffs: false,
-    };
-    host.session_pause(&caller, control()).unwrap();
-    send(&host, &caller, &child, "queued peer work");
-    let err = host.team_retire_scope(&caller, retire()).await.unwrap_err();
-    assert_eq!(err.kind(), Some(FaultKind::SessionTeamScopeActive));
-    assert_eq!(
-        builder.scopes.live_parent(&child.session_id),
-        Some(root.clone())
-    );
-    assert_eq!(
-        builder.scopes.caller_member_handle(&child).as_deref(),
-        Some("worker")
-    );
-    host.session_cancel(
-        &caller,
-        SessionCancelRequest {
-            target: target.clone(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-            keep_inbox: false,
-        },
-    )
-    .unwrap();
-
-    let member = host.lookup_session(&child.session_id).unwrap();
-    host.session_load(&caller, control()).unwrap();
-    member.wait_quiescent_owned().await;
-    // On the current-thread executor the manual worker cannot run until we
-    // yield. Retirement must fail during its synchronous preflight.
-    host.session_compact(
-        &caller,
-        CompactRequest {
-            target: target.clone(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
-    let err = host.team_retire_scope(&caller, retire()).await.unwrap_err();
-    assert_eq!(err.kind(), Some(FaultKind::SessionTeamScopeActive));
-    assert_eq!(
-        builder.scopes.live_parent(&child.session_id),
-        Some(root.clone())
-    );
-    assert_eq!(
-        builder.scopes.caller_member_handle(&child).as_deref(),
-        Some("worker")
-    );
-    member.wait_quiescent_owned().await;
-
-    let key = PrefixConfigKey::from_config(&host.session_info(&caller, &target).unwrap().config);
-    let cache = &builder.session_prefixes;
-    let stale = "<subagent_protocol>old delegation</subagent_protocol>";
-    cache.set_native_prefix(child.session_id.clone(), key.clone(), vec![]);
-    cache.set_native_agent_context(
-        &child.session_id,
-        &key,
-        vec![ModelMessage::System(Arc::from(stale))],
-    );
-    cache.set_external(root.session_id.clone(), key.clone(), stale.into());
+    let first = prefix(server.request().await);
+    assert_static_context(&first, &target);
+    assert!(!first.contains(task_id.as_str()));
+    let sub = observe(&host, &caller, &target);
     assert!(
-        cache
-            .get_native_agent_context(&child.session_id, &key)
-            .is_some()
+        sub.result()
+            .initial_states
+            .iter()
+            .any(|event| matches!(event,
+                StateEvent::Delegation(snapshot) if snapshot.task_message_id == task_id
+                    && matches!(snapshot.execution, DelegationExecutionStatus::Running { .. })
+            ))
     );
-    assert!(cache.get_external(&root.session_id, &key).is_some());
-    let result = host
-        .team_retire_scope(&caller, retire())
-        .await
-        .unwrap()
-        .result;
-    assert_eq!(result.detached_persistent_members, 1);
-    assert!(builder.scopes.live_parent(&child.session_id).is_none());
-    assert!(
-        cache
-            .get_native_agent_context(&child.session_id, &key)
-            .is_none()
-    );
-    assert!(cache.get_external(&root.session_id, &key).is_none());
+    gate.add_permits(1);
+    let delegated = completed(&host, &caller, &target, None).await;
 
-    host.session_resume(&caller, control()).unwrap();
-    send(&host, &caller, &child, "independent request");
-    let messages = server.request().await["messages"].to_string();
-    assert!(messages.contains("<session_context>"), "{messages}");
-    assert!(!messages.contains("<subagent_protocol>"), "{messages}");
-    assert!(!messages.contains("\\\"delegation\\\""), "{messages}");
-    assert_eq!(
-        settled(&host, &caller, &child, 1).await,
-        [TurnOutcome::Completed]
-    );
+    // A catalog change would be visible if the prefix were rebuilt between Turns.
+    let new_agent = create(&host, &caller, selection(&["agent"]), None).await;
+    send(&host, &caller, &target, "independent request");
+    let second = prefix(server.request().await);
+    assert!(!second.contains(new_agent.agent_id.as_str()));
+    assert_eq!(second, first);
+    completed(&host, &caller, &target, Some(&delegated)).await;
 }
 
 #[tokio::test]
-async fn detached_persistent_external_member_rebuilds_system_prompt() {
-    use crate::runtime_resources::prompt::PrefixConfigKey;
+async fn delegated_and_independent_turns_share_the_pinned_external_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("prompt");
     let script = r#"
@@ -381,7 +343,7 @@ for line in sys.stdin:
     else:
         assert method == 'driver.turn.start'
         p = frame['params']
-        with open(sys.argv[1], 'w') as f: f.write(p['system_prompt_append'])
+        with open(sys.argv[1], 'a') as f: print(json.dumps(p['system_prompt_append']), file=f)
         write(method='turn.delta', params=dict(callback_token=p['callback_token'],channel='text',delta='ok'))
         write(id='wave', method='turn.wave_finish', params=dict(callback_token=p['callback_token']))
         assert 'result' in json.loads(sys.stdin.readline())
@@ -408,66 +370,38 @@ for line in sys.stdin:
     let connection = host.connect().unwrap();
     let caller = connection.caller();
     let source = AgentSource::External(driver);
-    let root = create_mode(
-        &host,
-        &caller,
-        selection(&["agent"]),
-        None,
-        StorageMode::Memory,
-        source.clone(),
-    )
-    .await;
-    let child = create_mode(
+    let target = create_mode(
         &host,
         &caller,
         selection(&["agent"]),
         None,
         StorageMode::Persistent,
+        source.clone(),
+    )
+    .await;
+    let task_id = delegate(&host, &caller, &target);
+    let delegated = completed(&host, &caller, &target, None).await;
+    let new_agent = create_mode(
+        &host,
+        &caller,
+        selection(&["agent"]),
+        None,
+        StorageMode::Memory,
         source,
     )
     .await;
-    builder
-        .scopes
-        .install_idle_member(root.clone(), child.clone(), false);
-    let key =
-        PrefixConfigKey::from_config(&host.session_info(&caller, &(&child).into()).unwrap().config);
-    builder.session_prefixes.set_external(
-        child.session_id.clone(),
-        key.clone(),
-        "<subagent_protocol>old delegation</subagent_protocol>".into(),
-    );
-    assert!(
-        builder
-            .session_prefixes
-            .get_external(&child.session_id, &key)
-            .is_some()
-    );
-    host.team_retire_scope(
-        &caller,
-        TeamRetireScopeRequest {
-            target: (&root).into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-            drain_handoffs: false,
-        },
-    )
-    .await
-    .unwrap();
-    assert!(
-        builder
-            .session_prefixes
-            .get_external(&child.session_id, &key)
-            .is_none()
-    );
-    send(&host, &caller, &child, "independent request");
-    assert_eq!(
-        settled(&host, &caller, &child, 1).await,
-        [TurnOutcome::Completed]
-    );
-    let prompt = std::fs::read_to_string(output).unwrap();
-    assert!(prompt.contains("<session_context>"), "{prompt}");
-    assert!(!prompt.contains("<subagent_protocol>"), "{prompt}");
-    assert!(!prompt.contains("\"delegation\""), "{prompt}");
+    send(&host, &caller, &target, "independent request");
+    completed(&host, &caller, &target, Some(&delegated)).await;
+    let prompts: Vec<String> = std::fs::read_to_string(&output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(prompts.len(), 2);
+    assert_static_context(&prompts[0], &target);
+    assert!(!prompts[0].contains(task_id.as_str()));
+    assert!(!prompts[1].contains(new_agent.agent_id.as_str()));
+    assert_eq!(prompts[0], prompts[1]);
     host.shutdown(
         &caller,
         HostShutdownRequest {
@@ -601,12 +535,10 @@ async fn old_and_new_publications_share_workspace_mutations_across_real_sessions
     let (old_request, new_request) = tokio::join!(a.request(), b.request());
     assert_eq!(old_request["model"], "provider-A");
     assert_eq!(new_request["model"], "provider-B");
-    let (first_outcomes, second_outcomes) = tokio::join!(
-        settled(&host, &caller, &first, 1),
-        settled(&host, &caller, &second, 1)
+    tokio::join!(
+        completed(&host, &caller, &first, None),
+        completed(&host, &caller, &second, None)
     );
-    assert_eq!(first_outcomes[0], TurnOutcome::Completed);
-    assert_eq!(second_outcomes[0], TurnOutcome::Completed);
     assert_eq!(
         std::fs::read(directory.path().join("shared.txt")).unwrap(),
         b"ALPHA\nBETA\n"

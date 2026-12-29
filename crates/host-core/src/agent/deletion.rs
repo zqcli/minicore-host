@@ -22,7 +22,7 @@ impl AgentOwner {
             )
         })?;
         let op = req.operation_id.clone();
-        let (receipt, diags) = self.access.accept_execution(c, || {
+        let (receipt, diags, session, dropped) = self.access.accept_execution(c, || {
             let child = {
                 let mut s = self.lock_state();
                 if s.deleting
@@ -46,7 +46,7 @@ impl AgentOwner {
                 s.deleting_sessions.insert(id.clone());
                 child
             };
-            let (accepted, mut diags) = child
+            let (accepted, mut diags, dropped) = child
                 .claim_delete_owned(req.close, &req.operation_id, req.binding)
                 .inspect_err(|_| {
                     self.lock_state().deleting_sessions.remove(id);
@@ -68,6 +68,7 @@ impl AgentOwner {
             let (owner, tid) = (Arc::clone(self), id.clone());
             let mut s = self.lock_state();
             s.closing.insert(id.clone());
+            let session = child.clone();
             let task = rt.spawn(
                 async move {
                     owner.run_session_delete(&child, &tid, req.close, &op).await;
@@ -75,8 +76,9 @@ impl AgentOwner {
                 .with_current_subscriber(),
             );
             s.delete_tasks.insert(id.clone(), task);
-            Ok((receipt, diags))
+            Ok((receipt, diags, session, dropped))
         })?;
+        session.settle_dropped_owned(dropped);
         crate::diagnostics::emit(diags);
         Ok(receipt)
     }
@@ -141,6 +143,10 @@ impl AgentOwner {
         &self,
         scope: &AgentDeleteScope,
         op: &OperationId,
+        removed: &mut Vec<(
+            Arc<SessionController>,
+            Vec<crate::collaboration::DroppedDelegation>,
+        )>,
     ) -> Result<(Vec<Arc<SessionController>>, Vec<crate::diagnostics::Record>), Fault> {
         scope
             .validate()
@@ -227,7 +233,11 @@ impl AgentOwner {
         drop(s);
         if matches!(scope, AgentDeleteScope::Sessions { close: true, .. }) {
             for c in &children {
-                diags.extend(c.fence_delete_close_owned(op));
+                let (records, dropped) = c.fence_delete_close_owned(op);
+                diags.extend(records);
+                if !dropped.is_empty() {
+                    removed.push((c.clone(), dropped));
+                }
             }
         }
         self.changed.notify_waiters();
@@ -334,7 +344,8 @@ impl AgentOwner {
                 changed.await;
             }
             let result = match c.claim_cascade_delete_owned(close) {
-                Ok((_, diags)) => {
+                Ok((_, diags, dropped)) => {
+                    c.settle_dropped_owned(dropped);
                     crate::diagnostics::emit(diags);
                     self.update_cascade_entry(
                         &c.id,

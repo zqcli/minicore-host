@@ -27,6 +27,7 @@ use support::*;
 mod admission;
 mod automation;
 mod compaction;
+mod delegation;
 mod deletion;
 mod discovery;
 mod history_read;

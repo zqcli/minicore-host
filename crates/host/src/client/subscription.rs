@@ -4,9 +4,11 @@ use crate::{
     diagnostics::{Call, Correlation},
     operations::Unsubscribe,
 };
-use minicore_host_core::{EventSubscription, ObservationNotification, StateEvent};
+use minicore_host_core::{
+    EventSubscription, ObservationEvent, ObservationNotification, StateEvent,
+};
 use minicore_host_protocol::*;
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 use tracing::Instrument;
 
 impl HostClient {
@@ -58,6 +60,50 @@ impl HostClient {
             rpc.ended_subscription(&id);
         }
         Ok(result)
+    }
+
+    /// Register before each authoritative read, including after an observation gap.
+    /// The outer deadline covers setup, reads, and every receive on this connection.
+    pub(super) async fn wait_for_state<T, F>(
+        &self,
+        scope: SubscriptionScope,
+        options: CallOptions,
+        read: impl Fn() -> F,
+        finished: impl Fn(&T) -> bool,
+        apply: impl Fn(&mut T, StateEvent),
+    ) -> Result<T, CallError>
+    where
+        F: Future<Output = Result<T, CallError>>,
+    {
+        Deadline::new(options.clone())?
+            .wait(async {
+                'subscribe: loop {
+                    let mut stream = self
+                        .subscribe(
+                            SubscribeRequest {
+                                scope: scope.clone(),
+                                categories: [EventCategory::State].into(),
+                            },
+                            options.clone(),
+                        )
+                        .await?;
+                    let mut current = read().await?;
+                    while !finished(&current) {
+                        match stream.recv().await? {
+                            Some(ObservationNotification::Event(push)) => {
+                                if let ObservationEvent::State(event) = push.event {
+                                    apply(&mut current, event);
+                                }
+                            }
+                            Some(ObservationNotification::ResyncRequired(_)) | None => {
+                                continue 'subscribe;
+                            }
+                        }
+                    }
+                    return Ok(current);
+                }
+            })
+            .await
     }
 }
 

@@ -1,9 +1,15 @@
 use super::*;
+use crate::control::subscription::matches_delegation;
 use crate::control::{AutomationPolicy, forbidden};
 use crate::extensions::MAX_AUTOMATION_OUTBOUND_BYTES;
 use crate::observation::*;
 
 impl Host {
+    pub(crate) fn publish_delegation_event(&self, snapshot: DelegationSnapshot) {
+        self.access.observation.publish_delegation(snapshot);
+        self.changed.notify_waiters();
+    }
+
     fn host_state_event(&self, data: HostStateData) -> StateEvent {
         StateEvent::Host {
             host_id: self.id.clone(),
@@ -102,6 +108,15 @@ impl Host {
             sub.result.initial_states.extend(init);
             sub.result.output_positions.extend(pos);
         }
+        if states && policy.is_none() {
+            sub.result.initial_states.extend(
+                self.collaboration
+                    .baseline_snapshots()
+                    .into_iter()
+                    .filter(|snapshot| matches_delegation(snapshot, &scope))
+                    .map(|snapshot| StateEvent::Delegation(Box::new(snapshot))),
+            );
+        }
         self.access.read_allowed(c, method, || {
             if policy.is_some() && !hub.is_subscription_active(&sub.result.subscription_id) {
                 return Err(sub.try_pop_terminated().map_or_else(
@@ -187,6 +202,114 @@ fn descendant_baseline(
 mod baseline_race_tests {
     use super::*;
     use crate::UnusedResources;
+
+    #[tokio::test]
+    async fn delegation_baseline_requires_state_and_a_non_automation_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host::open_persistent(
+            dir.path(),
+            crate::HostSettings {
+                name: "subscription fixture".into(),
+            },
+            Arc::new(UnusedResources("paused before delegation")),
+        )
+        .await
+        .unwrap();
+        let conn = host.connect().unwrap();
+        let caller = conn.caller();
+        let created = host
+            .create_agent_async(
+                &caller,
+                AgentCreate {
+                    operation_id: OperationId::new().unwrap(),
+                    name: "observer".into(),
+                    mode: StorageMode::Persistent,
+                    config: AgentConfig::default(),
+                    initial_message: None,
+                },
+            )
+            .await
+            .unwrap();
+        let agent_id = created.agent_id.unwrap();
+        let target = SessionTarget {
+            session_id: created.session_id.unwrap(),
+        };
+        host.session_pause(
+            &caller,
+            SessionControlRequest {
+                target: target.clone(),
+                binding: BindingExpectation::Current {},
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+        let queued = host
+            .session_delegate(
+                &caller,
+                SessionDelegateRequest {
+                    target: target.clone(),
+                    binding: BindingExpectation::Current {},
+                    operation_id: OperationId::new().unwrap(),
+                    message_id: None,
+                    text: "queued task".into(),
+                    model: None,
+                    reasoning: None,
+                },
+            )
+            .unwrap();
+        let automation = host
+            .access
+            .connect_automation(
+                Arc::new(AutomationPolicy {
+                    id: "fixture".parse().unwrap(),
+                    agents: [agent_id.clone()].into(),
+                    allow_steer: false,
+                    allow_message_events: false,
+                    allow_output_events: false,
+                }),
+                0,
+                crate::extensions::ExtensionInstanceId(1),
+            )
+            .unwrap();
+        let baseline = |caller: &CallerContext, category| {
+            let sub = host
+                .events_subscribe(
+                    caller,
+                    SubscribeRequest {
+                        scope: SubscriptionScope::Agent {
+                            host_id: host.id.clone(),
+                            agent_id: agent_id.clone(),
+                        },
+                        categories: [category].into(),
+                    },
+                )
+                .unwrap();
+            sub.result()
+                .initial_states
+                .iter()
+                .filter_map(|state| match state {
+                    StateEvent::Delegation(snapshot) => Some(snapshot.task_message_id.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            baseline(&caller, EventCategory::State),
+            [queued.result.task_message_id]
+        );
+        assert!(baseline(&caller, EventCategory::Completion).is_empty());
+        assert!(baseline(&automation.caller(), EventCategory::State).is_empty());
+        host.session_cancel(
+            &caller,
+            SessionCancelRequest {
+                target,
+                binding: BindingExpectation::Current {},
+                operation_id: OperationId::new().unwrap(),
+                keep_inbox: false,
+            },
+        )
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn enumerated_descendant_reclaimed_before_baseline_does_not_fail_a_broad_scope() {

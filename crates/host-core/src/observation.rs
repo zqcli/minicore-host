@@ -1,6 +1,6 @@
 //! Connection-bound dispatch. Source owners retain bodies; this facility never does.
 use crate::context::{UsageScope, usage_generated_tokens, usage_prompt_tokens};
-use crate::control::subscription::{Receiver, Registration};
+use crate::control::subscription::{Receiver, Registration, matches_delegation};
 use crate::control::{CallerContext, ConnectionRegistry};
 use crate::diagnostics::Record;
 use crate::types::*;
@@ -164,6 +164,8 @@ pub struct ToolFinishedData {
 pub enum StateEvent {
     #[serde(rename = "session.membership_changed")]
     Membership(SessionMembershipChanged),
+    #[serde(rename = "delegation.state")]
+    Delegation(Box<DelegationSnapshot>),
     #[serde(rename = "host.state")]
     Host {
         host_id: HostId,
@@ -349,6 +351,9 @@ impl ObservationEvent {
         use ActivityEvent::*;
         use SubscriptionScope as S;
         let (s, turn) = match self {
+            Self::State(StateEvent::Delegation(snapshot)) => {
+                return matches_delegation(snapshot, scope);
+            }
             Self::State(StateEvent::Membership(change)) => {
                 return match scope {
                     S::Host { host_id } => host_id == &change.host_id,
@@ -446,6 +451,11 @@ impl ObservationHub {
     }
     pub(crate) fn publish(&self, event: ObservationEvent) {
         self.publish_scoped(event, false);
+    }
+    pub(crate) fn publish_delegation(&self, snapshot: DelegationSnapshot) {
+        self.publish(ObservationEvent::State(StateEvent::Delegation(Box::new(
+            snapshot,
+        ))));
     }
     pub(crate) fn publish_scoped(&self, event: ObservationEvent, automation_visible: bool) {
         let mut encoded_bytes = None;

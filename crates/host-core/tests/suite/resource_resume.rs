@@ -993,6 +993,8 @@ fn assert_single_input(request: &Value, id: &MessageId, original: &str) {
             in_reply_to: None,
             mode: None,
             received_at: None,
+            sender: None,
+            delegation: None,
         }
     );
     assert_eq!(text, original);

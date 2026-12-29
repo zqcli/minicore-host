@@ -6,7 +6,7 @@
 
 mod agent;
 mod backend;
-mod collaboration;
+pub mod collaboration;
 pub mod compaction;
 pub mod config;
 pub mod extensions;
@@ -19,7 +19,6 @@ pub mod local_tools;
 pub(crate) mod process_tree;
 pub mod runtime_resources;
 pub mod storage;
-pub mod team;
 mod turn_binding;
 #[cfg(windows)]
 pub mod windows_pty;
@@ -32,8 +31,8 @@ mod diagnostics;
 pub use collaboration::*;
 pub use compaction::CompactionPrompts;
 pub use configuration::{
-    DEFAULT_MAX_ACTIVE_TEAM_MEMBERS, DIRECT_NETWORK, DollarValue, HeaderStringSource,
-    HeaderValueSource, HeadersConfig, HostConfig, HostConfigurationFuture,
+    DEFAULT_MAX_ACTIVE_DELEGATIONS, DEFAULT_MAX_DELEGATION_DEPTH, DIRECT_NETWORK, DollarValue,
+    HeaderStringSource, HeaderValueSource, HeadersConfig, HostConfig, HostConfigurationFuture,
     HostConfigurationPreparer, HostPrompts, HostReloadResult, LogLevel, LogOutput, LogSettings,
     ModelDescription, ModelSettings, NetworkDescription, NetworkProfile, PreparedHostConfiguration,
     ProviderApi, ProviderDescription, ProviderHeaderEntry, ProviderSettings, RemoteSettings,
@@ -70,8 +69,7 @@ pub use control::{CallerContext, ConnectionHandle, NetworkStatus};
 pub use host::{Host, HostProcessControl, HostProcessSnapshot, WorkspaceSnapshot};
 pub use minicore_host_protocol::{
     ApprovalDecision, ApprovalRisk, SessionRebindPreview, SessionRebindReceipt,
-    SessionRebindResult, SessionReconcileReceipt, SessionReconcileResult, TeamRetireScopeReceipt,
-    TeamRetireScopeResult,
+    SessionRebindResult, SessionReconcileReceipt, SessionReconcileResult,
 };
 pub use resources::{
     BoundCompactionResources, BoundExternalAgentResources, BoundResources,

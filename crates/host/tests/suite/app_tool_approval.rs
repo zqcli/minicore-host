@@ -377,32 +377,59 @@ async fn binary_ask_does_not_allow_agent_mutations_to_bypass_approval() {
         .await;
     let mut next = provider.request().await;
     let turn = only_turn(&mut app.process, &target).await;
-    for (id, arguments) in [
+    for (id, arguments, risk) in [
         (
             "create",
-            json!({"action":"create","member":"blocked","mode":"memory","text":"blocked task"}),
+            json!({"action":"create","alias":"blocked","mode":"memory","text":"blocked task"}),
+            ApprovalRisk::Medium,
+        ),
+        (
+            "delegate",
+            json!({"action":"delegate","target":victim["session_id"],"text":"blocked task"}),
+            ApprovalRisk::Medium,
         ),
         (
             "send",
-            json!({"action":"send","target":"children","text":"blocked task"}),
+            json!({"action":"send","target":victim["session_id"],"text":"blocked task"}),
+            ApprovalRisk::Medium,
+        ),
+        (
+            "inspect",
+            json!({"action":"inspect","target":victim["session_id"]}),
+            ApprovalRisk::Medium,
         ),
         (
             "cancel",
-            json!({"action":"control","command":"cancel","member":"blocked"}),
+            json!({"action":"control","command":"cancel","target":victim["session_id"]}),
+            ApprovalRisk::Medium,
         ),
         (
-            "control",
-            json!({"action":"control","command":"close","scope":true}),
+            "close",
+            json!({"action":"control","command":"close","target":victim["session_id"]}),
+            ApprovalRisk::High,
         ),
     ] {
         next.answer(tool(id, "agent", arguments));
-        let (source, interaction) = pending(&mut app, &target, &mut events, id).await;
+        let (source, interaction) =
+            pending_with_risk(&mut app, &target, &mut events, id, risk).await;
         no_agent_mutation(&mut app).await;
         let state = app
             .process
             .rpc("session.state", json!({"target":victim}))
             .await;
         assert!(state["data"]["next_turn"].as_array().unwrap().is_empty());
+        assert!(
+            state["data"]["agent_next_turn"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            state["data"]["agent_next_step"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(state["data"]["lifecycle"], "open");
         assert!(
             app.process

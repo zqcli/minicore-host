@@ -90,7 +90,6 @@ async fn production_compaction_resolver_normalizes_tools_and_rejects_invalid_sel
         .into(),
         network_overrides: Mutex::new(BTreeMap::new()),
         model_variants: Mutex::new(BTreeMap::new()),
-        scopes: TeamManager::new(),
         enabled: sorted.iter().map(|name| (*name).into()).collect(),
         prompts: Arc::default(),
         model_retries: 1,
@@ -302,7 +301,6 @@ async fn production_resolver_supports_multi_provider_concurrent_networks_and_run
         .into(),
         network_overrides: Mutex::new(BTreeMap::new()),
         model_variants: Mutex::new(BTreeMap::new()),
-        scopes: TeamManager::new(),
         enabled: Default::default(),
         prompts: Arc::default(),
         model_retries: 1,
@@ -367,7 +365,7 @@ async fn production_resolver_supports_multi_provider_concurrent_networks_and_run
 #[test]
 fn builtin_tool_schemas_are_flat_objects() {
     let mut specs = crate::local_tools::local_tool_specs().to_vec();
-    specs.push(crate::team::agent_tool_spec());
+    specs.push(crate::collaboration::agent_tool_spec());
     specs.push(crate::history_tool::find_history_tool_spec());
     for spec in specs {
         let schema = spec.input_schema();

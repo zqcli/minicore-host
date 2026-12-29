@@ -162,7 +162,6 @@ pub(super) fn turn_finished(src: &TurnIdentity, info: &TurnInfo, start: Instant)
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::session) struct Schedule {
     paused: bool,
-    parent_paused: bool,
     unloaded_with_input: bool,
     residency: Residency,
     blocked: bool,
@@ -171,7 +170,6 @@ impl Schedule {
     pub(in crate::session) fn capture(s: &SessionState) -> Self {
         Self {
             paused: s.lifecycle.paused,
-            parent_paused: s.lifecycle.parent_paused,
             unloaded_with_input: s.lifecycle.unloaded_with_input,
             residency: s.lifecycle.residency,
             blocked: s.lifecycle.block_reason.is_some(),
@@ -281,7 +279,7 @@ impl SessionController {
             Residency::Unloading => "unloading",
         };
         Some(
-            rec!(Level::DEBUG, Scope::Session, "session.controller", "session.scheduling_changed", "Session owner published changed scheduling facts", self.sched_ctx(s, op); reason: reason, controller_revision: s.controller_revision, paused: cur.paused, parent_paused: cur.parent_paused, unloaded_with_input: cur.unloaded_with_input, residency: res, blocked: cur.blocked, next_step_len: s.inbox.total_next_step_len() as u64, next_turn_len: s.inbox.total_next_turn_len() as u64),
+            rec!(Level::DEBUG, Scope::Session, "session.controller", "session.scheduling_changed", "Session owner published changed scheduling facts", self.sched_ctx(s, op); reason: reason, controller_revision: s.controller_revision, paused: cur.paused, unloaded_with_input: cur.unloaded_with_input, residency: res, blocked: cur.blocked, next_step_len: s.inbox.total_next_step_len() as u64, next_turn_len: s.inbox.total_next_turn_len() as u64),
         )
     }
     pub(in crate::session) fn pause_transition_record(
@@ -292,8 +290,8 @@ impl SessionController {
         op: Option<&OperationId>,
     ) -> Option<Record> {
         let cur = Schedule::capture(s);
-        let paused = cur.paused || cur.parent_paused;
-        if (prev.paused || prev.parent_paused) == paused {
+        let paused = cur.paused;
+        if prev.paused == paused {
             return None;
         }
         let (ev_name, msg) = if paused {
@@ -302,7 +300,7 @@ impl SessionController {
             ("session.resumed", "Session scheduling resumed")
         };
         Some(
-            rec!(Level::INFO, Scope::Session, "session.controller", ev_name, msg, self.sched_ctx(s, op); reason: reason, paused: cur.paused, parent_paused: cur.parent_paused, controller_revision: s.controller_revision),
+            rec!(Level::INFO, Scope::Session, "session.controller", ev_name, msg, self.sched_ctx(s, op); reason: reason, paused: cur.paused, controller_revision: s.controller_revision),
         )
     }
 }

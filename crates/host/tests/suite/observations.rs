@@ -21,13 +21,11 @@ async fn stdio_rebind_preserves_session_address_and_notifies_new_agent() {
         .unwrap()
         .agent_id;
     let (binding, after) = rebind_and_observe(&client, &session, before, destination.clone()).await;
-    // The fixture resolver has no team manager. Preserve the owner's fault.
-    let unavailable = session
-        .retire_team_scope(binding, op_id(), false, options(2000))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(unavailable, CallError::Business(f) if f.kind() == Some(FaultKind::HostMethodUnavailable))
+    let tasks = session.delegations(options(2000)).await.unwrap();
+    assert!(tasks.incoming.is_empty() && tasks.outgoing.is_empty());
+    assert_eq!(
+        tasks.host_incarnation,
+        client.initial_info().host_incarnation
     );
     let updated = session
         .update(
@@ -66,7 +64,7 @@ async fn stdio_rebind_preserves_session_address_and_notifies_new_agent() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tls_wss_rebind_observations_and_scope_controls_enforce_operation_rights() {
+async fn tls_wss_rebind_and_delegation_enforce_operation_rights() {
     use crate::compaction_common as configured;
     let http = configured::HttpFixture::start(vec![]).await;
     let server = wss_common::tls_server(configured::host(&http).await).await;
@@ -107,10 +105,12 @@ async fn tls_wss_rebind_observations_and_scope_controls_enforce_operation_rights
             .await
             .unwrap_err(),
         readonly
-            .retire_team_scope(
+            .delegate(
                 BindingExpectation::Current {},
                 op_id(),
-                false,
+                "restricted",
+                None,
+                None,
                 options(2000),
             )
             .await
@@ -121,13 +121,10 @@ async fn tls_wss_rebind_observations_and_scope_controls_enforce_operation_rights
             Some(FaultKind::HostAccessReadOnly)
         );
     }
-    let (binding, _) = rebind_and_observe(&operator, &session, before, destination).await;
-    let receipt = session
-        .retire_team_scope(binding, op_id(), false, options(2000))
-        .await
-        .unwrap();
-    assert_eq!(&receipt.session_id, session.session_id());
-    assert!(!receipt.result.retired, "no team scope was created");
+    rebind_and_observe(&operator, &session, before, destination).await;
+    let tasks = readonly.delegations(options(2000)).await.unwrap();
+    assert!(tasks.incoming.is_empty() && tasks.outgoing.is_empty());
+    assert_eq!(tasks, session.delegations(options(2000)).await.unwrap());
     reader.close();
     operator.close();
 }

@@ -1,13 +1,11 @@
-//! Frozen Host, Role, Agent, canonical Workspace, and Turn-static delegation
-//! context for model prompts. History preparation continues through core's
-//! existing provenance adapter.
+//! Frozen Host, Role, Agent, Workspace and Session context for model prompts.
+//! Live delegation state belongs only in the append-only history projection.
 use super::resolver::ProductionResources;
 pub(super) use crate::runtime_resources::prompt_cache::{PrefixConfigKey, SessionPrefixCache};
-use crate::runtime_resources::team_tail::TeamTailAttachment;
 pub(super) use crate::runtime_resources::team_tail::TeamTailRegistry;
-use crate::team::TeamManager;
+use crate::runtime_resources::team_tail::{TeamTailAttachment, delegation_snapshot_provider};
 use crate::workspace::Workspace;
-use crate::{AgentInfo, PreparedTurnBinding, TurnCapability, TurnSource};
+use crate::{PreparedTurnBinding, TurnCapability};
 use minicore_host_protocol::{SessionConfig, SessionId};
 use minicore_host_runtime::{
     model::ModelMessage,
@@ -39,10 +37,8 @@ fn wrap_session_context(payload: serde_json::Map<String, Value>) -> String {
 /// `SessionPrefixCache`) so the prefix stays byte-for-byte immutable across
 /// steps and reloads until compaction.
 pub(super) struct AgentPromptContext {
-    pub(super) source: TurnSource,
     pub(super) models: Arc<[String]>,
     pub(super) capability: TurnCapability,
-    pub(super) scopes: Arc<TeamManager>,
     pub(super) subagent_protocol: Arc<str>,
     pin: Option<(SessionPrefixCache, SessionId, PrefixConfigKey)>,
     cached: OnceLock<Vec<ModelMessage>>,
@@ -50,22 +46,13 @@ pub(super) struct AgentPromptContext {
 
 impl AgentPromptContext {
     pub(super) fn new(
-        source: TurnSource,
         models: Arc<[String]>,
         capability: TurnCapability,
-        scopes: Arc<TeamManager>,
         subagent_protocol: Arc<str>,
     ) -> Self {
-        let subagent_protocol = if subagent_protocol.contains('\r') {
-            Arc::from(subagent_protocol.replace("\r\n", "\n").replace('\r', "\n"))
-        } else {
-            subagent_protocol
-        };
         Self {
-            source,
             models,
             capability,
-            scopes,
             subagent_protocol,
             pin: None,
             cached: OnceLock::new(),
@@ -89,15 +76,11 @@ impl AgentPromptContext {
             {
                 return pinned;
             }
-            let (session_context, is_delegated) =
-                render_session_context(&self.source, &self.models, &self.capability, &self.scopes);
+            let session_context = render_session_context(&self.models, &self.capability);
             let mut messages = Vec::with_capacity(2);
             messages.push(ModelMessage::System(Arc::from(session_context)));
-            if is_delegated && !self.subagent_protocol.trim().is_empty() {
-                messages.push(ModelMessage::System(Arc::from(wrap_tag(
-                    "subagent_protocol",
-                    &self.subagent_protocol,
-                ))));
+            if let Some(protocol) = render_subagent_protocol(&self.subagent_protocol) {
+                messages.push(ModelMessage::System(Arc::from(protocol)));
             }
             if let Some((cache, session_id, key)) = &self.pin {
                 cache.set_native_agent_context(session_id, key, messages.clone());
@@ -108,8 +91,8 @@ impl AgentPromptContext {
 }
 
 /// Fixed instruction/workspace messages are assembled once at Turn binding.
-/// Delegation context retains its existing lazy, Turn-frozen snapshot; history
-/// is projected afresh for each Step. Reload preserves pinned Session prefixes.
+/// Session identity and catalogs are lazily pinned; history and delegations
+/// are projected afresh for each Step. Reload preserves pinned Session prefixes.
 pub(super) struct BoundPrompt {
     prefix: Vec<ModelMessage>,
     // The workspace cache is weak. Keep the shared mutation binding alive for this Turn.
@@ -190,13 +173,6 @@ impl BoundPrompt {
     }
 }
 
-fn agent_selector(info: &AgentInfo) -> String {
-    info.configuration_source
-        .as_ref()
-        .map(|src| src.key.clone())
-        .unwrap_or_else(|| info.id.as_str().to_owned())
-}
-
 fn instruction_sections(role: &str, instructions: &str) -> Vec<String> {
     let mut out = Vec::with_capacity(2);
     if !role.trim().is_empty() {
@@ -210,56 +186,35 @@ fn instruction_sections(role: &str, instructions: &str) -> Vec<String> {
 
 /// Shared `<session_context>` builder used by native prompts and external agent
 /// `systemPrompt.append`.
-fn render_session_context(
-    source: &TurnSource,
-    models: &[String],
-    capability: &TurnCapability,
-    scopes: &TeamManager,
-) -> (String, bool) {
-    let infos = capability.agent_infos();
-    let self_agent = infos
-        .as_ref()
-        .ok()
-        .and_then(|infos| infos.iter().find(|info| info.id == source.session.agent_id))
-        .map(agent_selector)
-        .unwrap_or_else(|| source.session.agent_id.as_str().to_owned());
-    let delegation = scopes.member_prompt_snapshot(&source.session);
-    let include_catalog = delegation
-        .as_ref()
-        .is_none_or(|snapshot| snapshot.allow_delegation);
-
+fn render_session_context(models: &[String], capability: &TurnCapability) -> String {
+    let source = capability.source();
+    let agents = match capability.agent_infos() {
+        Ok(infos) => json!(crate::collaboration::available_agents_from_infos(
+            &infos,
+            &source.session.agent_id
+        )),
+        Err(_) => Value::Null,
+    };
     let mut payload = serde_json::Map::new();
     payload.insert("host_id".into(), json!(source.host_id));
     payload.insert("agent_id".into(), json!(source.session.agent_id));
     payload.insert("session_id".into(), json!(source.session.session_id));
-    if include_catalog {
-        payload.insert("available_models".into(), json!(models));
-        match infos {
-            Ok(infos) => {
-                let available =
-                    crate::team::available_agents_from_infos(&infos, &source.session.agent_id);
-                payload.insert("available_agents".into(), json!(available));
-            }
-            Err(_) => {
-                payload.insert("available_agents".into(), Value::Null);
-            }
-        }
+    payload.insert("available_models".into(), json!(models));
+    payload.insert("available_agents".into(), agents);
+    wrap_session_context(payload)
+}
+
+fn render_subagent_protocol(protocol: &str) -> Option<String> {
+    let protocol = protocol.trim();
+    if protocol.is_empty() {
+        return None;
     }
-    let is_delegated = delegation.is_some();
-    if let Some(snapshot) = delegation {
-        payload.insert(
-            "delegation".into(),
-            json!({
-                "self": {
-                    "member": snapshot.self_member,
-                    "agent": self_agent,
-                },
-                "parent": { "kind": "parent" },
-                "allow_delegation": snapshot.allow_delegation,
-            }),
-        );
-    }
-    (wrap_session_context(payload), is_delegated)
+    let block = wrap_tag("subagent_protocol", protocol);
+    Some(if block.contains('\r') {
+        block.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        block
+    })
 }
 
 /// Structured system prompt assembled for external agents (`source.is_external()`).
@@ -286,26 +241,14 @@ pub(super) fn build_external_agent_prompt(
 /// Runtime `<session_context>` + optional `<subagent_protocol>` section injected
 /// into an external agent's `systemPrompt.append`.
 pub(super) fn build_external_agent_context(
-    source: &TurnSource,
     models: &[String],
     capability: &TurnCapability,
-    scopes: &TeamManager,
     subagent_protocol: &str,
 ) -> String {
-    let (context_block, is_delegated) = render_session_context(source, models, capability, scopes);
-    if is_delegated {
-        let normalized = if subagent_protocol.contains('\r') {
-            subagent_protocol.replace("\r\n", "\n").replace('\r', "\n")
-        } else {
-            subagent_protocol.to_owned()
-        };
-        let trimmed = normalized.trim();
-        if !trimmed.is_empty() {
-            return format!(
-                "{context_block}\n\n{}",
-                wrap_tag("subagent_protocol", trimmed)
-            );
-        }
+    let mut context_block = render_session_context(models, capability);
+    if let Some(protocol) = render_subagent_protocol(subagent_protocol) {
+        context_block.push_str("\n\n");
+        context_block.push_str(&protocol);
     }
     context_block
 }
@@ -352,19 +295,8 @@ impl ProductionResources {
         BoundPrompt,
         Option<(SessionId, PrefixConfigKey, Vec<ModelMessage>)>,
     ) {
-        let agent_binding = binding.and_then(|binding| {
-            config
-                .tools
-                .iter()
-                .any(|tool| tool.name == "agent")
-                .then(|| {
-                    (
-                        binding.source().clone(),
-                        binding.capability(),
-                        Arc::clone(&self.scopes),
-                    )
-                })
-        });
+        let agent_binding =
+            binding.filter(|_| config.tools.iter().any(|tool| tool.name == "agent"));
         let pin_target = binding.map(|b| {
             (
                 b.source().session.session_id.clone(),
@@ -392,10 +324,7 @@ impl ProductionResources {
                 .map(|(id, key)| (id.clone(), key.clone(), built.prefix().to_vec()));
             (built, pin)
         };
-        if let Some((source, capability, scopes)) = agent_binding {
-            let tail_session = source.session.clone();
-            let tail_scopes = Arc::clone(&scopes);
-            let tail_capability = capability.clone();
+        if let Some(binding) = agent_binding {
             if let Some(context) = pin_target.as_ref().and_then(|(session_id, key)| {
                 self.session_prefixes
                     .get_native_agent_context(session_id, key)
@@ -404,10 +333,8 @@ impl ProductionResources {
             } else {
                 let models = self.models.names().clone();
                 let mut context = AgentPromptContext::new(
-                    source,
                     models,
-                    capability,
-                    scopes,
+                    binding.capability(),
                     Arc::from(self.prompts.effective_subagent()),
                 );
                 if let Some((session_id, key)) = pin_target {
@@ -416,10 +343,8 @@ impl ProductionResources {
                 }
                 prompt = prompt.with_agent_context(context);
             }
-            let session_id = tail_session.session_id.clone();
-            let snapshot: Arc<dyn Fn() -> Option<String> + Send + Sync> = Arc::new(move || {
-                tail_scopes.render_current_team_block(&tail_session, &tail_capability)
-            });
+            let session_id = binding.source().session.session_id.clone();
+            let snapshot = delegation_snapshot_provider(binding.capability());
             prompt = prompt.with_team_tail(session_id, self.team_tails.clone(), snapshot);
         }
         (prompt, pending_pin)

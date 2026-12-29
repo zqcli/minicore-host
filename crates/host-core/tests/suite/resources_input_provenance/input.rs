@@ -48,7 +48,7 @@ async fn same_text_user_and_peer_keep_actual_source_reply_and_bytes_across_resta
         json!({
             "action": "create",
             "agent": source_agent.agent_id,
-            "member": "peer",
+            "alias": "peer",
             "mode": "memory",
             "text": "send ordinary peer reply"
         }),
@@ -268,6 +268,9 @@ async fn same_text_user_and_peer_keep_actual_source_reply_and_bytes_across_resta
             for d in delegations {
                 d["outcome"] = Value::Null;
                 d["terminal_turn_id"] = Value::Null;
+                if let Some(obj) = d.as_object_mut() {
+                    obj.remove("terminal");
+                }
             }
         }
     }
@@ -349,6 +352,7 @@ async fn same_text_user_and_peer_keep_actual_source_reply_and_bytes_across_resta
                 for d in &mut row.delegations {
                     d.outcome = None;
                     d.terminal_turn_id = None;
+                    d.terminal = None;
                 }
             }
         }
@@ -615,7 +619,7 @@ async fn delegated_first_input_has_parent_context_and_existing_completion_stays_
         json!({
             "action": "create",
             "agent": child_template.agent_id,
-            "member": "child",
+            "alias": "child",
             "text": "child raw task"
         }),
     ));
@@ -639,7 +643,7 @@ async fn delegated_first_input_has_parent_context_and_existing_completion_stays_
     };
     let child_request = child_request.unwrap();
     let child_http = child_request.body.clone();
-    let task_id: MessageId = serde_json::from_value(receipt["message_id"].clone()).unwrap();
+    let task_id: MessageId = serde_json::from_value(receipt["task_message_id"].clone()).unwrap();
     let task_source = crate::support::all_history(&host, &caller, &child)
         .await
         .unwrap()
@@ -694,7 +698,7 @@ async fn delegated_first_input_has_parent_context_and_existing_completion_stays_
     assert_eq!(notice_context["source"]["source"], json!(child));
     assert_eq!(notice_context["source"]["relation"], "child");
     assert_eq!(notice_context["source"]["message_kind"], "result");
-    assert_eq!(notice_context["in_reply_to"], receipt["message_id"]);
+    assert_eq!(notice_context["in_reply_to"], receipt["task_message_id"]);
     let native_notice = crate::support::all_history(&host, &caller, &parent)
         .await
         .unwrap();
@@ -703,7 +707,7 @@ async fn delegated_first_input_has_parent_context_and_existing_completion_stays_
     assert!(
         notice_text.starts_with("<delegation-result ")
             && notice_text.contains(&format!(
-                "outcome=\"completed\" session=\"{}\"",
+                "outcome=\"completed\" label=\"child\" session_id=\"{}\"",
                 child.session_id
             )),
         "unexpected XML delegation notification: {notice_text}"

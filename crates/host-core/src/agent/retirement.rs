@@ -122,6 +122,9 @@ impl AgentOwner {
             s.creations.remove(&child.id);
         }
         self.changed.notify_waiters();
+        if let Ok(host) = self.access.host_owned() {
+            host.collaboration.remove_session_state(&child.id);
+        }
         self.session_removed_record(&child.id, child.storage_mode(), op)
             .emit();
     }

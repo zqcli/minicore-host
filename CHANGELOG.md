@@ -1,12 +1,36 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.26.13` · **Updated**: `2026-12-25`
+> - **Baseline**: `0.27.0` · **Updated**: `2026-12-29`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## [Unreleased]
+
+## [0.27.0] - 2026-12-29
+
+### Breaking Changes
+
+- In `host.json`, replace `"max_active_team_members": 12` with
+  `"max_active_delegations": 12`. The limit now applies across the entire
+  Host. Set `max_delegation_depth` to override the new default of `4`.
+- Replace team handles and scope controls with stable Session IDs and optional
+  caller-local aliases. `agent` now exposes `create`, `delegate`, `send`,
+  `inspect`, `wait` and `control`. Omit `text` to create an idle Session;
+  use `delegate` for a new task on an existing Session. `send` never starts
+  a delegation. Cancellation is task-specific; close protects persistent
+  Sessions created outside the caller.
+- Remove `team.retire_scope`, `FaultKind::SessionTeamScopeActive` (3105) and
+  cascading `PauseReason::ParentPaused`. Pause and resume are Session-local.
+
+### Cross-Session delegation
+
+- Add `session.delegate`, `session.delegations` and `StateEvent::Delegation`
+  (61 public RPCs, 82 registered fault kinds). Each task settles against its
+  own Turn or explicitly reports `not_executed`. Result delivery is separate.
+- Move dynamic delegation context out of the static prompt prefix and into
+  native and ACP input context. Show live changes in `<delegations>`.
 
 ## [0.26.13] - 2026-12-25
 

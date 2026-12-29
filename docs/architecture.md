@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.26.13` · **Updated**: `2026-12-25`
+> - **Baseline**: `0.27.0` · **Updated**: `2026-12-29`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -22,10 +22,10 @@ High-level map of the workspace crates, key internal modules, and tooling script
 
 | Area / Crate | Key modules & files | Role |
 |---|---|---|
-| [`crates/host-protocol`](../crates/host-protocol/README.md) | `id.rs`, `rpc.rs`, `rebind.rs`, `history.rs`, `ownership.rs`, `connection.rs`, `agent_control.rs`, `session_control.rs`, `message.rs`, `input.rs`, `descriptions.rs`, `extension_call.rs`, `usage.rs`, `reload.rs`, `receipt.rs`, `session_tree.rs`, `compaction.rs`, `config/`, `catalog.rs`, `fault.rs` | Shared JSON-RPC envelopes (`rpc.rs`), canonical IDs, snapshots, sanitized `HostConfigDescription`, package discovery & `ExtensionCall*` DTOs, `UsageQuery*` DTOs, 60 RPC request/receipt contracts, paged tree/fork, and `Fault`/`CallError` (83 registered `FaultKind` leaves; [error codes](error-codes.md)) |
+| [`crates/host-protocol`](../crates/host-protocol/README.md) | `id.rs`, `rpc.rs`, `rebind.rs`, `history.rs`, `ownership.rs`, `connection.rs`, `agent_control.rs`, `session_control.rs`, `delegation.rs`, `message.rs`, `input.rs`, `descriptions.rs`, `extension_call.rs`, `usage.rs`, `reload.rs`, `receipt.rs`, `session_tree.rs`, `compaction.rs`, `config/`, `catalog.rs`, `fault.rs` | Shared JSON-RPC envelopes (`rpc.rs`), canonical IDs, snapshots, sanitized `HostConfigDescription`, package discovery & `ExtensionCall*` DTOs, `UsageQuery*` DTOs, 61 RPC request/receipt contracts, paged tree/fork, and `Fault`/`CallError` (82 registered `FaultKind` leaves; [error codes](error-codes.md)) |
 | [`crates/host-runtime`](../crates/host-runtime/README.md) | `execution.rs`, `framing.rs`, `model/`, `tools/`, `history.rs`, `prompt.rs`, `diagnostics/` | Stateless model/tool execution primitives (including `PendingInteraction` in `tools/policy.rs`), cancellable bounded line framing (`framing.rs`), and structured `diagnostics` pipeline (`diagnostic_events!`, zero Host owner deps) |
 | [`crates/host-provider`](../crates/host-provider/README.md) | `startup.rs`, `request/`, `responses/`, `outbound.rs`, `sse.rs`, `stream/`, `config.rs`, `error.rs`, `diagnostics.rs` | OpenAI-compatible Chat Completions & Responses (SSE/WSS) adapters, shared startup/timeout helper (`startup.rs`), shared stream controls, coarse HTTP-status error classification, and shared rustls root-store / proxy / header validators |
-| [`crates/host-core`](../crates/host-core/README.md) | `host/`, `agent/`, `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`), `control/`, `config/`, `storage/`, `backend.rs`, `compaction/`, `workspace/`, `local_tools/`, `team/`, `hooks/`, `extensions/`, `runtime_resources/`, `usage/` | Direct owners (`Host -> {AgentOwner, SessionController}`), `SessionState` 9 sub-states, atomic JSON/JSONL storage & `HistoryBackend` (`JournalHistory` with tail rollback / `MemoryHistory` with true `session.unload` RAM release), compaction, workspace/Git queries, built-in `read`/`write`/`edit`/`apply_patch`/`bash` tools, single-track `team/` `agent` delegation tool, extension contracts, `OwnerResources` assembly, and single-ledger event-push `usage/index.json` (schema v7) |
+| [`crates/host-core`](../crates/host-core/README.md) | `host/`, `agent/`, `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`), `control/`, `config/`, `storage/`, `backend.rs`, `compaction/`, `workspace/`, `local_tools/`, `collaboration/`, `hooks/`, `extensions/`, `runtime_resources/`, `usage/` | Direct owners (`Host -> {AgentOwner, SessionController, CollaborationRegistry}`), `SessionState` 9 sub-states, atomic JSON/JSONL storage & `HistoryBackend` (`JournalHistory` with tail rollback / `MemoryHistory` with true `session.unload` RAM release), compaction, workspace/Git queries, built-in `read`/`write`/`edit`/`apply_patch`/`bash` tools, cross-Session messaging and delegation via `agent`, extension contracts, `OwnerResources` assembly, and single-ledger event-push `usage/index.json` (schema v7) |
 | [`crates/host`](../crates/host/README.md) | `client/`, `client.rs`, `rpc/`, `rpc.rs`, `wss.rs`, `operations.rs`, `output.rs`, `main.rs`, `app/` | Typed in-process `HostClient`/`SessionClient`, stdio JSON-RPC, authenticated `serve_wss`/`serve_ws` (`MAX_PREAUTH_WIRE_BYTES = 64 KiB`), and standalone `minicore-host` CLI executable |
 | `scripts/` | `check.sh`, `check-whitespace.sh`, `package-release.py`, `windows-user-tests.ps1`, perf scripts | Local quality gates, release archive packaging and benchmark helpers |
 
@@ -36,12 +36,12 @@ shortcuts:
 
 ```text
 Host
+ ├── CollaborationRegistry (cross-Session delegation and result delivery)
  ├── AgentOwner (0..N, persistent or memory)
  └── SessionController (0..N, persistent or memory)
       ├── Turn driver (single active public Turn per Session)
       ├── Input queues (next-step steer / next-turn follow-up)
-      ├── Durable storage handles (session.json + history.jsonl)
-      └── Delegation scope & bounded terminal receipts
+      └── Durable storage handles (session.json + history.jsonl)
 ```
 
 - **Host** owns the incarnation identity, bound configuration directory,
@@ -83,7 +83,7 @@ host → host-core → host-provider → host-runtime → host-protocol
    prepare prompt fragments, gate tool calls and observe lifecycle events.
    `ExternalAgentDriver` owns configuration normalization, Turn resolution,
    compaction and cleanup. `ToolProvider` declares tools and binds executors
-   without team authority.
+   without delegation authority.
    `CommandProvider` receives scoped command context through `extension.call`.
    `ModelProvider` binds one Runtime `Model` per configured model in the
    candidate. Native Turns retain Host tool execution, retries and usage tracking.
@@ -213,7 +213,7 @@ Consult each crate's `crates/<crate>/README.md` for module-level contracts and
 - **Truthful state & receipts**: mutation receipts confirm admission or real
   completion, never synthetic success. `SessionStateData.owned_work` is the
   single canonical owned-work summary (`model`, `tools`, `preparing`,
-  `compaction`, `tool_cleanup`, `scope_cleanup`, `result_handoff`). Direct
+  `compaction`, `tool_cleanup`, `result_handoff`). Direct
   control receipts omit redundant `.kind` wrapper tags and return immediately
   without a server-side `Receipt` polling store; `host.reload` awaits completion
   and returns terminal `HostReloadResult` directly.
@@ -227,8 +227,9 @@ Consult each crate's `crates/<crate>/README.md` for module-level contracts and
   Native history projection preserves compatible replay; `host-provider` uses
   portable history for foreign replay, excludes private Responses summaries and
   degrades tool exchanges that span incompatible waves.
-- Live team state drives collaboration and retirement checks. Historical
-  delegation associations provide provenance only.
+- The Host owns `CollaborationRegistry` directly. It correlates each task
+  message with its own Turn and result delivery. Historical associations do
+  not restore pending work or grant control of a Session.
 - Ordinary and compaction model calls share transport safety and explicit
   deadlines; transient retries occur only before output begins. Compaction
   utility requests explicitly set `WebSearchMode::Off`, produce structured
@@ -236,44 +237,34 @@ Consult each crate's `crates/<crate>/README.md` for module-level contracts and
   goals, and carry turn-scoped source-aware `ContinuationHint` directives
   (preserving continuation framing across repeated mid-turn compactions while
   filtering out `[delegation result]` and peer chatter).
-- The flat-schema `agent` delegation tool binds strictly to the calling root
-  delegation scope (`create`, `send`, `inspect`, `wait`, `control`):
-  - `create` spawns a delegated child session with `member` + `text` (and
-    optional `agent`, `model`, `reasoning`, `instructions`, `workspace`, `mode`,
-    `allow_delegation`).
-  - `send(target: "parent" | "children" | "<member>")` routes upward to the
-    exact parent Session, broadcasts to active children, or messages a teammate.
-  - `inspect(target: "team" | "parent" | "self" | "<member>")` returns live
-    members, capacity, `available_agents`, and `available_models` on `"team"`,
-    or bounded history (with optional `cursor` / `limit`) on `"self"`,
-    `"parent"`, or a member (with released `memory` children retaining bounded
-    terminal receipts).
-  - `wait(members?, timeout_ms?)` blocks cleanly (default/max `120000` ms) and
-    wakes immediately on any consumable `Steer` input, watched member
-    settlement, or timeout while returning live member summaries.
-  - `control` supports `command: "cancel"` (`member`, optional `keep_inbox`) and
-    `command: "close"` (`member` or `scope: true`). Scope close retires the team, not the root Session; explicit root Session close still retires its team.
-  - Settled delegation associations retain `terminal_turn_id` alongside the
-    first task MessageId. The original tool state and parent result message
-    carry this endpoint, including through history replay, so a preview cannot
-    include a later task that reuses the same child Session.
-  - Each root scope enforces a single Host `max_active_team_members` ceiling
-    (default 12). Authorized Leads share that pool with the root; the scope
-    reserves capacity before creation or admission and reports it in team
-    inspection. `allow_delegation` grants permission, not a separate quota.
-  - `Host::session_pause` halts active Turns at their next safe step boundary
-    and cascades `PauseReason::ParentPaused` recursively to open delegated
-    descendants (with newly registered delegations under a paused parent
-    inheriting `ParentPaused`). `Host::session_resume` clears `ParentPaused` on
-    descendants while preserving any explicitly paused (`PauseReason::Explicit`)
-    child or subtree; directly resuming a `ParentPaused` child unpauses it.
+- `agent` exposes six actions across Sessions in one Host trust domain:
+  - `create` records `created_by_session_id`. Without `text` the Session is
+    idle; with `text`, `AgentOwner` initializes it in the background and
+    `initial_task_id` gives the task first claim on the first Turn.
+  - `delegate` targets an existing Session without changing its Agent profile.
+    Native model/reasoning overrides last one Turn; ACP rejects overrides.
+  - `send` uses the ordinary batched Agent input lane without a result hook.
+  - `inspect` defaults to the caller's collaboration overview. Reading another
+    Session's history requires approval in `ask` mode.
+  - `wait` observes input or delegation settlement; a wakeup is not success.
+  - `control` cancels only the caller's own active delegation. Close is limited
+    to memory Sessions and persistent Sessions created by the caller. Pause
+    and resume affect only the addressed Session.
+- `session.delegate` returns admission facts. `StateEvent::Delegation` and
+  `session.delegations` expose execution separately from result delivery.
+  A queued task that never ran has no Turn ID. Unrelated queued messages or
+  later Turns cannot delay or replace the delegated Turn's outcome.
+- Stable `session_id` addresses and caller-local aliases are independent of
+  titles and message attribution. Dynamic delegation facts travel with
+  `Input context` for native and external ACP Turns; `<delegations>` reports
+  changes at the prompt tail, keeping `<session_context>` stable for KV reuse.
 
 ## Usage telemetry index
 
 `Host::usage_query` (`usage.query` RPC) owns all cross-session and scoped
 delegation-tree aggregation via single-ledger event-push tracking:
 - Maintains a single incremental ledger at `<data-root>/usage/index.json`
-  (`schema_version: 6`, compact pre-aggregated hourly rollups tracking
+  (`schema_version: 7`, compact pre-aggregated hourly rollups tracking
   per-session `last_activity_ms`, `delegated_by`, `delegation_root`,
   `member_name`, `messages`, and per-model/per-tool rollups). There is no
   separate `usage/ephemeral.jsonl`; on `session.delete`, `agent.delete`, or

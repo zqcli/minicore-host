@@ -43,6 +43,7 @@ fn fixture_with_host() -> (tempfile::TempDir, crate::storage::HostStore, Session
             agent.id().clone(),
             SessionData {
                 origin: SessionOrigin::User {},
+                created_by_session_id: None,
                 tree_parent: None,
                 forked_from: None,
                 inherited_history_len: 0,

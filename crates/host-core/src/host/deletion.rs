@@ -35,6 +35,7 @@ impl Host {
             )
         })?;
         let aid = req.target.agent_id.clone();
+        let mut removed = Vec::new();
         let (receipt, diags) = self.access.accept_execution(c, || {
             let gate = self.coordinate();
             gate.ensure_removable(&aid)?;
@@ -60,7 +61,7 @@ impl Host {
                 })?
             };
             let (children, diags) =
-                agent.claim_agent_delete_owned(&req.scope, &req.operation_id)?;
+                agent.claim_agent_delete_owned(&req.scope, &req.operation_id, &mut removed)?;
             let accepted = AgentDeleteAccepted {
                 lifecycle: AgentDeleteLifecycle::Retiring,
                 scope: req.scope.clone(),
@@ -96,6 +97,9 @@ impl Host {
             s.delete_tasks.insert(aid, task);
             Ok((receipt, diags))
         })?;
+        for (session, dropped) in removed {
+            session.settle_dropped_owned(dropped);
+        }
         crate::diagnostics::emit(diags);
         Ok(receipt)
     }

@@ -2,7 +2,6 @@
 //! The model stream is an explicit test fixture. No capability or owner is faked.
 use crate::support::gated_host::{Fixture, Resources};
 use crate::support::input_context;
-use minicore_host_core::team::TeamManager;
 use minicore_host_core::{Host, TurnSource};
 use minicore_host_protocol::*;
 use minicore_host_runtime::model::ModelMessage;
@@ -18,10 +17,7 @@ impl Fixture {
             minicore_host_core::HostSettings {
                 name: "persistent inspect fixture".into(),
             },
-            Arc::new(Resources {
-                calls,
-                scopes: TeamManager::new(),
-            }),
+            Arc::new(Resources { calls }),
         )
         .await
         .unwrap();
@@ -171,7 +167,7 @@ async fn actual_child_input_and_completion_notification_keep_sources_after_resta
         "delegate-persistent",
         json!({
             "action":"create",
-            "member":"persistent-child", "mode":"persistent", "text":"actual child input\n完整任务原文",
+            "alias":"persistent-child", "mode":"persistent", "text":"actual child input\n完整任务原文",
         }),
     );
     let a = tokio::time::timeout(Duration::from_secs(5), f.calls.recv())
@@ -192,6 +188,8 @@ async fn actual_child_input_and_completion_notification_keep_sources_after_resta
     assert_eq!(launch["result"]["accepted"]["delivery"], "accepted");
     let child = child_call.source.session.clone();
     assert_eq!(launch["session_id"], json!(child.session_id));
+    assert_eq!(launch["task_message_id"], launch["message_id"]);
+    assert_eq!(launch["snapshot"]["label"], "persistent-child");
     let child_input = MessageInput {
         message_id: serde_json::from_value(launch["message_id"].clone()).unwrap(),
         mode: MessageMode::FollowUp,
@@ -218,11 +216,11 @@ async fn actual_child_input_and_completion_notification_keep_sources_after_resta
         &context.source,
         MessageSource::Agent {
             source,
-            member: Some(member),
+            member: None,
             relation: Some(AgentMessageRelation::Child),
             message_kind: Some(AgentMessageKind::Result),
             ..
-        } if source == &child && member == "persistent-child"
+        } if source == &child
     ));
     let notification_source = context.source.clone();
     assert_eq!(context.in_reply_to, Some(child_input.message_id.clone()));
@@ -259,7 +257,7 @@ async fn actual_child_input_and_completion_notification_keep_sources_after_resta
         &parent.agent_id,
     );
     notification_expected["delegations"] = json!([DelegationAssociation {
-        root: Some(parent.clone()),
+        root: None,
         parent: parent.clone(),
         origin: ToolCallRef {
             turn_id: start.source.turn.turn_id.clone(),
@@ -270,6 +268,10 @@ async fn actual_child_input_and_completion_notification_keep_sources_after_resta
         task_message_id: child_input.message_id.clone(),
         outcome: Some(TurnOutcome::Completed),
         terminal_turn_id: Some(child_call.source.turn.turn_id.clone()),
+        terminal: Some(DelegationTerminal::Executed {
+            turn_id: child_call.source.turn.turn_id.clone(),
+            outcome: TurnOutcome::Completed,
+        }),
     }]);
     let child_result_expected = with_result_identity(child_expected.clone());
     let notification_result_expected = with_result_identity(notification_expected.clone());
@@ -287,6 +289,29 @@ async fn actual_child_input_and_completion_notification_keep_sources_after_resta
     drop(f);
 
     let f = Fixture::open(&path).await;
+    assert_eq!(
+        f.host
+            .session_info(&f.connection.caller(), &(&child).into())
+            .unwrap()
+            .created_by_session_id
+            .as_ref(),
+        Some(&parent.session_id)
+    );
+    let lookup = f
+        .host
+        .session_delegations(
+            &f.connection.caller(),
+            SessionDelegationsRequest {
+                target: Some((&parent).into()),
+                task_message_id: Some(child_input.message_id),
+                operation_id: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        lookup.lookup,
+        Some(DelegationLookupStatus::NotRetained {})
+    ));
     assert_eq!(history_rows(&f, &child).await, vec![child_expected]);
     assert_eq!(
         result_rows(&f, &child_call.source).await,

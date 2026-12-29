@@ -36,13 +36,14 @@ fn idle_closed_memory_reclaims_bodies_and_root_without_a_runtime() {
     let retained = session.clone();
     assert_eq!(session.history(&connection.caller()).unwrap().len(), 1);
     assert!(DataRoot::acquire(dir.path().join("root")).is_err());
-    let (_, records) = session
+    let (_, records, dropped) = session
         .begin_close_owned(
             OperationId::new().unwrap(),
             BindingExpectation::Current {},
             None,
         )
         .unwrap();
+    session.settle_dropped_owned(dropped);
     diagnostic::emit(records);
     assert!(session.release_closed_immediately_owned().unwrap());
     session.reclaim_released_memory_owned().unwrap();

@@ -9,6 +9,7 @@ use crate::runtime_resources::{
     approval_policy,
     prompt::{PrefixConfigKey, build_external_agent_context, build_external_agent_prompt},
     resolver::{ProductionResources, session_invalid},
+    team_tail::delegation_snapshot_provider,
 };
 use crate::{
     BoundExternalAgentResources, ExternalAgentRunner, ExternalAgentTurnRequest,
@@ -297,31 +298,14 @@ impl ProductionResources {
             binding.remote_generation,
         )?;
         let external_agent_session_id = binding.source().session.session_id.clone();
-        let agent_context_params =
-            config
-                .tools
-                .iter()
-                .any(|tool| tool.name == "agent")
-                .then(|| {
-                    (
-                        binding.source().clone(),
-                        self.models.clone(),
-                        binding.capability(),
-                        Arc::clone(&self.scopes),
-                    )
-                });
-
-        let external_agent_team_snapshot: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>> =
-            agent_context_params
-                .as_ref()
-                .map(|(source, _, capability, scopes)| {
-                    let tail_session = source.session.clone();
-                    let tail_scopes = Arc::clone(scopes);
-                    let tail_capability = capability.clone();
-                    Arc::new(move || {
-                        tail_scopes.render_current_team_block(&tail_session, &tail_capability)
-                    }) as Arc<dyn Fn() -> Option<String> + Send + Sync>
-                });
+        let agent_context_params = config
+            .tools
+            .iter()
+            .any(|tool| tool.name == "agent")
+            .then(|| (self.models.names().clone(), binding.capability()));
+        let external_agent_team_snapshot = agent_context_params
+            .as_ref()
+            .map(|(_, capability)| delegation_snapshot_provider(capability.clone()));
 
         let environment_exclusions = binding.tool_environment_exclusions()?;
         let selected = self.bind_tools(
@@ -330,12 +314,17 @@ impl ProductionResources {
             binding,
             workspace.as_ref(),
         )?;
-        let policy = approval_policy(config.execution.approval, workspace.as_deref(), &selected);
+        let policy = approval_policy(
+            config.execution.approval,
+            workspace.as_deref(),
+            &selected,
+            agent_context_params.as_ref().map(|(_, turn)| turn.clone()),
+        );
         let tool_specs = selected.specs().to_vec();
 
         // Non-native prompt assembly evaluated lazily once Turn capability is active:
         // `host` + non-empty `role` + non-empty `instructions` + live `available_agents`
-        // (and child `delegation` + `subagent` protocol only when delegated).
+        // and the generic collaboration protocol when `agent` is bound.
         // Existing Sessions reuse their pinned prefix across reloads until compaction.
         let prompts = self.prompts.clone();
         let session_prefixes = self.session_prefixes.clone();
@@ -347,18 +336,9 @@ impl ProductionResources {
                 {
                     return cached;
                 }
-                let agent_ctx =
-                    agent_context_params
-                        .as_ref()
-                        .map(|(source, models, capability, scopes)| {
-                            build_external_agent_context(
-                                source,
-                                models.names(),
-                                capability,
-                                scopes,
-                                prompts.effective_subagent(),
-                            )
-                        });
+                let agent_ctx = agent_context_params.as_ref().map(|(models, capability)| {
+                    build_external_agent_context(models, capability, prompts.effective_subagent())
+                });
                 let built = build_external_agent_prompt(
                     &prompts.host,
                     &prefix_key.role.instructions,

@@ -131,43 +131,15 @@ fn authoritative_directive_filters_agent_results_and_peers_by_session_role() {
     );
     let parent_untyped = MessageSource::agent(parent.clone());
 
-    // Top-level session: only User inputs are authoritative directives.
-    assert!(is_authoritative_directive(
-        Some(&MessageSource::User {}),
-        None
-    ));
-    assert!(!is_authoritative_directive(Some(&child_result), None));
-    assert!(!is_authoritative_directive(
-        Some(&MessageSource::automation("fixture".parse().unwrap())),
-        None,
-    ));
-    assert!(!is_authoritative_directive(Some(&parent_steer), None));
-    assert!(!is_authoritative_directive(Some(&peer_message), None));
-
-    // Delegated subagent: User and direct Parent Task/Message are authoritative;
-    // child results and peer messages are not.
-    assert!(is_authoritative_directive(
-        Some(&MessageSource::User {}),
-        Some(&parent)
-    ));
-    assert!(is_authoritative_directive(
-        Some(&parent_task),
-        Some(&parent)
-    ));
-    assert!(is_authoritative_directive(
-        Some(&parent_steer),
-        Some(&parent)
-    ));
-    assert!(is_authoritative_directive(
-        Some(&parent_untyped),
-        Some(&parent)
-    ));
-    assert!(!is_authoritative_directive(
-        Some(&child_result),
-        Some(&parent)
-    ));
-    assert!(!is_authoritative_directive(
-        Some(&peer_message),
-        Some(&parent)
-    ));
+    assert!(is_authoritative_directive(Some(&MessageSource::User {})));
+    assert!(is_authoritative_directive(Some(&parent_task)));
+    for other in [
+        &child_result,
+        &parent_steer,
+        &peer_message,
+        &parent_untyped,
+        &MessageSource::automation("fixture".parse().unwrap()),
+    ] {
+        assert!(!is_authoritative_directive(Some(other)));
+    }
 }

@@ -70,6 +70,7 @@ fn approval_policy(
     mode: ApprovalMode,
     workspace: Option<&Workspace>,
     tools: &minicore_host_runtime::tools::ToolSet,
+    turn: Option<crate::TurnCapability>,
 ) -> Arc<approval::Policy> {
     Arc::new(approval::Policy::new(
         mode,
@@ -80,5 +81,6 @@ fn approval_policy(
             .iter()
             .any(|s| s.name().as_str() == crate::FIND_HISTORY_TOOL_NAME),
         workspace.map(|ws| ws.root().to_path_buf()),
+        turn,
     ))
 }

@@ -623,7 +623,7 @@ async fn subagent_inherits_web_search_on_responses_overrides_and_omits_on_chat()
                         "agent",
                         json!({
                             "action": "create",
-                            "member": "search-inherited",
+                            "alias": "search-inherited",
                             "text": "search web with inherited mode"
                         }),
                     ),
@@ -632,7 +632,7 @@ async fn subagent_inherits_web_search_on_responses_overrides_and_omits_on_chat()
                         "agent",
                         json!({
                             "action": "create",
-                            "member": "chat-child",
+                            "alias": "chat-child",
                             "model": "chat-model",
                             "text": "work on chat completions model"
                         }),

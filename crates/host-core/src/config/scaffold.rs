@@ -1,8 +1,9 @@
 //! Initial examples are native configuration values and never contain secrets.
 use crate::config::{
-    DEFAULT_MAX_ACTIVE_TEAM_MEMBERS, LogOutput, LogSettings, ProviderApi, RemoteSettings,
-    default_coding_role_prompt, default_compaction_continuation_prompt, default_compaction_prompt,
-    default_host_prompt, default_subagent_prompt,
+    DEFAULT_MAX_ACTIVE_DELEGATIONS, DEFAULT_MAX_DELEGATION_DEPTH, LogOutput, LogSettings,
+    ProviderApi, RemoteSettings, default_coding_role_prompt,
+    default_compaction_continuation_prompt, default_compaction_prompt, default_host_prompt,
+    default_subagent_prompt,
     directory::{
         AgentFile, AgentSessionDefaultsFile, ExtensionsFile, HostFile, HostPromptsFile, RoleFile,
         file_error,
@@ -91,7 +92,8 @@ pub fn create_config_directory(
         }],
         tools: tools.clone(),
         model_retries: crate::config::host::default_model_retries(),
-        max_active_team_members: DEFAULT_MAX_ACTIVE_TEAM_MEMBERS,
+        max_active_delegations: DEFAULT_MAX_ACTIVE_DELEGATIONS,
+        max_delegation_depth: DEFAULT_MAX_DELEGATION_DEPTH,
         workspace_roots: vec![workspace.clone()],
         network: BTreeMap::new(),
         remote: RemoteSettings::default(),

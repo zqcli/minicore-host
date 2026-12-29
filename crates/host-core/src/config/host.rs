@@ -22,11 +22,17 @@ use crate::config::{
 /// Diagnostic logging configuration settings.
 pub type LogSettings = LogDescription;
 
-/// Default active delegation limit per root team, excluding the root.
-pub const DEFAULT_MAX_ACTIVE_TEAM_MEMBERS: NonZeroUsize = NonZeroUsize::new(12).unwrap();
+/// Default Host-wide limit on active and reserved delegations.
+pub const DEFAULT_MAX_ACTIVE_DELEGATIONS: NonZeroUsize = NonZeroUsize::new(12).unwrap();
+/// Default maximum nesting depth of a delegation chain.
+pub const DEFAULT_MAX_DELEGATION_DEPTH: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
-pub(crate) const fn default_max_active_team_members() -> NonZeroUsize {
-    DEFAULT_MAX_ACTIVE_TEAM_MEMBERS
+pub(crate) const fn default_max_active_delegations() -> NonZeroUsize {
+    DEFAULT_MAX_ACTIVE_DELEGATIONS
+}
+
+pub(crate) const fn default_max_delegation_depth() -> NonZeroUsize {
+    DEFAULT_MAX_DELEGATION_DEPTH
 }
 
 pub(crate) const fn default_model_retries() -> u8 {
@@ -59,9 +65,12 @@ pub struct HostConfig {
     pub extensions: BTreeMap<ExtensionId, super::ExtensionDeclaration>,
     /// Available selections from core and extension tools.
     pub tools: Vec<ToolBinding>,
-    /// Maximum active delegated members in each root team (not its root).
-    #[serde(default = "default_max_active_team_members")]
-    pub max_active_team_members: NonZeroUsize,
+    /// Maximum combined number of active and reserved delegations across the Host.
+    #[serde(default = "default_max_active_delegations")]
+    pub max_active_delegations: NonZeroUsize,
+    /// Maximum nesting depth of a delegation chain.
+    #[serde(default = "default_max_delegation_depth")]
+    pub max_delegation_depth: NonZeroUsize,
     /// Explicit directory-picker roots. Empty exposes no directories.
     #[serde(default)]
     pub workspace_roots: Vec<String>,
@@ -85,7 +94,8 @@ impl Default for HostConfig {
             inline_secrets: InlineSecrets::default(),
             extensions: BTreeMap::new(),
             tools: Vec::new(),
-            max_active_team_members: DEFAULT_MAX_ACTIVE_TEAM_MEMBERS,
+            max_active_delegations: DEFAULT_MAX_ACTIVE_DELEGATIONS,
+            max_delegation_depth: DEFAULT_MAX_DELEGATION_DEPTH,
             workspace_roots: Vec::new(),
             network: BTreeMap::new(),
             remote: RemoteSettings::default(),

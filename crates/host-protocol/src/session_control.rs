@@ -76,7 +76,6 @@ crate::control_receipt!(SessionCloseReceipt, SessionCloseResult, agent_id: Agent
 #[serde(rename_all = "snake_case")]
 pub enum PauseReason {
     Explicit,
-    ParentPaused,
     UnloadedWithInput,
 }
 crate::validated_dto!(BlockReason, BlockReasonWire {

@@ -336,12 +336,17 @@ impl Host {
             self.schedule_usage_flush();
         }
         let mut extra = Vec::new();
+        let mut faults = BTreeMap::new();
         for session in self.all_sessions() {
-            if let Some(labels) = session.usage_query_labels(&req)? {
+            if let Some((labels, fault)) = session.usage_query_labels() {
+                if let Some(fault) = fault {
+                    faults.insert(labels.session_id.clone(), fault);
+                }
                 extra.push(labels);
             }
         }
-        Ok(self.ledger().query(&req, now_unix_ms(), &extra))
+        self.ledger()
+            .query_checked(&req, now_unix_ms(), &extra, &faults)
     }
 }
 

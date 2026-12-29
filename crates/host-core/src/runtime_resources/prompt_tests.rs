@@ -39,7 +39,7 @@ fn team_tail_registry_anchors_append_only_and_resets_on_compaction() {
     assert_eq!(idx0, None);
 
     // Step 1: subagent spawned -> appended at tail (index 1).
-    let snap1 = "<current-team>\ncapacity: 1/12 (running=1, idle=0, closed=0)\n- w1 | state=running\n</current-team>";
+    let snap1 = "<delegations>\nworker: running\n</delegations>";
     let (out1, idx1) = registry.project_with_anchors(
         &session_id,
         h0.first().map(HistoryHead::from),
@@ -64,7 +64,7 @@ fn team_tail_registry_anchors_append_only_and_resets_on_compaction() {
     assert_eq!(idx2, Some(vec![0, 2]));
 
     // Step 3: snapshot changes -> snap1 stays verbatim at index 1, snap2 appended at tail!
-    let snap2 = "<current-team>\ncapacity: 0/12 (running=0, idle=1, closed=0)\n- w1 | state=idle\n</current-team>";
+    let snap2 = "<delegations>\nworker: completed\n</delegations>";
     let (out3, idx3) = registry.project_with_anchors(
         &session_id,
         h2.first().map(HistoryHead::from),
@@ -127,6 +127,15 @@ fn team_tail_replaces_the_same_position_and_resets_after_history_shrinks() {
     let (shorter, indices) = project(1, "latest");
     assert_eq!(indices, Some(vec![0]));
     assert_eq!(shorter, [user_msg("item"), user_msg("latest")]);
+}
+
+#[test]
+fn collaboration_protocol_omits_blank_text_and_normalizes_line_endings() {
+    assert_eq!(render_subagent_protocol(" \r\n\t"), None);
+    assert_eq!(
+        render_subagent_protocol("  a\r\nb\rc\n").as_deref(),
+        Some("<subagent_protocol>\na\nb\nc\n</subagent_protocol>")
+    );
 }
 
 #[test]

@@ -3,16 +3,85 @@
 use super::{AutomationPolicy, CallerContext, forbidden};
 use crate::diagnostics::Record;
 use crate::observation::{
-    MAX_AUTOMATION_FRAME_BYTES, MAX_AUTOMATION_SUB_BYTES, MAX_AUTOMATION_SUB_EVENTS,
+    ActivityEvent, MAX_AUTOMATION_FRAME_BYTES, MAX_AUTOMATION_SUB_BYTES, MAX_AUTOMATION_SUB_EVENTS,
     ObservationEvent, ObservationNotification, StateEvent,
 };
 use minicore_host_protocol::{
-    EventCategory, Fault, FaultKind, ResyncRequired, SubscribeRequest, SubscriptionId,
-    SubscriptionPush, SubscriptionScope,
+    DelegationSnapshot, EventCategory, Fault, FaultKind, ResyncRequired, SubscribeRequest,
+    SubscriptionId, SubscriptionPush, SubscriptionScope,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, mpsc};
+
+/// Match the same endpoints for baseline and live events. Each Turn belongs
+/// only to its own Session; a queued task has no target Turn yet.
+pub(crate) fn matches_delegation(snapshot: &DelegationSnapshot, scope: &SubscriptionScope) -> bool {
+    let caller = snapshot.caller.as_ref();
+    match scope {
+        SubscriptionScope::Host { host_id } => snapshot.host_id == *host_id,
+        SubscriptionScope::Agent { host_id, agent_id } => {
+            snapshot.host_id == *host_id
+                && (snapshot.target.agent_id == *agent_id
+                    || caller.is_some_and(|c| c.agent_id == *agent_id))
+        }
+        SubscriptionScope::Session { session_id } => {
+            snapshot.target.session_id == *session_id
+                || caller.is_some_and(|c| c.session_id == *session_id)
+        }
+        SubscriptionScope::Turn {
+            session_id,
+            turn_id,
+        } => {
+            (snapshot.target.session_id == *session_id
+                && snapshot.execution.turn_id() == Some(turn_id))
+                || (caller.is_some_and(|c| c.session_id == *session_id)
+                    && snapshot
+                        .origin
+                        .as_ref()
+                        .is_some_and(|o| o.turn_id == *turn_id))
+        }
+    }
+}
+
+impl StateEvent {
+    pub(crate) fn strip_automation_delegations(&mut self) {
+        match self {
+            Self::Session { data, .. } => data.delegation = None,
+            Self::Toolcall { data, .. } => data.delegations.clear(),
+            _ => {}
+        }
+    }
+}
+
+// Share the original frame unless a nested association needs removal. Size
+// accounting and delivery must see exactly the same projected payload.
+fn automation_event(event: &ObservationEvent) -> Cow<'_, ObservationEvent> {
+    use ActivityEvent::{MessageAccepted, MessageBound, SessionClosed};
+    let has_associations = match event {
+        ObservationEvent::State(StateEvent::Session { data, .. })
+        | ObservationEvent::Activity(SessionClosed { data, .. }) => data.delegation.is_some(),
+        ObservationEvent::State(StateEvent::Toolcall { data, .. }) => !data.delegations.is_empty(),
+        ObservationEvent::Activity(MessageAccepted { data, .. } | MessageBound { data, .. }) => {
+            !data.delegations.is_empty()
+        }
+        _ => false,
+    };
+    if !has_associations {
+        return Cow::Borrowed(event);
+    }
+    let mut projected = event.clone();
+    match &mut projected {
+        ObservationEvent::State(state) => state.strip_automation_delegations(),
+        ObservationEvent::Activity(SessionClosed { data, .. }) => data.delegation = None,
+        ObservationEvent::Activity(MessageAccepted { data, .. } | MessageBound { data, .. }) => {
+            data.delegations.clear()
+        }
+        _ => {}
+    }
+    Cow::Owned(projected)
+}
 
 pub(crate) struct Registration {
     pub connection: u64,
@@ -74,17 +143,22 @@ impl Registration {
         if !self.categories.contains(&category) || !event.matches(&self.scope) {
             return true;
         }
-        let notification = || {
+        let notification = |event| {
             ObservationNotification::Event(Box::new(SubscriptionPush {
                 subscription_id: id.clone(),
-                event: event.clone(),
+                event,
             }))
         };
         match &self.sender {
-            Sender::Unbounded(tx) => tx.send(notification()).is_ok(),
+            Sender::Unbounded(tx) => tx.send(notification(event.clone())).is_ok(),
             Sender::Bounded(channel) => {
                 if !automation_visible
-                    || matches!(event, ObservationEvent::State(StateEvent::Membership(_)))
+                    || matches!(
+                        event,
+                        ObservationEvent::State(
+                            StateEvent::Membership(_) | StateEvent::Delegation(_)
+                        )
+                    )
                     || !self
                         .automation_policy
                         .as_ref()
@@ -94,8 +168,14 @@ impl Registration {
                 }
                 // Subscription IDs have a fixed JSON width. Count once per publish,
                 // only when an automation consumer actually matches this event.
-                let size = encoded_bytes.get_or_insert_with(|| event_bytes(id, event));
-                channel.try_push_event(id, size.clone(), notification, resync_record)
+                let projected = automation_event(event);
+                let size = encoded_bytes.get_or_insert_with(|| event_bytes(id, &projected));
+                channel.try_push_event(
+                    id,
+                    size.clone(),
+                    || notification(projected.into_owned()),
+                    resync_record,
+                )
             }
         }
     }

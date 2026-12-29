@@ -34,17 +34,17 @@ mod persistent;
 mod query;
 mod rebind;
 pub(crate) use rebind::*;
+mod delegation;
 mod retirement;
 mod runner;
-mod team_slot;
 mod transcript;
 
 pub(crate) use controls::SessionCancelReceiptKind;
+pub(crate) use delegation::SessionSenderFacts;
 pub use live_output::baseline::SessionSubscription;
 pub use live_output::tool_stream::ToolOutputLease;
 pub(crate) use loading::SessionControlAction;
 pub use runner::tool_cleanup::TurnToolCleanup;
-pub(crate) use team_slot::SessionSenderFacts;
 
 use input::{InputLanes, QueuedInput, clear_inbox, take_batch};
 use runner::runtime_model_fault;
@@ -65,7 +65,6 @@ pub(in crate::session) struct LifecycleState {
     pub(in crate::session) lifecycle: SessionLifecycle,
     pub(in crate::session) end_reason: Option<String>,
     pub(in crate::session) paused: bool,
-    pub(in crate::session) parent_paused: bool,
     pub(in crate::session) pause_generation: u64,
     pub(in crate::session) unloaded_with_input: bool,
     pub(in crate::session) residency: Residency,
@@ -87,7 +86,6 @@ impl Default for LifecycleState {
             lifecycle: SessionLifecycle::Open,
             end_reason: None,
             paused: false,
-            parent_paused: false,
             pause_generation: 0,
             unloaded_with_input: false,
             residency: Residency::Unloaded,
@@ -124,7 +122,7 @@ impl LifecycleState {
     }
 
     pub(in crate::session) fn is_step_paused(&self) -> bool {
-        self.paused || self.parent_paused
+        self.paused
     }
 }
 
@@ -158,8 +156,9 @@ impl InboxState {
 
 pub(crate) struct SessionState {
     binding: SessionBinding,
-    rebind_barrier: Option<u64>,
-    team_retiring: bool,
+    rebind_barrier: Option<RebindBarrier>,
+    pending_settlements: usize,
+    initial_task_id: Option<MessageId>,
     pending_reconcile_op: Option<OperationId>,
     initial_delivery_pending: bool,
     metadata_revision: u64,
@@ -174,7 +173,6 @@ pub(crate) struct SessionState {
     pub(in crate::session) runner: runner::RunnerState,
     pub(in crate::session) compactor: compactor::CompactorState,
     pub(in crate::session) live_output: live_output::LiveOutputState,
-    pub(in crate::session) team: team_slot::TeamSlot,
     pub(in crate::session) external: runner::ExternalAgentState,
     pub(in crate::session) binding_epoch: u64,
 }
@@ -257,7 +255,8 @@ impl SessionController {
                 last_applied_agent_lifecycle_epoch: agent_lifecycle_epoch,
             },
             rebind_barrier: None,
-            team_retiring: false,
+            pending_settlements: 0,
+            initial_task_id: None,
             pending_reconcile_op: None,
             initial_delivery_pending: false,
             metadata_revision: 0,
@@ -281,6 +280,7 @@ impl SessionController {
                 config,
                 delegated_by: None,
                 delegation_root: None,
+                created_by_session_id: None,
             },
             agent_enabled,
             controller_revision: 0,
@@ -292,7 +292,6 @@ impl SessionController {
             runner,
             compactor: compactor::CompactorState::default(),
             live_output: live_output::LiveOutputState::new(id.clone(), edits_complete),
-            team: team_slot::TeamSlot::default(),
             external: runner::ExternalAgentState::default(),
         };
         let snapshot = Self::make_snapshot(&state, &host_id, &incarnation, &agent_id, &id);
@@ -353,13 +352,7 @@ impl SessionController {
         policy: &AutomationPolicy,
     ) -> Result<(), Fault> {
         Self::check_automation_visible_locked(state, policy)?;
-        if state.initial_delivery_pending {
-            return Err(err(
-                FaultKind::SessionBusy,
-                "initial message delivery is pending",
-            ));
-        }
-        Ok(())
+        Self::check_initial_delivery(state)
     }
 
     fn available(state: &SessionState) -> Result<(), Fault> {
@@ -386,12 +379,6 @@ impl SessionController {
 
     fn open(state: &SessionState) -> Result<(), Fault> {
         Self::available(state)?;
-        if state.team.root_sealed {
-            return Err(err(
-                FaultKind::SessionLifecycleClosing,
-                "the root collaboration scope is closing",
-            ));
-        }
         match state.lifecycle.lifecycle {
             SessionLifecycle::Open => Ok(()),
             SessionLifecycle::Closing => Err(err(
@@ -414,16 +401,14 @@ impl SessionController {
             && !state.lifecycle.released
             && !state.lifecycle.reclaimed
             && state.lifecycle.lifecycle == SessionLifecycle::Open
-            && !state.team.root_sealed
+            && !state.initial_delivery_pending
             && !state.lifecycle.paused
-            && !state.lifecycle.parent_paused
             && state.compactor.active.is_none()
             && !state.lifecycle.unloaded_with_input
             && state.agent_enabled.load(Ordering::SeqCst)
             && state.lifecycle.block_reason.is_none()
     }
 
-    #[cfg(test)]
     pub(crate) fn session_ref(&self) -> SessionRef {
         SessionRef {
             agent_id: self.agent_id(),

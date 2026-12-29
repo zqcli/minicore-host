@@ -9,7 +9,6 @@ use crate::runtime_resources::{
     prompt::{BoundPrompt, SessionPrefixCache, TeamTailRegistry},
     workspaces::WorkspaceBindings,
 };
-use crate::team::{AgentTool, TeamManager};
 use crate::workspace::Workspace;
 use crate::{
     BoundCompactionResources, BoundResources, CompactionPrompts, CompactionResourceFuture,
@@ -36,7 +35,6 @@ pub(crate) struct ProductionResources {
     pub(super) networks: BTreeMap<String, Result<OutboundTransport, Fault>>,
     pub(super) network_overrides: Mutex<BTreeMap<String, String>>,
     pub(super) model_variants: Mutex<BTreeMap<(ModelRef, String), Arc<dyn Model>>>,
-    pub(super) scopes: Arc<TeamManager>,
     pub(super) enabled: std::collections::BTreeSet<String>,
     pub(super) prompts: Arc<HostPrompts>,
     pub(super) model_retries: u8,
@@ -135,9 +133,9 @@ impl ProductionResources {
                     binding.capability(),
                 ));
             } else if name == "agent" {
-                builder.register(AgentTool::new(
+                builder.register(crate::collaboration::AgentTool::new(
                     binding.capability(),
-                    Arc::clone(&self.scopes),
+                    binding.collaboration()?,
                 ));
             } else if let Some(tool) = local.as_ref().and_then(|l| l.tool(name)) {
                 builder.register(tool);
@@ -233,6 +231,7 @@ impl ProductionResources {
             self.build_native_prompt(config, binding.as_ref(), workspace.clone(), true);
 
         let model = self.resolve_model(config)?;
+        let turn = binding.as_ref().map(PreparedTurnBinding::capability);
         let selected = match binding {
             Some(binding) => self.bind_tools(
                 &config.tools,
@@ -253,7 +252,12 @@ impl ProductionResources {
                 ));
             }
         };
-        let policy = approval_policy(config.execution.approval, workspace.as_deref(), &selected);
+        let policy = approval_policy(
+            config.execution.approval,
+            workspace.as_deref(),
+            &selected,
+            turn,
+        );
         let execution = ExecutionConfig::new(
             model,
             config.reasoning,
@@ -336,9 +340,6 @@ impl ResourceResolver for ProductionResources {
             self.invalidate_session_prefix(session_id);
             self.clear_team_tail(session_id);
         }
-    }
-    fn team_manager(&self) -> Option<Arc<TeamManager>> {
-        Some(self.scopes.clone())
     }
     fn clear_team_tail(&self, session_id: &SessionId) {
         self.team_tails.remove(session_id);

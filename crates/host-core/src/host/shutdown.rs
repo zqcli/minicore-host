@@ -146,6 +146,11 @@ impl Host {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            let collaboration_changed = self.collaboration.changed.notified();
+            tokio::pin!(collaboration_changed);
+            collaboration_changed.as_mut().enable();
+            let epoch_before = self.collaboration.handoff_epoch();
+            let inflight_before = self.collaboration.inflight_work();
             let (lifecycle, force, children, creating, c_fault) = {
                 let s = self.lock_state();
                 let cf = s.creations.values().find_map(|r| {
@@ -177,29 +182,46 @@ impl Host {
                     fault.or(st.fault),
                 );
             }
-            {
-                let mut s = self.lock_state();
-                if s.shutdown_fault != fault {
-                    s.shutdown_fault = fault.clone();
-                    self.process_changed.notify_waiters();
-                }
-                if lifecycle == HostLifecycle::Draining
-                    && drained
-                    && fault.is_none()
-                    && s.lifecycle == HostLifecycle::Draining
-                    && s.creating == 0
-                {
-                    s.lifecycle = HostLifecycle::Stopping;
-                    self.access
-                        .set_host_lifecycle_owned(HostLifecycle::Stopping);
-                    drop(s);
-                    self.lifecycle_record("host.stopping", "stopping", mode, Some(op.clone()))
-                        .emit();
-                    self.notify_process();
-                    continue;
-                }
+            // Serialize the final lifecycle transition with admission. Only atomic
+            // counters are read here: the collaboration mutex is never nested.
+            let transitioned = self
+                .access
+                .accept_internal_owned(|| {
+                    let mut s = self.lock_state();
+                    if s.shutdown_fault != fault {
+                        s.shutdown_fault = fault.clone();
+                        self.process_changed.notify_waiters();
+                    }
+                    if lifecycle == HostLifecycle::Draining
+                        && drained
+                        && fault.is_none()
+                        && s.lifecycle == HostLifecycle::Draining
+                        && s.creating == 0
+                        && s.directory_writes == 0
+                        && s.deleting == 0
+                        && inflight_before == 0
+                        && self.collaboration.inflight_work() == 0
+                        && self.collaboration.handoff_epoch() == epoch_before
+                    {
+                        s.lifecycle = HostLifecycle::Stopping;
+                        self.access
+                            .set_host_lifecycle_owned(HostLifecycle::Stopping);
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })
+                .expect("infallible lifecycle check");
+            if transitioned {
+                self.lifecycle_record("host.stopping", "stopping", mode, Some(op.clone()))
+                    .emit();
+                self.notify_process();
+                continue;
+            }
+            if self.collaboration.handoff_epoch() != epoch_before {
+                continue;
             }
             if stopping
+                && self.collaboration.inflight_work() == 0
                 && quiescent
                 && fault.is_none()
                 && self.complete_stopping(mode, &op, children).await
@@ -207,7 +229,7 @@ impl Host {
                 return;
             }
             self.publish_host_state_owned();
-            notified.await;
+            tokio::select! {_ = notified=>{}, _=collaboration_changed=>{}}
         }
     }
 

@@ -88,6 +88,7 @@ fn queued_inputs_validate_each_fifo_without_inventing_global_order_or_turn() {
         queue,
         order,
         received_at: None,
+        delegation_task_id: None,
         delegations: Vec::new(),
     };
     let list = InputList {

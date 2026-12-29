@@ -1,7 +1,7 @@
 # MiniCore Host executable and transports
 
 > - **Purpose**: Standalone Host startup, built-ins and transport ownership.
-> - **Baseline**: `0.26.2` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.27.0` · **Updated**: `2026-12-29`
 > - **Update when**: Changing the executable, built-ins or transport behavior.
 
 `minicore-host` assembles the existing Host owners, canonical persistent storage,
@@ -56,9 +56,10 @@ complete shared-provider example and the flat-list migration. For Responses,
 The outbound default is SSE. Choosing WSS does not
 enable the Host's [client listener](#wss-and-client-ownership).
 
-The builtins are `read`, `write`, `edit`, `apply_patch`, `bash`, and the flat-schema five-action
-`agent` tool (`create`, `send`, `inspect`, `wait`, `control`). Registration does
-not enable tools:
+The builtins are `read`, `write`, `edit`, `apply_patch`, `bash`, and the flat-schema
+`agent` tool. Its six actions are `create` (delegate to a new Session), `delegate`
+(delegate to an existing Session), `send` (ordinary message), `inspect`, `wait`,
+and `control`. Delegation covers one Turn. Registration does not enable tools:
 `HostConfig.tools` selects available definitions and each Session's `tools`
 selects its bound set, both using entries such as `{"name":"read"}`. The
 template's empty list intentionally enables none. [`apply_patch`](../../docs/guide.md#multi-file-patches)
@@ -260,6 +261,32 @@ remain `CallError::Business(Fault)`; connection and protocol failures preserve
 those separate error branches. A response arriving later is consumed under its
 original transport ID and does not execute another request.
 
+### Delegation and Session waits
+
+- `SessionClient::delegate(binding, operation_id, text, model, reasoning, options)`
+  calls `session.delegate` for the addressed Session. Text must be nonblank;
+  optional model and reasoning selections apply only to that Turn. To supply a
+  `message_id`, use `SessionClient::delegate_request(SessionDelegateRequest, options)`
+  or `HostClient::session_delegate` with the same request and options.
+  The receipt's `result` contains `task_message_id`, `accepted` and `snapshot`.
+- `SessionClient::delegations(options)` lists incoming and outgoing delegations.
+  `HostClient::session_delegations(SessionDelegationsRequest, options)` also supports
+  exact lookup by `task_message_id` or `operation_id`, optionally scoped to a Session.
+  `session.delegate` requires operation rights; `session.delegations` permits reads.
+  Neither RPC is available to Automation.
+- `HostClient::wait_delegation(task_message_id, target, options)` returns
+  `NotRetained` or `Found` with a terminal execution snapshot. Check `execution`
+  for the outcome; `delivery` can still be `pending` when execution ends.
+- `SessionClient::wait_idle(options)` returns a `SessionSnapshot` when no Turn,
+  preparation, compaction, result handoff or queued input remains. A paused,
+  blocked, closing or closed Session returns its actual snapshot immediately.
+  Inspect `status` and `last_outcome` before drawing conclusions about success.
+
+Both waits subscribe to state before reading the authoritative snapshot. They
+accept only newer matching revisions and repeat subscription and read on a
+stream gap or `events.resync_required`, within the original `CallOptions` deadline.
+Neither helper reconnects or cancels accepted work.
+
 ## Minimal framing and initialization
 
 `serve_stdio(host, reader, writer)` serves generic async IO whose trusted origin
@@ -336,7 +363,7 @@ directly in the receipt's `result`.
 
 ## Implemented routing scope
 
-`SUPPORTED_METHODS` contains all 60 SPEC §8 resource routes:
+`SUPPORTED_METHODS` contains all 61 SPEC §8 resource routes:
 
 - Host: `host.info`, `host.config.get`, `host.reload`, `host.shutdown`, `host.extensions`.
 - Extensions: `extension.call` requires operation right and follows the command's `host` or `session` scope. Command-specific pagination or versioning belongs in `args` and returned `data`.
@@ -347,7 +374,8 @@ directly in the receipt's `result`.
 - Changes: `changes.list`, `changes.diff`.
 - Agent: `agent.create`, `agent.get`, `agent.list`, `agent.update`, `agent.start`,
   `agent.stop`, `agent.delete`.
-- Binding and team: `session.rebind.preview`, `session.rebind`, `session.reconcile`, `team.retire_scope`.
+- Binding: `session.rebind.preview`, `session.rebind`, `session.reconcile`.
+- Delegation: `session.delegate`, `session.delegations`.
 - Session: `session.create`, `session.get`, `session.list`, `session.update`, `session.state`,
   `session.load`, `session.unload`, `session.pause`, `session.resume`,
   `session.cancel`, `session.close`, `session.delete`, `session.history.read`,
@@ -517,7 +545,8 @@ subscription ID while setup is pending, and registers the returned baseline
 without resurrecting an already ended stream. A late result from timed-out or
 abandoned setup cancels only its actual registration. It neither closes the
 shared connection nor repeats business execution. Old unsubscribe/resync frames
-cannot affect a new subscription. Reconnection and resubscription remain explicit.
+cannot affect a new subscription. Raw stream consumers handle resubscription
+explicitly; the [SDK waits](#delegation-and-session-waits) manage their own streams.
 
 `OutputBuffer` is an optional client-owned helper for one exact source/channel.
 It accepts the initial watermark, actual output/completion events and range-read

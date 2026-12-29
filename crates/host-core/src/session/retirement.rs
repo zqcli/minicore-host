@@ -45,7 +45,7 @@ impl SessionController {
     }
 
     pub(crate) fn begin_host_shutdown_owned(&self, force: bool) {
-        let (handle, record) = {
+        let (handle, record, dropped) = {
             let mut state = self.lock();
             if state.lifecycle.host_draining && (!force || state.lifecycle.host_stopping) {
                 return;
@@ -60,10 +60,10 @@ impl SessionController {
             state.lifecycle.host_stopping |= force;
             if force {
                 Self::cancel_compaction_locked(&mut state);
-                state.team.seal_root();
             }
+            let mut dropped = Vec::new();
             let handle = if state.lifecycle.host_stopping {
-                clear_inbox(&mut state);
+                dropped = clear_inbox(&mut state).dropped;
                 state.runner.active.as_mut().and_then(|active| {
                     active
                         .claim_cancel()
@@ -74,13 +74,13 @@ impl SessionController {
             };
             self.publish(&mut state);
             let record = self.cancel_claim_record(&state, claimed, "host_force", None, true);
-            (handle, record)
+            (handle, record, dropped)
         };
         diagnostic::emit(record);
         if let Some(h) = handle {
             h.cancel();
         }
-        self.handoff_delegation_owned();
+        self.settle_dropped_owned(dropped);
     }
 
     pub(crate) fn shutdown_status_owned(&self) -> SessionShutdownStatus {
@@ -131,6 +131,7 @@ impl SessionController {
 
     pub(in crate::session) fn work_settled(s: &SessionState) -> bool {
         s.rebind_barrier.is_none()
+            && !s.initial_delivery_pending
             && s.runner.active.is_none()
             && s.compactor.active.is_none()
             && !s.runner.preparing
@@ -138,8 +139,7 @@ impl SessionController {
             && !s.metadata.activity_saving
             && s.metadata.update_saving == 0
             && s.lifecycle.close_fault.is_none()
-            && !s.team.handoff_pending
-            && s.team.active_child.is_none()
+            && s.pending_settlements == 0
     }
 
     pub(crate) async fn release_host_resources_owned(self: &Arc<Self>) -> Result<(), Fault> {
@@ -150,7 +150,6 @@ impl SessionController {
                 .expect("Session store mutex poisoned")
                 .take(),
         );
-        self.scope_root_closed_owned();
         Ok(())
     }
 
@@ -196,7 +195,6 @@ impl SessionController {
             }
         }
         self.drop_handles_and_mark_released(false);
-        self.scope_root_closed_owned();
         Ok(true)
     }
 
@@ -217,7 +215,6 @@ impl SessionController {
 
     pub(crate) async fn release_closed_resources_owned(self: &Arc<Self>) -> Result<(), Fault> {
         self.release_resources(true).await?;
-        self.scope_root_closed_owned();
         Ok(())
     }
 
@@ -359,13 +356,14 @@ impl SessionController {
 
     pub(crate) fn is_quiescent_owned(&self) -> bool {
         let s = self.lock();
-        s.runner.active.is_none()
+        !s.initial_delivery_pending
+            && s.runner.active.is_none()
             && !s.runner.preparing
             && !s.runner.driver_running
             && s.compactor.active.is_none()
             && !s.metadata.activity_saving
             && s.metadata.update_saving == 0
-            && !s.team.handoff_pending
+            && s.pending_settlements == 0
     }
 
     pub(crate) async fn wait_quiescent_owned(&self) {

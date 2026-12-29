@@ -15,7 +15,7 @@ use tokio::io::{AsyncWriteExt, BufReader};
 // A deliberately delayed transport peer; this is not a production Host server.
 // It forwards selected calls into the actual Host and controls response bytes to
 // isolate client-side clock/framing behavior independently of owner scheduling.
-async fn delayed_peer(info: ConnectionInfo) -> (HostClient, RawPeer) {
+pub(super) async fn delayed_peer(info: ConnectionInfo) -> (HostClient, RawPeer) {
     let (client, peer) = tokio::io::duplex(256);
     let (input, output) = tokio::io::split(client);
     let (reader, writer) = tokio::io::split(peer);

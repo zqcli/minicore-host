@@ -3,6 +3,12 @@ use super::*;
 use crate::persistence::{DiskWriteError, disk, disk_write};
 use history_projection::{ProjectionScope, select_history};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RebindBarrier {
+    Probing(u64),
+    Executing(u64),
+}
+
 pub(super) struct SessionBinding {
     pub(super) agent_id: AgentId,
     pub(super) binding_revision: BindingRevision,
@@ -21,6 +27,7 @@ pub(crate) struct RebindSessionSnapshot {
 }
 
 pub(crate) struct RebindPreviewSource {
+    pub blockers: Vec<RebindBlockerKind>,
     pub agent_id: AgentId,
     pub binding_revision: BindingRevision,
     pub config_revision: ConfigRevision,
@@ -52,7 +59,7 @@ fn conflict() -> Fault {
 }
 
 fn require_barrier(s: &SessionState, id: u64) -> Result<(), Fault> {
-    (s.rebind_barrier == Some(id))
+    (s.rebind_barrier == Some(RebindBarrier::Executing(id)))
         .then_some(())
         .ok_or_else(conflict)
 }
@@ -123,18 +130,10 @@ impl SessionController {
         Ok(s.binding.binding_revision)
     }
 
-    pub(crate) fn try_acquire_rebind_barrier(
-        &self,
-        barrier_id: u64,
-        expected_binding: BindingExpectation,
-    ) -> Result<RebindSessionSnapshot, Fault> {
-        let mut s = self.lock();
-        let binding_revision = Self::check_binding(&s, expected_binding)?;
-        Self::check_team_admission(&s)?;
-        Self::open(&s)?;
-        Self::ensure_history_saved(&s)?;
-        if !Self::idle_for_reclaim_locked(&s)
-            || s.initial_delivery_pending
+    fn ensure_rebind_idle(s: &SessionState) -> Result<(), Fault> {
+        Self::open(s)?;
+        Self::ensure_history_saved(s)?;
+        if !Self::idle_for_reclaim_locked(s)
             || s.lifecycle.residency == Residency::Loading
             || s.lifecycle.host_stopping
             || s.lifecycle.host_draining
@@ -148,7 +147,18 @@ impl SessionController {
                 "Session must be idle with confirmed history and metadata",
             ));
         }
-        s.rebind_barrier = Some(barrier_id);
+        Ok(())
+    }
+
+    pub(crate) fn try_acquire_rebind_barrier(
+        &self,
+        barrier_id: u64,
+        expected_binding: BindingExpectation,
+    ) -> Result<RebindSessionSnapshot, Fault> {
+        let mut s = self.lock();
+        let binding_revision = Self::check_binding(&s, expected_binding)?;
+        Self::ensure_rebind_idle(&s)?;
+        s.rebind_barrier = Some(RebindBarrier::Probing(barrier_id));
         Ok(RebindSessionSnapshot {
             agent_id: s.binding.agent_id.clone(),
             binding_revision,
@@ -161,15 +171,79 @@ impl SessionController {
         })
     }
 
-    pub(crate) fn release_rebind_barrier(&self, barrier_id: u64) {
+    pub(crate) fn promote_rebind_barrier(&self, barrier_id: u64) -> Result<(), Fault> {
         let mut s = self.lock();
-        if s.rebind_barrier == Some(barrier_id) {
+        if s.rebind_barrier != Some(RebindBarrier::Probing(barrier_id)) {
+            return Err(conflict());
+        }
+        Self::ensure_rebind_idle(&s)?;
+        s.rebind_barrier = Some(RebindBarrier::Executing(barrier_id));
+        Ok(())
+    }
+
+    pub(crate) fn release_rebind_barrier(self: &Arc<Self>, barrier_id: u64) {
+        let mut s = self.lock();
+        if matches!(s.rebind_barrier, Some(RebindBarrier::Probing(id) | RebindBarrier::Executing(id)) if id == barrier_id)
+        {
             s.rebind_barrier = None;
             s.metadata.rebind_candidate = None;
             self.changed.notify_waiters();
+            if s.inbox.has_any_input() {
+                drop(s);
+                // An accepted handoff could not start while admission was fenced.
+                self.wake();
+            }
         }
     }
 
+    fn rebind_blockers(s: &SessionState) -> Vec<RebindBlockerKind> {
+        use RebindBlockerKind as B;
+        let mut blockers = Vec::new();
+        if let Some(active) = &s.runner.active {
+            blockers.push(B::ActiveTurn);
+            if active.pending_interaction.is_some() {
+                blockers.push(B::PendingInteractions);
+            }
+        }
+        if s.runner.preparing
+            || s.initial_delivery_pending
+            || s.lifecycle.residency == Residency::Loading
+        {
+            blockers.push(B::Preparing);
+        }
+        if s.compactor.active.is_some() {
+            blockers.push(B::Compacting);
+        }
+        if s.inbox.has_any_input() {
+            blockers.push(B::PendingInputs);
+        }
+        if s.pending_settlements > 0 {
+            blockers.push(B::DelegationActive);
+        }
+        if s.pending_reconcile_op.is_some() {
+            blockers.push(B::ReconcileRequired);
+        }
+        if s.lifecycle.lifecycle != SessionLifecycle::Open
+            || s.lifecycle.host_stopping
+            || s.lifecycle.host_draining
+        {
+            blockers.push(B::Closing);
+        }
+        if s.lifecycle.block_reason.is_some() {
+            blockers.push(B::Blocked);
+        }
+        if s.metadata.update_saving != 0 || s.metadata.activity_saving || s.metadata.activity_dirty
+        {
+            blockers.push(B::MetadataSaving);
+        }
+        if s.rebind_barrier.is_some()
+            || (blockers.is_empty()
+                && (s.runner.driver_running || Self::ensure_history_saved(s).is_err()))
+        {
+            blockers.push(B::Other);
+        }
+        blockers
+    }
     pub(crate) fn preview_rebind_state(
         &self,
         caller: &CallerContext,
@@ -177,6 +251,7 @@ impl SessionController {
         let (mut source, records, tree) = self.read_state(caller, |s| {
             Ok((
                 RebindPreviewSource {
+                    blockers: Self::rebind_blockers(s),
                     agent_id: s.binding.agent_id.clone(),
                     binding_revision: s.binding.binding_revision,
                     config_revision: s.info.config_revision,
@@ -284,7 +359,9 @@ impl SessionController {
         let _io = self.metadata_lock.lock().await;
         {
             let s = self.lock();
-            if s.rebind_barrier.is_none() || s.metadata.rebind_candidate.as_ref() != Some(&record) {
+            if !matches!(s.rebind_barrier, Some(RebindBarrier::Executing(_)))
+                || s.metadata.rebind_candidate.as_ref() != Some(&record)
+            {
                 return Err(DiskWriteError::NotPublished(conflict()));
             }
         }
@@ -317,7 +394,7 @@ impl SessionController {
         fault: Fault,
     ) {
         let mut s = self.lock();
-        if s.rebind_barrier != Some(barrier_id) {
+        if s.rebind_barrier != Some(RebindBarrier::Executing(barrier_id)) {
             return;
         }
         let was_visible = Self::is_automation_visible_locked(&s);
@@ -354,7 +431,7 @@ impl SessionController {
         saved_record: Option<SessionRecord>,
     ) -> SessionRebindCommitOutput {
         let mut s = self.lock();
-        assert_eq!(s.rebind_barrier, Some(barrier_id));
+        assert_eq!(s.rebind_barrier, Some(RebindBarrier::Executing(barrier_id)));
         let old_visible_agent =
             Self::is_automation_visible_locked(&s).then(|| s.binding.agent_id.clone());
         let binding_revision = s.binding.binding_revision + 1;
@@ -395,8 +472,8 @@ impl SessionController {
         output
     }
 
-    pub(crate) fn finish_rebind_post_commit(&self, barrier_id: u64) {
-        if self.lock().rebind_barrier == Some(barrier_id) {
+    pub(crate) fn finish_rebind_post_commit(self: &Arc<Self>, barrier_id: u64) {
+        if self.lock().rebind_barrier == Some(RebindBarrier::Executing(barrier_id)) {
             self.invalidate_prefix();
             self.release_rebind_barrier(barrier_id);
         }
@@ -497,48 +574,11 @@ impl SessionController {
         Ok(result)
     }
 
-    // Check under the same lock as the work claim. Retirement itself must
-    // still be able to deliver pending handoffs and reclaim idle members.
-    pub(super) fn check_team_admission(s: &SessionState) -> Result<(), Fault> {
-        if s.team_retiring {
-            return Err(err(FaultKind::SessionBusy, "Team scope is retiring"));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn begin_team_retire(&self) -> Result<(), Fault> {
-        self.reserve_team_retire(false)
-    }
-
-    pub(crate) fn begin_root_team_retire(&self) -> Result<(), Fault> {
-        self.reserve_team_retire(true)
-    }
-
-    fn reserve_team_retire(&self, root: bool) -> Result<(), Fault> {
-        let mut s = self.lock();
-        Self::check_binding(&s, BindingExpectation::Current {})?;
-        Self::check_team_admission(&s)?;
-        if !root && !Self::idle_for_reclaim_locked(&s) {
-            return Err(err(
-                FaultKind::SessionTeamScopeActive,
-                "Team member has independent activity",
-            ));
-        }
-        s.team_retiring = true;
-        Ok(())
-    }
-
-    pub(crate) fn end_team_retire(&self) {
-        self.lock().team_retiring = false;
-        self.changed.notify_waiters();
-    }
-    pub(crate) fn clear_team_slot_and_hook(&self) {
-        let mut s = self.lock();
-        s.team = Default::default();
-        s.lifecycle.parent_paused = false;
-        self.publish(&mut s);
-    }
     pub(crate) fn set_initial_delivery_pending(&self, pending: bool) {
-        self.lock().initial_delivery_pending = pending;
+        let mut s = self.lock();
+        s.initial_delivery_pending = pending;
+        if !pending {
+            self.publish(&mut s);
+        }
     }
 }

@@ -11,11 +11,12 @@ use crate::{
     rpc::RpcClient,
 };
 use minicore_host_core::{
-    AgentDetails, ConnectionHandle, Host, SessionListPage, SessionListRequest,
+    AgentDetails, ConnectionHandle, Host, SessionListPage, SessionListRequest, StateEvent,
 };
 use minicore_host_protocol::{
-    AgentRef, AgentTargetRequest, CallError, CallOptions, ConnectionInfo, Fault, FaultKind,
-    SessionTarget,
+    AgentRef, AgentTargetRequest, CallError, CallOptions, ConnectionInfo, DelegationLookupStatus,
+    DelegationSnapshot, Fault, FaultKind, MessageId, SessionDelegationsRequest, SessionTarget,
+    SubscriptionScope,
 };
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::{
@@ -231,6 +232,86 @@ impl HostClient {
             session_id: target.into().session_id,
         }
     }
+
+    /// Wait for execution to end, independently of result delivery or cleanup.
+    /// A task that is no longer retained has no inferred execution outcome.
+    pub async fn wait_delegation(
+        &self,
+        task_message_id: MessageId,
+        target: Option<SessionTarget>,
+        options: CallOptions,
+    ) -> Result<DelegationLookupStatus, CallError> {
+        use DelegationLookupStatus::{Found, NotRetained};
+        let host = self.initial_info();
+        let scope = match &target {
+            Some(target) => SubscriptionScope::Session {
+                session_id: target.session_id.clone(),
+            },
+            None => SubscriptionScope::Host {
+                host_id: host.host_id.clone(),
+            },
+        };
+        let matches_task = |snapshot: &DelegationSnapshot| {
+            snapshot.host_id == host.host_id
+                && snapshot.host_incarnation == host.host_incarnation
+                && snapshot.task_message_id == task_message_id
+                && target.as_ref().is_none_or(|scope| {
+                    snapshot.target.session_id == scope.session_id
+                        || snapshot
+                            .caller
+                            .as_ref()
+                            .is_some_and(|caller| caller.session_id == scope.session_id)
+                })
+        };
+        self.wait_for_state(
+            scope,
+            options.clone(),
+            || async {
+                let result = self
+                    .session_delegations(
+                        SessionDelegationsRequest {
+                            target: target.clone(),
+                            task_message_id: Some(task_message_id.clone()),
+                            operation_id: None,
+                        },
+                        options.clone(),
+                    )
+                    .await?;
+                if result.host_id != host.host_id
+                    || result.host_incarnation != host.host_incarnation
+                {
+                    return Err(CallError::Protocol {
+                        message: "delegation lookup belongs to another Host incarnation".into(),
+                    });
+                }
+                match result.lookup {
+                    Some(NotRetained {}) => Ok(NotRetained {}),
+                    Some(Found { delegation }) if matches_task(&delegation) => {
+                        Ok(Found { delegation })
+                    }
+                    _ => Err(CallError::Protocol {
+                        message: "missing or mismatched delegation lookup".into(),
+                    }),
+                }
+            },
+            |current| match current {
+                Found { delegation } => delegation.execution.is_terminal(),
+                NotRetained {} => true,
+            },
+            |current, event| {
+                if let (Found { delegation }, StateEvent::Delegation(next)) = (current, event)
+                    && matches_task(&next)
+                    && next.operation_id == delegation.operation_id
+                    && next.target.session_id == delegation.target.session_id
+                    && next.revision > delegation.revision
+                {
+                    *delegation = next;
+                }
+            },
+        )
+        .await
+    }
+
     pub async fn agent(
         &self,
         target: AgentRef,

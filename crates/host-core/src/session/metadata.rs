@@ -147,6 +147,7 @@ impl SessionController {
         d.title = state.info.title.clone();
         d.first_user_preview = state.info.first_user_preview.clone();
         d.last_outcome = state.runner.last_outcome;
+        d.created_by_session_id = state.info.created_by_session_id.clone();
         d.parent = state.info.delegated_by.clone();
         d.delegation_root = state.info.delegation_root.clone();
         d.external_continuity = state.external.continuity.clone();
@@ -250,7 +251,6 @@ impl SessionController {
             self.closed_record(&s, prev)
         };
         diagnostic::emit(closed);
-        self.scope_root_closed_owned();
         Ok(())
     }
 
@@ -265,7 +265,6 @@ impl SessionController {
             .map_err(|e| err(FaultKind::SessionConfigInvalid, e.to_string()))?;
         let orig = self.read_state(caller, |s| {
             Self::check_binding(s, request.binding)?;
-            Self::check_team_admission(s)?;
             Ok(s.info.clone())
         })?;
         let binding_revision = orig.binding_revision;
@@ -323,7 +322,6 @@ impl SessionController {
             update.check_host()?;
             let mut s = self.lock();
             Self::check_binding(&s, BindingExpectation::Revision { binding_revision })?;
-            Self::check_team_admission(&s)?;
             Self::open(&s)?;
             check_revision(s.info.config_revision, &request)?;
             let executor = s.runner.executor.clone().expect("checked runtime");

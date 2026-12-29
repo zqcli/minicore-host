@@ -2,10 +2,15 @@
 use crate::support::gated_host;
 use crate::support::input_context;
 use gated_host::{Fixture, ModelCall};
-use minicore_host_core::{HostConfig, PreparedHostConfiguration};
+use minicore_host_core::{AgentTool, HostConfig, PreparedHostConfiguration};
 use minicore_host_protocol::*;
 use minicore_host_runtime::model::{ModelEvent, ModelMessage};
+use minicore_host_runtime::tools::{
+    Tool, ToolContext, ToolError, ToolExecutionOutcome, ToolInvocation,
+};
 use serde_json::json;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 impl Fixture {
     pub(super) async fn agent(&self) -> SessionRef {
@@ -42,7 +47,7 @@ async fn shorthand_create_and_inspect_use_the_calling_session_defaults() {
     let started = f.next(&root).await;
     started.tool(
         "start-review",
-        json!({"action":"create","text":"review changes","member":"review"}),
+        json!({"action":"create","text":"review changes","alias":"review"}),
     );
     let (accepted, child_call) = f.delegated_calls(&root).await;
     let child = child_call.source.session.clone();
@@ -60,7 +65,8 @@ async fn shorthand_create_and_inspect_use_the_calling_session_defaults() {
         .session_info(&f.connection.caller(), &SessionTarget::from(&child))
         .unwrap();
     assert_eq!(info.mode, StorageMode::Memory);
-    assert_eq!(info.title.as_deref(), Some("review"));
+    assert_eq!(info.title.as_deref(), Some("review changes"));
+    assert_eq!(info.created_by_session_id.as_ref(), Some(&root.session_id));
     assert!(child_call.request.messages().iter().any(|message| {
         matches!(message, ModelMessage::User(text) if input_context::decode(text).1 == "review changes")
     }));
@@ -87,13 +93,13 @@ async fn shorthand_create_and_inspect_use_the_calling_session_defaults() {
 }
 
 #[tokio::test]
-async fn ungranted_member_cannot_start_new_delegations_but_can_send() {
+async fn ungranted_task_cannot_start_new_delegations_but_can_send() {
     let mut f = Fixture::new();
     let root = f.agent().await;
     f.send(&root, "coordinate review");
     f.next(&root).await.tool(
         "launch",
-        json!({"action":"create","member":"review","text":"review changes"}),
+        json!({"action":"create","alias":"review","text":"review changes"}),
     );
     let (accepted, mut child) = f.delegated_calls(&root).await;
     let child_ref = child.source.session.clone();
@@ -111,12 +117,12 @@ async fn ungranted_member_cannot_start_new_delegations_but_can_send() {
         .len();
     child.tool(
         "blocked-create",
-        json!({"action":"create","member":"sub","text":"new task"}),
+        json!({"action":"create","alias":"sub","text":"new task"}),
     );
     child = f.next(&child_ref).await;
     assert_eq!(
         child.last_tool_result()["error"]["message"],
-        "this delegated Session is not allowed to start new delegated work"
+        "current delegation does not permit a further delegation"
     );
     assert_eq!(
         f.host
@@ -126,7 +132,7 @@ async fn ungranted_member_cannot_start_new_delegations_but_can_send() {
         count
     );
 
-    // Delegated children cannot send outside their delegation scope.
+    // Unknown names are not global addresses.
     child.tool(
         "blocked-outside",
         json!({"action":"send","target":"outsider","text":"question for outsider"}),
@@ -138,7 +144,7 @@ async fn ungranted_member_cannot_start_new_delegations_but_can_send() {
         child.last_tool_result()
     );
 
-    // Ordinary messages within the delegation scope (via `"parent"`) remain allowed.
+    // The active task supplies the parent address for an ordinary reply.
     child.tool(
         "ordinary-message",
         json!({"action":"send","target":"parent","text":"question for parent"}),
@@ -161,13 +167,13 @@ async fn retained_peer_send_keeps_the_exact_session_and_sender_without_new_deleg
     f.send(&root, "coordinate");
     f.next(&root).await.tool(
         "create-a",
-        json!({"action":"create","member":"a","text":"coordinate with b"}),
+        json!({"action":"create","alias":"a","text":"coordinate with b"}),
     );
     let (root_call, a_call) = f.delegated_calls(&root).await;
     let a = a_call.source.session.clone();
     root_call.tool(
         "create-b",
-        json!({"action":"create","member":"b","text":"first owned task"}),
+        json!({"action":"create","alias":"b","text":"first owned task"}),
     );
     let (root_call, b_call) = f.delegated_calls(&root).await;
     let b = b_call.source.session.clone();
@@ -183,7 +189,11 @@ async fn retained_peer_send_keeps_the_exact_session_and_sender_without_new_deleg
         .session_states(&caller, &SessionTarget::from(&b))
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while states.snapshot().unwrap().data.delegation.is_some() {
+        loop {
+            let state = states.snapshot().unwrap().data;
+            if state.delegation.is_none() && !state.owned_work.result_handoff {
+                break;
+            }
             states.changed().await.unwrap();
         }
     })
@@ -192,7 +202,7 @@ async fn retained_peer_send_keeps_the_exact_session_and_sender_without_new_deleg
 
     a_call.tool(
         "idle-peer-question",
-        json!({"action":"send","target":"b","text":"idle question"}),
+        json!({"action":"send","target":b.session_id,"text":"idle question"}),
     );
     let (a_call, b_call) = f.delegated_calls(&a).await;
     assert_eq!(b_call.source.session, b);
@@ -204,7 +214,7 @@ async fn retained_peer_send_keeps_the_exact_session_and_sender_without_new_deleg
         let (context, text) = input_context::decode(text);
         text == "idle question"
             && matches!(context.source, MessageSource::Agent {
-            source, relation: Some(AgentMessageRelation::Peer),
+            source, relation: Some(AgentMessageRelation::External),
             message_kind: Some(AgentMessageKind::Message), ..
         } if source == a)
     }));
@@ -213,13 +223,13 @@ async fn retained_peer_send_keeps_the_exact_session_and_sender_without_new_deleg
         f.host
             .session_info(&caller, &SessionTarget::from(&b))
             .unwrap()
-            .delegated_by,
-        Some(root.clone())
+            .created_by_session_id,
+        Some(root.session_id.clone())
     );
 
     b_call.tool(
         "peer-reply",
-        json!({"action":"send","target":"a","text":"peer answer"}),
+        json!({"action":"send","target":a.session_id,"text":"peer answer"}),
     );
     let b_call = f.next(&b).await;
     assert_eq!(b_call.last_tool_result()["result"]["delivery"], "accepted");
@@ -229,8 +239,14 @@ async fn retained_peer_send_keeps_the_exact_session_and_sender_without_new_deleg
         f.calls.try_recv().is_err(),
         "peer chat must not auto-notify root"
     );
-    a_call.complete("consume reply");
+    // A tool boundary consumes the peer steer in A's original delegated Turn.
+    let original = a_call.source.turn.clone();
+    a_call.tool(
+        "consume-reply",
+        json!({"action":"inspect", "target":"self"}),
+    );
     let a_call = f.next(&a).await;
+    assert_eq!(a_call.source.turn, original);
     assert!(a_call.request.messages().iter().any(|m| {
         let ModelMessage::User(text) = m else {
             return false;
@@ -255,16 +271,17 @@ async fn draining_fences_new_work_but_delivers_active_replies_and_handoff() {
     f.send(&root, "coordinate");
     f.next(&root).await.tool(
         "create-live",
-        json!({"action":"create","member":"live","text":"review"}),
+        json!({"action":"create","alias":"live","text":"review"}),
     );
     let (root_call, live_call) = f.delegated_calls(&root).await;
     let live = live_call.source.session.clone();
     root_call.tool(
         "create-peer",
-        json!({"action":"create","member":"peer","text":"check"}),
+        json!({"action":"create","alias":"peer","text":"check"}),
     );
     let (root_call, peer_call) = f.delegated_calls(&root).await;
-    let peer_task = root_call.last_tool_result()["message_id"].clone();
+    let peer = peer_call.source.session.clone();
+    let peer_task = root_call.last_tool_result()["task_message_id"].clone();
     assert!(peer_task.is_string());
     root_call.complete("waiting");
     f.finished(&root_call.source).await;
@@ -286,7 +303,7 @@ async fn draining_fences_new_work_but_delivers_active_replies_and_handoff() {
 
     notified.tool(
         "new",
-        json!({"action":"create","member":"extra","text":"more work"}),
+        json!({"action":"create","alias":"extra","text":"more work"}),
     );
     let rejected = f.next(&root).await;
     assert_eq!(
@@ -295,7 +312,7 @@ async fn draining_fences_new_work_but_delivers_active_replies_and_handoff() {
     );
     rejected.tool(
         "continue",
-        json!({"action":"send","target":"peer","text":"restart","in_reply_to":peer_task}),
+        json!({"action":"delegate","target":"peer","text":"restart"}),
     );
     let rejected = f.next(&root).await;
     assert_eq!(
@@ -309,8 +326,8 @@ async fn draining_fences_new_work_but_delivers_active_replies_and_handoff() {
     let broadcast = f.next(&root).await;
     assert_eq!(broadcast.last_tool_result()["delivered_count"], 1);
     assert_eq!(
-        broadcast.last_tool_result()["deliveries"][0]["member"],
-        "live"
+        broadcast.last_tool_result()["deliveries"][0]["target"],
+        json!(live)
     );
     broadcast.complete("waiting for live");
     f.finished(&broadcast.source).await;
@@ -322,7 +339,7 @@ async fn draining_fences_new_work_but_delivers_active_replies_and_handoff() {
     ] {
         live_call.tool(
             id,
-            json!({"action":"send","target":"peer","text":"wake up","in_reply_to":reply}),
+            json!({"action":"send","target":peer.session_id,"text":"wake up","in_reply_to":reply}),
         );
         live_call = f.next(&live).await;
         assert_eq!(
@@ -372,7 +389,7 @@ async fn rejected_continuation_can_be_retried_and_closed_while_paused() {
     f.send(&parent, "coordinate");
     f.next(&parent).await.tool(
         "launch",
-        json!({"action":"create","agent":worker.agent_id,"member":"worker","text":"review"}),
+        json!({"action":"create","agent":worker.agent_id,"alias":"worker","text":"review"}),
     );
     let (started, first) = f.delegated_calls(&parent).await;
     let child = first.source.session.clone();
@@ -399,7 +416,7 @@ async fn rejected_continuation_can_be_retried_and_closed_while_paused() {
             .then_some(())
     })
     .await;
-    let follow_up = json!({"action":"send","target":"worker","text":"check again"});
+    let follow_up = json!({"action":"delegate","target":"worker","text":"check again"});
     notified.tool("rejected", follow_up.clone());
     let rejected = f.next(&parent).await;
     assert_eq!(
@@ -435,11 +452,11 @@ async fn rejected_continuation_can_be_retried_and_closed_while_paused() {
     rejected.tool("retry", follow_up);
     let accepted = f.next(&parent).await;
     assert_eq!(
-        accepted.last_tool_result()["result"]["delivery"],
+        accepted.last_tool_result()["accepted"]["result"]["delivery"],
         "accepted"
     );
     assert_eq!(
-        accepted.last_tool_result()["session_id"],
+        accepted.last_tool_result()["snapshot"]["target"]["session_id"],
         json!(child.session_id)
     );
     accepted.complete("waiting");
@@ -447,7 +464,9 @@ async fn rejected_continuation_can_be_retried_and_closed_while_paused() {
 
     // The close must return without holding the admission gate during parent notification.
     let host = f.host.clone();
+    let runtime = tokio::runtime::Handle::current();
     let close = std::thread::spawn(move || {
+        let _entered = runtime.enter();
         host.session_close(
             &caller,
             SessionCloseRequest {
@@ -477,33 +496,73 @@ async fn failed_last_turn_does_not_notify_with_earlier_complete_or_partial_text(
     f.send(&root, "coordinate");
     f.next(&root).await.tool(
         "launch",
-        json!({"action":"create","member":"worker","text":"test"}),
+        json!({"action":"create","alias":"worker","text":"test"}),
     );
     let (started, first) = f.delegated_calls(&root).await;
     let child = &first.source.session;
     started.complete("waiting");
     f.finished(&started.source).await;
-    f.send(child, "check integration");
-    f.send(child, "check full suite");
     first.complete("old success");
-    let second = f.next(child).await;
+    let notice = f.next(&root).await;
+    assert!(
+        notice
+            .request
+            .messages()
+            .iter()
+            .any(|m| matches!(m,ModelMessage::User(s) if s.contains("old success")))
+    );
+    notice.tool(
+        "retry-with-partial",
+        json!({"action":"delegate","target":"worker","text":"check integration"}),
+    );
+    let (parent, second) = next_pair(&mut f, &root, child).await;
+    parent.complete("waiting for second task");
+    f.finished(&parent.source).await;
     second
         .events
         .send(ModelEvent::text_delta("old partial"))
         .unwrap();
     drop(second);
-    drop(f.next(child).await); // Last stream ends without any text or Finish.
     let notice = f.next(&root).await;
-    assert!(notice.request.messages().iter().any(|m| matches!(m, ModelMessage::User(s)
-        if s.contains("outcome=\"failed\"") && !s.contains("old success") && !s.contains("old partial"))));
+    assert!(
+        notice
+            .request
+            .messages()
+            .iter()
+            .any(|m| matches!(m,ModelMessage::User(s) if s.contains("old partial")))
+    );
+    notice.tool(
+        "retry-without-body",
+        json!({"action":"delegate","target":child.session_id,"text":"check full suite"}),
+    );
+    let (parent, last) = next_pair(&mut f, &root, child).await;
+    let last_task = parent.last_tool_result()["task_message_id"].clone();
+    parent.complete("waiting for last task");
+    f.finished(&parent.source).await;
+    drop(last); // Last stream ends without any text or Finish.
+    let notice = f.next(&root).await;
+    let (context, body) = notice
+        .request
+        .messages()
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            ModelMessage::User(text) => Some(input_context::decode(text)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(json!(context.in_reply_to), last_task);
+    assert!(body.contains("outcome=\"failed\""));
+    assert!(!body.contains("old success") && !body.contains("old partial"));
     notice.complete("failure received");
     f.finished(&notice.source).await;
 }
 
 #[tokio::test]
-async fn root_and_lead_share_the_live_team_limit_without_a_direct_child_limit() {
+async fn root_and_lead_share_the_live_host_limit_without_a_direct_child_limit() {
     let config = |limit: usize| HostConfig {
-        max_active_team_members: limit.try_into().unwrap(),
+        max_active_delegations: limit.try_into().unwrap(),
+        max_delegation_depth: 2usize.try_into().unwrap(),
         ..HostConfig::default()
     };
     let (mut f, resources) = Fixture::with_configuration(config(4));
@@ -515,7 +574,7 @@ async fn root_and_lead_share_the_live_team_limit_without_a_direct_child_limit() 
     f.send(&root, "hand off coordination");
     f.next(&root).await.tool(
         "enroll-lead",
-        json!({"action":"create","member":"lead","text":"coordinate two workers","allow_delegation":true}),
+        json!({"action":"create","alias":"lead","text":"coordinate two workers","allow_delegation":true}),
     );
     let (root_call, coordinating) = f.delegated_calls(&root).await;
     let lead = coordinating.source.session.clone();
@@ -523,22 +582,22 @@ async fn root_and_lead_share_the_live_team_limit_without_a_direct_child_limit() 
 
     coordinating.tool(
         "blocked-subgrant",
-        json!({"action":"create","member":"sub-lead","text":"work","allow_delegation":true}),
+        json!({"action":"create","alias":"sub-lead","text":"work","allow_delegation":true}),
     );
     let coordinating = f.next(&lead).await;
     assert_eq!(
         coordinating.last_tool_result()["error"]["message"],
-        "only a root Session can grant delegation"
+        "delegation would exceed the maximum depth"
     );
     coordinating.tool(
         "enroll-worker",
-        json!({"action":"create","member":"worker-1","text":"work","allow_delegation":false}),
+        json!({"action":"create","alias":"worker-1","text":"work","allow_delegation":false}),
     );
     let (coordinating, worker_call) = f.delegated_calls(&lead).await;
     let worker = worker_call.source.session.clone();
     coordinating.tool(
         "create-worker",
-        json!({"action":"create","member":"worker-2","text":"independent work"}),
+        json!({"action":"create","alias":"worker-2","text":"independent work"}),
     );
     let (coordinating, created_worker) = f.delegated_calls(&lead).await;
     assert_eq!(created_worker.source.session.agent_id, lead.agent_id);
@@ -549,7 +608,7 @@ async fn root_and_lead_share_the_live_team_limit_without_a_direct_child_limit() 
 
     coordinating.tool(
         "create-third-worker",
-        json!({"action":"create","member":"worker-3","text":"third direct worker"}),
+        json!({"action":"create","alias":"worker-3","text":"third direct worker"}),
     );
     let (coordinating, third_worker) = f.delegated_calls(&lead).await;
     assert_eq!(
@@ -569,7 +628,7 @@ async fn root_and_lead_share_the_live_team_limit_without_a_direct_child_limit() 
             .kind(),
         Some(FaultKind::HostConfigConflict),
     );
-    let inspect = json!({"action":"inspect","target":"team"});
+    let inspect = json!({"action":"inspect","target":"overview"});
     root_call.tool("root-capacity", inspect.clone());
     let root_call = f.next(&root).await;
     coordinating.tool("lead-capacity", inspect);
@@ -578,23 +637,23 @@ async fn root_and_lead_share_the_live_team_limit_without_a_direct_child_limit() 
     for call in [&root_call, &coordinating] {
         assert_eq!(
             call.last_tool_result()["delegation_capacity"],
-            json!({"used":4,"limit":3}),
+            json!({"used":4,"limit":3,"max_depth":2}),
         );
     }
     root_call.tool(
         "over-capacity-create",
-        json!({"action":"create","member":"extra","mode":"persistent","text":"another task"}),
+        json!({"action":"create","alias":"extra","mode":"memory","text":"another task"}),
     );
     let root_call = f.next(&root).await;
     coordinating.tool(
         "over-capacity-send",
-        json!({"action":"create","member":"reserve-early","text":"another task"}),
+        json!({"action":"create","alias":"reserve-early","text":"another task"}),
     );
     let coordinating = f.next(&lead).await;
     for call in [&root_call, &coordinating] {
         assert_eq!(
-            call.last_tool_result()["error"]["message"],
-            "active team member limit (3) reached"
+            call.last_tool_result()["error"]["code"],
+            FaultKind::SessionBusy.code()
         );
     }
     root_call.complete("lead accepted");
@@ -610,13 +669,10 @@ async fn root_and_lead_share_the_live_team_limit_without_a_direct_child_limit() 
     );
     worker_call.tool(
         "no-inherited-grant",
-        json!({"action":"create","member":"descendant","text":"new descendant"}),
+        json!({"action":"inspect","target":"overview"}),
     );
     let worker_call = f.next(&worker).await;
-    assert_eq!(
-        worker_call.last_tool_result()["error"]["message"],
-        "this delegated Session is not allowed to start new delegated work"
-    );
+    assert_eq!(worker_call.last_tool_result()["allow_delegation"], false);
     assert!(worker_call.request.messages().iter().any(|message| {
         matches!(message, ModelMessage::User(text) if input_context::decode(text).1 == "supplemental steer")
     }));
@@ -626,7 +682,11 @@ async fn root_and_lead_share_the_live_team_limit_without_a_direct_child_limit() 
         .session_states(&f.connection.caller(), &SessionTarget::from(&worker))
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while states.snapshot().unwrap().data.delegation.is_some() {
+        loop {
+            let state = states.snapshot().unwrap().data;
+            if state.delegation.is_none() && !state.owned_work.result_handoff {
+                break;
+            }
             states.changed().await.unwrap();
         }
     })
@@ -639,21 +699,40 @@ async fn root_and_lead_share_the_live_team_limit_without_a_direct_child_limit() 
         .unwrap();
     coordinating.tool(
         "fill-released-slot",
-        json!({"action":"create","member":"reserve","text":"now admitted"}),
+        json!({"action":"create","alias":"reserve","text":"now admitted"}),
     );
     let (coordinating, reserve_call) = f.delegated_calls(&lead).await;
     assert_eq!(
         coordinating.last_tool_result()["result"]["accepted"]["delivery"],
         "accepted"
     );
-    created_worker.complete("created worker done");
-    third_worker.complete("third worker done");
-    reserve_call.complete("reserve worker done");
+    for worker in [created_worker, third_worker, reserve_call] {
+        let task = worker
+            .capability
+            .active_delegation_context()
+            .unwrap()
+            .task_message_id;
+        worker.complete("worker done");
+        crate::support::retirement::until(|| {
+            let snapshot = worker.collaboration.task_snapshot(&task).unwrap();
+            matches!(snapshot.delivery, DelegationDeliveryStatus::Accepted { .. }).then_some(())
+        })
+        .await;
+    }
+    coordinating.tool("after-release", json!({"action":"inspect"}));
+    let coordinating = f.next(&lead).await;
+    assert_eq!(
+        coordinating.last_tool_result()["delegation_capacity"]["used"],
+        1
+    );
     coordinating.complete("coordination done");
+    let final_report = f.next(&root).await;
+    final_report.complete("received coordination report");
+    f.finished(&final_report.source).await;
 }
 
 #[tokio::test]
-async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed() {
+async fn nested_task_preserves_original_recipient_after_memory_caller_is_reclaimed() {
     let mut f = Fixture::new();
     let root = f.agent().await;
     f.send(&root, "coordinate nested delegation");
@@ -662,7 +741,7 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
         "temporary-parent",
         json!({
             "action":"create",
-            "member":"intermediate",
+            "alias":"intermediate",
             "mode":"memory", "text":"delegate independent work", "allow_delegation":true
         }),
     );
@@ -673,7 +752,7 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
     assert_eq!(created["result"]["accepted"]["delivery"], "accepted");
     intermediate_call.tool(
         "nested-start",
-        json!({"action":"create", "member":"leaf", "text":"independent child task"}),
+        json!({"action":"create", "alias":"leaf", "text":"independent child task"}),
     );
     let (intermediate_call, child_call) = f.delegated_calls(&intermediate).await;
     let child = child_call.source.session.clone();
@@ -709,7 +788,7 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
             .is_ok()
     );
     // Explicitly close and reclaim the intermediate memory parent to verify nested
-    // children still accept scope follow-ups even after parent reclamation.
+    // the nested task still accepts ordinary messages by Session ID.
     f.host
         .session_close(
             &f.connection.caller(),
@@ -744,7 +823,7 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
 
     root_call.tool(
         "supplement-after-retirement",
-        json!({"action":"send", "target":"leaf", "text":"root supplemental steer", "mode":"steer"}),
+        json!({"action":"send", "target":child.session_id, "text":"root supplemental steer", "mode":"steer"}),
     );
     let root_call = f.next(&root).await;
     let accepted = root_call.last_tool_result();
@@ -782,7 +861,7 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
         source.as_ref().unwrap(),
         MessageSource::Agent {
             source,
-            relation: Some(AgentMessageRelation::Parent),
+            relation: Some(AgentMessageRelation::External),
             message_kind: Some(AgentMessageKind::Message),
             ..
         } if source == &root
@@ -831,6 +910,16 @@ async fn nested_child_accepts_scope_followup_after_temporary_parent_is_reclaimed
             .session_info(&f.connection.caller(), &SessionTarget::from(&intermediate))
             .is_err()
     );
+    let settled = crate::support::retirement::until(|| {
+        let snapshot = continued.collaboration.task_snapshot(&first).unwrap();
+        (snapshot.execution.is_terminal() && snapshot.delivery.is_settled()).then_some(snapshot)
+    })
+    .await;
+    assert_eq!(settled.caller, Some(intermediate.clone()));
+    assert!(matches!(
+        settled.delivery,
+        DelegationDeliveryStatus::Failed { .. }
+    ));
     assert!(
         f.calls.try_recv().is_err(),
         "final notification must not be redirected to the root"
@@ -859,7 +948,7 @@ async fn rejected_agent_send_is_failed_tool_without_failing_parent_turn() {
     let root = f.next(&parent).await;
     root.tool(
         "rejected-send",
-        json!({"action":"send", "target":"missing-member", "text":"cannot be accepted"}),
+        json!({"action":"send", "target":"missing-alias", "text":"cannot be accepted"}),
     );
     let continued = f.next(&parent).await;
     let failed = f
@@ -931,7 +1020,7 @@ async fn child_send_defaults_to_steer_while_explicit_follow_up_waits_for_next_tu
     let root = f.next(&parent).await;
     root.tool(
         "delegate-child",
-        json!({"action":"create", "member":"worker", "text":"do work"}),
+        json!({"action":"create", "alias":"worker", "text":"do work"}),
     );
     let (parent_waiting, child_turn) = f.delegated_calls(&parent).await;
     let child = child_turn.source.session.clone();
@@ -956,7 +1045,10 @@ async fn child_send_defaults_to_steer_while_explicit_follow_up_waits_for_next_tu
     assert_eq!(parent_woke.source.turn, root.source.turn);
     assert_eq!(parent_woke.last_tool_result()["status"], "input_available");
     assert_eq!(
-        parent_woke.last_tool_result()["children"]["running_count"],
+        parent_woke
+            .collaboration
+            .active_outgoing_targets(&parent.session_id)
+            .len(),
         1
     );
     assert!(
@@ -1109,17 +1201,17 @@ async fn agent_inbox_separates_from_user_queue_and_batches_blocked_steers_before
     assert_eq!(child_agent_summary.role, "Backend");
     assert_eq!(child_agent_summary.sessions[0].role, "Backend");
 
-    // Delegate initial work from parent to a named backend member, holding child inside its first model call.
+    // Delegate initial work from parent to a backend Session, holding child inside its first model call.
     f.send(&parent, "delegate work");
     let root = f.next(&parent).await;
     root.tool(
         "delegate-child",
-        json!({"action":"create", "agent": backend_agent.agent_id, "member":"auth-worker", "text":"initial task"}),
+        json!({"action":"create", "agent": backend_agent.agent_id, "alias":"auth-worker", "text":"initial task"}),
     );
     let (parent_after_delegate, child_call) = f.delegated_calls(&parent).await;
     let child = child_call.source.session.clone();
 
-    // Queue 2 agent steers, 1 agent follow-up, and 1 user steer + 1 user follow-up while child is busy.
+    // Queue 3 agent steers, 1 agent follow-up, and 1 user steer + 1 user follow-up while child is busy.
     parent_after_delegate.tool(
         "send-steer-1",
         json!({"action":"send", "target":"auth-worker", "mode":"steer", "text":"agent steer 1"}),
@@ -1227,21 +1319,24 @@ async fn agent_inbox_separates_from_user_queue_and_batches_blocked_steers_before
 
     parent_turn.tool(
         "inspect-inboxes",
-        json!({"action":"inspect","target":"team"}),
+        json!({"action":"inspect","target":"auth-worker"}),
     );
     let parent_turn = f.next(&parent).await;
-    let team = parent_turn.last_tool_result();
-    let child_entry = team["members"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["session_id"] == child.session_id.as_str())
-        .unwrap();
+    let child_entry = parent_turn.last_tool_result();
     assert_eq!(
-        child_entry["pending_inbox"],
+        child_entry["activity"]["pending_inbox"],
         json!({"steer":3,"follow_up":2})
     );
-    assert_eq!(child_entry["role"], "Backend");
+    assert_eq!(child_entry["session_id"], json!(child.session_id));
+    assert_eq!(
+        f.host
+            .session_info(&caller, &(&child).into())
+            .unwrap()
+            .config
+            .role
+            .name,
+        "Backend"
+    );
 
     // Finish child's first response: Turn 1 must continue immediately with
     // [human steer, agent steer 1, agent steer 3] in FIFO order (human first),
@@ -1304,6 +1399,7 @@ async fn agent_inbox_separates_from_user_queue_and_batches_blocked_steers_before
             .any(|m| matches!(m, ModelMessage::User(t) if t.contains("agent follow-up 1")))
     );
     child_turn3.complete("agent follow-up done");
+    f.finished(&child_turn3.source).await;
     parent_turn.complete("parent done");
     f.finished(&root.source).await;
     let notification = f.next(&parent).await;
@@ -1322,15 +1418,31 @@ async fn agent_inbox_separates_from_user_queue_and_batches_blocked_steers_before
         delegation.data.state.delegations[0]
             .terminal_turn_id
             .as_ref(),
-        Some(&child_turn3.source.turn.turn_id),
-        "the task endpoint must include both accepted follow-up Turns"
+        Some(&child_call.source.turn.turn_id),
+        "the delegation must end with its own Turn, before ordinary follow-ups"
     );
+    let (context, body) = notification
+        .request
+        .messages()
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            ModelMessage::User(text) => Some(input_context::decode(text)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        context.in_reply_to.as_ref(),
+        Some(&delegation.data.state.delegations[0].task_message_id)
+    );
+    assert!(body.contains("steered done"));
+    assert!(!body.contains("human follow-up done") && !body.contains("agent follow-up done"));
     notification.complete("task result received");
     f.finished(&notification.source).await;
 }
 
 #[tokio::test]
-async fn team_inspect_uses_live_session_roles_for_root_child_and_parent() {
+async fn overview_distinguishes_live_session_roles_from_agent_catalogs() {
     let mut f = Fixture::new();
     let root = f.agent().await;
     let caller = f.connection.caller();
@@ -1382,36 +1494,59 @@ async fn team_inspect_uses_live_session_roles_for_root_child_and_parent() {
         .unwrap();
     let reviewer_id = reviewer_rc.agent_id.unwrap();
     f.send(&root, "coordinate the review");
-    let inspect = json!({"action":"inspect","target":"team"});
-    f.next(&root).await.tool("standalone-team", inspect.clone());
+    let inspect = json!({"action":"inspect","target":"overview"});
+    f.next(&root)
+        .await
+        .tool("standalone-overview", inspect.clone());
     let standalone = f.next(&root).await;
-    let team = standalone.last_tool_result();
-    assert_eq!(team["self"]["role"], "Coordinator");
-    assert_eq!(team["members"][0]["role"], "Coordinator");
-    assert!(team["parent"].is_null());
+    let view = standalone.last_tool_result();
+    assert_eq!(view["session"], json!(root));
+    assert!(view["parent"].is_null());
+    assert_eq!(
+        standalone
+            .capability
+            .session_info_by_id(&root.session_id)
+            .unwrap()
+            .config
+            .role
+            .name,
+        "Coordinator"
+    );
     standalone.tool(
         "reviewer",
         json!({
-            "action":"create", "agent": reviewer_id, "member":"review", "text":"review changes",
+            "action":"create", "agent": reviewer_id, "alias":"review", "text":"review changes",
         }),
     );
     let (parent, child) = f.delegated_calls(&root).await;
     let child_ref = child.source.session.clone();
-    child.tool("child-team", inspect.clone());
+    child.tool("child-overview", inspect.clone());
     let child = f.next(&child_ref).await;
-    let team = child.last_tool_result();
-    assert_eq!(team["self"]["role"], "Reviewer");
-    assert_eq!(team["parent"]["role"], "Coordinator");
-    assert_eq!(team["parent"]["agent_id"], root.agent_id.as_str());
+    let view = child.last_tool_result();
+    assert_eq!(view["session"], json!(child_ref));
+    assert_eq!(view["parent"], json!(root));
+    assert_eq!(view["incoming"][0]["caller"], json!(root));
+    assert_eq!(view["incoming"][0]["execution"]["status"], "running");
     for (session, role) in [(&root, "Coordinator"), (&child_ref, "Reviewer")] {
-        let entry = team["members"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|entry| entry["session_id"] == session.session_id.as_str())
-            .unwrap();
-        assert_eq!(entry["role"], role);
-        assert_eq!(entry["state"], "running");
+        assert_eq!(
+            child
+                .capability
+                .session_info_by_id(&session.session_id)
+                .unwrap()
+                .config
+                .role
+                .name,
+            role
+        );
+        assert_eq!(
+            child
+                .capability
+                .session_state_by_id(&session.session_id)
+                .unwrap()
+                .data
+                .status,
+            SessionStatus::Running
+        );
     }
 
     // Editing the live Session must not substitute the Agent declaration or
@@ -1442,17 +1577,38 @@ async fn team_inspect_uses_live_session_roles_for_root_child_and_parent() {
         )
         .await
         .unwrap();
-    parent.tool("updated-team", inspect);
+    parent.tool("updated-overview", inspect);
     let parent = f.next(&root).await;
-    let team = parent.last_tool_result();
-    let entry = team["members"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["session_id"] == child_ref.session_id.as_str())
-        .unwrap();
-    assert_eq!(entry["role"], "Security reviewer");
-    assert_eq!(team["self"]["role"], "Coordinator");
+    let view = parent.last_tool_result();
+    assert_eq!(view["outgoing"][0]["target"], json!(child_ref));
+    assert_eq!(view["aliases"]["review"], json!(child_ref.session_id));
+    assert!(
+        view["available_agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["role"] == "Reviewer")
+    );
+    assert_eq!(
+        parent
+            .capability
+            .session_info_by_id(&child_ref.session_id)
+            .unwrap()
+            .config
+            .role
+            .name,
+        "Security reviewer"
+    );
+    assert_eq!(
+        parent
+            .capability
+            .session_info_by_id(&root.session_id)
+            .unwrap()
+            .config
+            .role
+            .name,
+        "Coordinator"
+    );
     parent.complete("review delegated");
     f.finished(&parent.source).await;
     child.complete("review done");
@@ -1470,14 +1626,14 @@ async fn wait_stays_wakeable_by_agent_steer_and_settles_all_when_parent_resumes_
     let root = f.next(&parent).await;
     root.tool(
         "spawn-a",
-        json!({"action":"create", "member":"worker-a", "text":"task A"}),
+        json!({"action":"create", "alias":"worker-a", "text":"task A"}),
     );
     let (parent_call, worker_a) = f.delegated_calls(&parent).await;
     let worker_a_ref = worker_a.source.session.clone();
 
     parent_call.tool(
         "spawn-b",
-        json!({"action":"create", "member":"worker-b", "text":"task B"}),
+        json!({"action":"create", "alias":"worker-b", "text":"task B"}),
     );
     let (parent_call, worker_b) = f.delegated_calls(&parent).await;
 
@@ -1524,7 +1680,7 @@ async fn wait_stays_wakeable_by_agent_steer_and_settles_all_when_parent_resumes_
     assert_eq!(parent_after_a.source.turn, root.source.turn);
     assert!(matches!(
         parent_after_a.last_tool_result()["status"].as_str(),
-        Some("input_available" | "child_settled")
+        Some("input_available" | "delegation_settled")
     ));
 
     // Parent observes worker B is still running and resumes wait until all settle.
@@ -1535,7 +1691,7 @@ async fn wait_stays_wakeable_by_agent_steer_and_settles_all_when_parent_resumes_
     assert_eq!(parent_after_all.source.turn, root.source.turn);
     assert!(matches!(
         parent_after_all.last_tool_result()["status"].as_str(),
-        Some("all_settled" | "input_available")
+        Some("delegation_settled" | "input_available")
     ));
     assert!(
         parent_after_all
@@ -1546,4 +1702,160 @@ async fn wait_stays_wakeable_by_agent_steer_and_settles_all_when_parent_resumes_
     );
     parent_after_all.complete("both workers integrated");
     f.finished(&root.source).await;
+}
+
+fn wait_invocation(id: &str, target: &SessionId) -> ToolInvocation {
+    ToolInvocation::new(
+        id.parse().unwrap(),
+        "agent".parse().unwrap(),
+        json!({"action":"wait","targets":[target]}),
+    )
+    .unwrap()
+}
+
+fn wait_context(cancellation: CancellationToken) -> ToolContext {
+    ToolContext::new(cancellation, Instant::now() + Duration::from_secs(5))
+}
+
+#[tokio::test]
+async fn wait_on_human_turn_tracks_idle_and_can_be_cancelled_without_touching_the_target() {
+    let mut f = Fixture::new();
+    let caller = f.agent().await;
+    let target = f.agent().await;
+    f.send(&caller, "watch another Session");
+    let parent = f.next(&caller).await;
+    f.send(&target, "ordinary human work");
+    let human = f.next(&target).await;
+    assert!(human.capability.active_delegation_context().is_none());
+    let tool = AgentTool::new(parent.capability.clone(), parent.collaboration.clone());
+    let cancellation = CancellationToken::new();
+    let mut cancelled = tool.execute(
+        wait_invocation("cancel-wait", &target.session_id),
+        wait_context(cancellation.clone()),
+    );
+    assert!(futures_util::poll!(&mut cancelled).is_pending());
+    cancellation.cancel();
+    assert!(matches!(cancelled.await, Err(ToolError::Cancelled)));
+    let mut abandoned = tool.execute(
+        wait_invocation("abandon-wait", &target.session_id),
+        wait_context(CancellationToken::new()),
+    );
+    assert!(futures_util::poll!(&mut abandoned).is_pending());
+    drop(abandoned);
+    let mut wait = tool.execute(
+        wait_invocation("idle-wait", &target.session_id),
+        wait_context(CancellationToken::new()),
+    );
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    assert_eq!(
+        parent
+            .capability
+            .session_state_by_id(&target.session_id)
+            .unwrap()
+            .data
+            .active_turn_id
+            .as_ref(),
+        Some(&human.source.turn.turn_id)
+    );
+    human.complete("ordinary work complete");
+    let ToolExecutionOutcome::Completed(output) = wait.await.unwrap() else {
+        panic!("expected an idle Session")
+    };
+    let result: serde_json::Value = serde_json::from_str(output.content().as_str()).unwrap();
+    assert_eq!(result["status"], "session_idle");
+    assert_eq!(result["session_id"], json!(target.session_id));
+    assert_eq!(result["last_outcome"], "completed");
+    parent.complete("observed");
+    f.finished(&parent.source).await;
+}
+
+#[tokio::test]
+async fn wait_freezes_the_original_task_when_the_same_target_gets_another_delegation() {
+    let mut f = Fixture::new();
+    let caller = f.agent().await;
+    let target = f.agent().await;
+    let operator = f.connection.caller();
+    f.host
+        .session_pause(
+            &operator,
+            SessionControlRequest {
+                target: (&target).into(),
+                binding: BindingExpectation::Current {},
+                operation_id: OperationId::new().unwrap(),
+            },
+        )
+        .unwrap();
+    f.send(&caller, "wait for the original task");
+    f.next(&caller).await.tool(
+        "first",
+        json!({"action":"delegate","target":target.session_id,"text":"first"}),
+    );
+    let parent = f.next(&caller).await;
+    let first: MessageId =
+        serde_json::from_value(parent.last_tool_result()["task_message_id"].clone()).unwrap();
+    let tool = AgentTool::new(parent.capability.clone(), parent.collaboration.clone());
+    let mut wait = tool.execute(
+        wait_invocation("frozen", &target.session_id),
+        wait_context(CancellationToken::new()),
+    );
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    parent
+        .capability
+        .cancel_delegations(target.session_id.clone(), Some(first.clone()))
+        .unwrap();
+    let settled = parent.collaboration.task_snapshot(&first).unwrap();
+    let DelegationDeliveryStatus::Accepted { message_id } = settled.delivery else {
+        panic!("missing original task notification")
+    };
+    // Remove the ordinary wake-up input before polling again, so that the
+    // observation must come from the frozen task rather than wait_input().
+    f.host
+        .input_remove(
+            &operator,
+            InputRemoveRequest {
+                target: (&caller).into(),
+                binding: BindingExpectation::Current {},
+                operation_id: OperationId::new().unwrap(),
+                message_id,
+                expected_controller_revision: None,
+            },
+        )
+        .unwrap();
+    let (_, second) = parent
+        .capability
+        .delegate_to_session(
+            target.session_id.clone(),
+            "second".into(),
+            None,
+            None,
+            None,
+            ToolCallRef {
+                turn_id: parent.source.turn.turn_id.clone(),
+                tool_call_id: "second".parse().unwrap(),
+            },
+        )
+        .unwrap();
+    assert_ne!(first, second.task_message_id);
+    assert_eq!(second.execution, DelegationExecutionStatus::Queued {});
+    let ToolExecutionOutcome::Completed(output) = wait.await.unwrap() else {
+        panic!("original task must wake the wait")
+    };
+    let result: serde_json::Value = serde_json::from_str(output.content().as_str()).unwrap();
+    assert_eq!(result["status"], "delegation_settled");
+    assert_eq!(result["task_message_id"], json!(first));
+    assert_eq!(result["snapshot"]["execution"]["status"], "not_executed");
+    assert_eq!(
+        parent
+            .collaboration
+            .active_outgoing_for_target(&caller.session_id, &target.session_id),
+        vec![second.task_message_id.clone()]
+    );
+    parent.tool("cancel-second",json!({"action":"control","command":"cancel","target":target.session_id,"task_message_id":second.task_message_id}));
+    let parent = f.next(&caller).await;
+    assert_eq!(
+        parent.last_tool_result()["cancelled_task_message_ids"],
+        json!([second.task_message_id])
+    );
+    parent.complete("both tasks accounted for");
+    f.finished(&parent.source).await;
 }

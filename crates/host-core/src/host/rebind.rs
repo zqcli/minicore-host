@@ -186,10 +186,7 @@ impl Reservation {
     }
 }
 impl Host {
-    pub(crate) fn team_manager(&self) -> Option<Arc<crate::team::TeamManager>> {
-        self.configuration.current().ok()?.team_manager()
-    }
-    fn binding_agent(&self, id: &AgentId) -> Result<Arc<AgentOwner>, Fault> {
+    pub(super) fn binding_agent(&self, id: &AgentId) -> Result<Arc<AgentOwner>, Fault> {
         self.lock_state()
             .agents
             .get(id)
@@ -223,20 +220,12 @@ impl Host {
             .map_err(|e| invalid(e.to_string()))?;
         Ok(target)
     }
-    fn ensure_scope_free(&self, id: &SessionId) -> Result<(), Fault> {
-        if let Some(team) = self.team_manager() {
-            if team.is_live_delegated_child(id) {
-                return Err(Fault::new(
-                    FaultKind::SessionDelegationActive,
-                    "Session is a live delegated child",
-                ));
-            }
-            if team.rebind_scope_blockers(id).is_some() {
-                return Err(Fault::new(
-                    FaultKind::SessionTeamScopeActive,
-                    "Retire the active team scope before rebinding",
-                ));
-            }
+    fn ensure_delegations_idle(&self, id: &SessionId) -> Result<(), Fault> {
+        if self.collaboration.has_active_for_rebind(id) {
+            return Err(Fault::new(
+                FaultKind::SessionDelegationActive,
+                "Active delegation or handoff prevents Session rebind",
+            ));
         }
         Ok(())
     }
@@ -249,10 +238,33 @@ impl Host {
         let source = s.preview_rebind_state(caller)?;
         let target = self.target_info(&source.agent_id, &request.target_agent_id, source.mode)?;
         let (snapshot, _lease) = self.configuration.acquire_generation()?;
-        let mut blocking_reasons = Vec::new();
-        if let Err(f) = self.ensure_scope_free(&s.id) {
-            blocking_reasons.push(f.message().to_owned());
+        let mut blocking_kinds = source.blockers;
+        if self.collaboration.has_active_for_rebind(&s.id)
+            && !blocking_kinds.contains(&RebindBlockerKind::DelegationActive)
+        {
+            blocking_kinds.push(RebindBlockerKind::DelegationActive);
         }
+        let blocking_reasons = blocking_kinds
+            .iter()
+            .map(|kind| {
+                match kind {
+                    RebindBlockerKind::ActiveTurn => "Session has an active Turn",
+                    RebindBlockerKind::Preparing => "Session preparation is pending",
+                    RebindBlockerKind::Compacting => "Session is compacting",
+                    RebindBlockerKind::PendingInputs => "Session has queued input",
+                    RebindBlockerKind::PendingInteractions => "Session has a pending interaction",
+                    RebindBlockerKind::DelegationActive => {
+                        "Active delegation or handoff prevents Session rebind"
+                    }
+                    RebindBlockerKind::ReconcileRequired => "Session requires reconciliation",
+                    RebindBlockerKind::Closing => "Session is closing or closed",
+                    RebindBlockerKind::Blocked => "Session has an unresolved fault",
+                    RebindBlockerKind::MetadataSaving => "Session metadata is not settled",
+                    RebindBlockerKind::Other => "Session is busy",
+                }
+                .to_owned()
+            })
+            .collect();
         let suggested = target.config.session_defaults.model.clone();
         let candidate = Candidate::build(
             snapshot.clone(),
@@ -318,6 +330,7 @@ impl Host {
                 || (old.source == AgentSource::Native
                     && !same_native_provider(&snapshot.config, &old.model, &config.model)),
             blocking_reasons,
+            blocking_kinds,
             overrides: request.overrides,
         })
     }
@@ -351,8 +364,13 @@ impl Host {
         caller: &CallerContext,
         request: SessionRebindRequest,
     ) -> Result<SessionRebindReceipt, Fault> {
-        let (reservation, source, target, snapshot, lease) =
-            self.access.accept_business(caller, || {
+        // Authenticate before disclosing any delegation facts. This probe avoids
+        // fencing an already-busy Session; the second probe is authoritative.
+        self.access.accept_business(caller, || Ok(()))?;
+        self.ensure_delegations_idle(&request.target.session_id)?;
+        let (reservation, source, target, snapshot, lease) = self
+            .access
+            .accept_business(caller, || {
                 let mut gate = self.coordinate();
                 let s = self.lookup_session(&request.target.session_id)?;
                 let (snapshot, lease) = self.configuration.acquire_generation()?;
@@ -387,9 +405,22 @@ impl Host {
                 {
                     return Err(stale());
                 }
-                self.ensure_scope_free(&s.id)?;
                 Ok((reservation, source, target, snapshot, lease))
+            })
+            .map_err(|fault| {
+                if fault.kind() == Some(FaultKind::SessionBusy)
+                    && let Err(active) = self.ensure_delegations_idle(&request.target.session_id)
+                {
+                    return active;
+                }
+                fault
             })?;
+        // The barrier rejects new admissions before we inspect registry facts.
+        // Dropping the reservation also releases the Session barrier on conflict.
+        self.ensure_delegations_idle(&reservation.session.id)?;
+        reservation
+            .session
+            .promote_rebind_barrier(reservation.barrier.expect("installed rebind barrier"))?;
         tokio::spawn(async move {
             let _lease = lease;
             reservation.run(source, target, snapshot, request).await
@@ -427,11 +458,6 @@ impl Host {
                     }
                     let agent = host.binding_agent(id)?;
                     let info = agent.binding_info()?;
-                    if id == &p.to_agent_id
-                        && let Some(team) = host.team_manager()
-                    {
-                        team.revoke_empty_scope(&p.session_id)?;
-                    }
                     Ok((
                         info.config_revision,
                         agent.agent_prompts.clone(),
@@ -441,7 +467,6 @@ impl Host {
                 })
                 .await?;
             if result.resolved_agent_id == p.to_agent_id {
-                reservation.session.clear_team_slot_and_hook();
                 if let Ok(resources) = host.configuration.current() {
                     let _ = catch_unwind(AssertUnwindSafe(|| {
                         resources.clear_team_tail(&p.session_id)
@@ -516,10 +541,6 @@ impl Reservation {
             config.clone(),
             eof,
         )?;
-        host.ensure_scope_free(&s.id)?;
-        if let Some(team) = resources.team_manager() {
-            team.revoke_empty_scope(&s.id)?;
-        }
         let epoch = agent.lifecycle_epoch();
         let persist = s.persist_rebind_record(plan.record.clone());
         #[cfg(test)]
@@ -544,7 +565,6 @@ impl Reservation {
         debug_assert_eq!(output.binding_revision, source.binding_revision + 1);
         debug_assert_eq!(output.binding_revision, plan.binding_revision);
         debug_assert_eq!(output.config_revision, plan.config_revision);
-        s.clear_team_slot_and_hook();
         // The controller publishes Session state while changing its binding.
         self.publish_membership(output.binding_revision);
         let _ = catch_unwind(AssertUnwindSafe(|| resources.clear_team_tail(&s.id)));

@@ -194,6 +194,7 @@ pub(super) fn setup_with_origin(
                 prompt_inheritance: Default::default(),
                 parent: None,
                 delegation_root: None,
+                created_by_session_id: None,
                 closed: None,
                 external_continuity: ExternalContinuity::None {},
                 binding_revision: 0,

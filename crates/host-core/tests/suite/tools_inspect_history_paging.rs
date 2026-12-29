@@ -70,6 +70,7 @@ async fn inspect_budget_continuations_return_every_record_in_requested_order() {
 
     for (limit, default_page) in [(50, false), (12, false), (6, true)] {
         let mut cursor = None;
+        let mut window = None;
         let mut seen = Vec::new();
         let mut pages = 0;
         loop {
@@ -95,7 +96,14 @@ async fn inspect_budget_continuations_return_every_record_in_requested_order() {
                 .collect::<Vec<_>>();
             assert!(!positions.is_empty());
             assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
-            assert!(history["upper_bound"].as_u64().unwrap() >= upper_before_inspect);
+            let upper = history["upper_bound"].as_u64().unwrap();
+            assert!(upper >= upper_before_inspect);
+            assert_eq!(
+                *window.get_or_insert(upper),
+                upper,
+                "continuations must preserve the initial window"
+            );
+            assert!(positions.iter().all(|position| *position < upper));
             seen.splice(0..0, positions);
             pages += 1;
             assert!(pages <= expected.len() + 10, "cursor must make progress");
@@ -105,6 +113,10 @@ async fn inspect_budget_continuations_return_every_record_in_requested_order() {
             }
         }
         assert!(pages > 1);
+        assert!(
+            seen.windows(2).all(|pair| pair[0] < pair[1]),
+            "no duplicates across page boundaries"
+        );
         for pos in &expected_positions {
             assert!(
                 seen.contains(pos),

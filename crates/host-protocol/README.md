@@ -1,7 +1,7 @@
 # MiniCore Host protocol foundation
 
-> - **Purpose**: Shared wire DTOs, IDs, Fault registry (`src/fault.rs`), and canonical 60-method RPC catalog (`src/catalog.rs`).
-> - **Baseline**: `0.26.11` · **Updated**: `2026-12-22`
+> - **Purpose**: Shared wire DTOs, IDs, Fault registry (`src/fault.rs`), and canonical 61-method RPC catalog (`src/catalog.rs`).
+> - **Baseline**: `0.27.0` · **Updated**: `2026-12-29`
 > - **Update when**: Public wire DTOs, ID grammars, Fault kinds, or RPC catalog entries change.
 
 Shared value contracts for the design in [SPEC.md](../../SPEC.md).
@@ -24,8 +24,8 @@ keep their requests, facts, and receipts together:
   `InteractionAnswerRequest`). Agent start and stop share one module.
 - [`metadata.rs`](src/metadata.rs) contains Agent/Session metadata updates and
   their shared save/commit result; [`input.rs`](src/input.rs) contains the two
-  input queues (`QueuedInputRecord` including optional `delegations`, omitted
-  when empty) and explicit input removal.
+  input queues (`QueuedInputRecord` includes optional `delegation_task_id` and
+  omits empty `delegations`) and explicit input removal.
 - [`compaction.rs`](src/compaction.rs) contains manual compaction and cancellation
   requests alongside their progress, result, and receipt types.
 - [`descriptions.rs`](src/descriptions.rs) contains sanitized, secret-free
@@ -46,10 +46,15 @@ keep their requests, facts, and receipts together:
   `ExtensionCallResult` for command data, revision tokens and pagination.
   Only `session` scope accepts an `ExtensionCallSession` (`session_id`, `binding`) and an optional
   `expected_session_revision`; `host` scope rejects both.
-- [`ownership.rs`](src/ownership.rs) contains `SessionOrigin`, `DelegationAssociation`
-  and team delegation metadata shared across queues, history, and observations.
-- [`rebind.rs`](src/rebind.rs) defines binding previews and changes, reconciliation
-  and team scope retirement. Omitted overrides preserve the Session selection;
+- [`ownership.rs`](src/ownership.rs) contains `SessionOrigin` and the recorded
+  `DelegationAssociation` shared across queues, history and observations. Its
+  optional `terminal` distinguishes a Turn outcome from a failure before execution.
+- [`delegation.rs`](src/delegation.rs) defines `session.delegate` acceptance,
+  per-Turn model and reasoning overrides, and `session.delegations` snapshots.
+  Execution status and result delivery to the caller are independent.
+- [`rebind.rs`](src/rebind.rs) defines binding previews, changes and reconciliation.
+  Use `blocking_kinds` for control flow and `blocking_reasons` for display.
+  Omitted overrides preserve the Session selection;
   explicit null clears only `workspace` or `web_search`.
 - [`history.rs`](src/history.rs) defines execution and replay provenance,
   portable history entries, continuity and delivery facts. `history_scope` applies
@@ -94,8 +99,13 @@ ownership; intentional wire changes are tracked in [CHANGELOG.md](../../CHANGELO
   comparison uses chronological instants, with input offsets normalized to UTC.
 - Requests carry text, message correlation and a target, never CallerContext,
   operation rights, attachment payloads or caller waiting options. Paths are not
-  read or rewritten by message contracts. Empty text is structurally a string;
-  an actual Runtime input incompatibility must be reported by its real owner.
+  read or rewritten by message contracts. `message.send` accepts empty text at
+  the protocol boundary. `session.delegate` requires nonblank task text.
+- `session.delegate` returns `task_message_id`, `accepted` and a `snapshot` under
+  `result`. Execution can be `not_executed` with no Turn ID or Turn outcome.
+  `session.delegations` lists incoming and outgoing tasks for a `target`, or
+  looks up exactly one `task_message_id` or `operation_id` with an optional
+  `target`. An exact lookup reports `found` or `not_retained` explicitly.
 - `SessionOrigin` records who created a Session. `MessageSource` records who
   sent each message. Both use `kind: "automation"` with an `automation_id` of
   type `ExtensionId` for Automation. User and Automation messages share the
@@ -112,7 +122,7 @@ ownership; intentional wire changes are tracked in [CHANGELOG.md](../../CHANGELO
   contain pending/running; `validate_call_return()` rejects them in ordinary
   creation-call returns.
 - Fault type/code pairs and explicit classification are registered centrally in
-  `src/fault.rs` (83 registered `FaultKind` leaves) and cataloged in
+  `src/fault.rs` (82 registered `FaultKind` leaves) and cataloged in
   [docs/error-codes.md](../../docs/error-codes.md)
   (kept in sync by `tests/suite/unknown_faults.rs`). Details are typed and limited to
   relevant branches. Retry hints are not retry permission. `CallError` preserves
@@ -183,8 +193,9 @@ Tagged unit variants use Rust empty-struct variant syntax (`{}`) with `#[serde(d
 Wire JSON retains the discriminator tag object (for example `{"kind":"user"}`,
 `{"status":"pending"}`, `{"outcome":"unchanged"}`) and rejects unexpected fields.
 
-`PUBLIC_METHODS` and `METHOD_CATALOG` enumerate 60 resource methods, including
-`session.rebind.preview`, `session.rebind`, `session.reconcile`, and `team.retire_scope`.
+`PUBLIC_METHODS` and `METHOD_CATALOG` enumerate 61 resource methods, including
+`session.rebind.preview`, `session.rebind`, `session.reconcile`, `session.delegate`
+and `session.delegations`.
 Host state events are not a new `host.state` method. The catalog describes canonical
 names, interaction forms and access requirements; the transport router reports
 its supported methods. `events.unsubscribe` requires ownership of the observation

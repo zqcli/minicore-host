@@ -317,7 +317,11 @@ pub(in crate::session) fn project_records(
                 continue;
             }
             item => TurnRecordData::Item(TurnHistoryItemData {
-                delegations: row.delegations,
+                delegations: if automation {
+                    Vec::new()
+                } else {
+                    row.delegations
+                },
                 position: row.position,
                 recorded_at: row.recorded_at,
                 response_index: row.response_index,

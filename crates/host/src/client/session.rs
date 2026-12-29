@@ -2,7 +2,8 @@
 use super::HostClient;
 use crate::operations::*;
 use minicore_host_core::{
-    ModelTextSnapshot, ToolCallSnapshot, ToolTextSnapshot, TurnResultSnapshot,
+    ModelTextSnapshot, SessionSnapshot, StateEvent, ToolCallSnapshot, ToolTextSnapshot,
+    TurnResultSnapshot,
 };
 use minicore_host_protocol::*;
 
@@ -115,25 +116,115 @@ impl SessionClient {
             )
             .await
     }
-    pub async fn retire_team_scope(
+    /// Delegate one Turn to this Session with a Host-generated task message ID.
+    pub async fn delegate(
         &self,
         binding: BindingExpectation,
         operation_id: OperationId,
-        drain_handoffs: bool,
+        text: impl Into<String>,
+        model: Option<ModelRef>,
+        reasoning: Option<ReasoningPreference>,
         options: CallOptions,
-    ) -> Result<TeamRetireScopeReceipt, CallError> {
+    ) -> Result<SessionDelegateReceipt, CallError> {
+        self.delegate_request(
+            SessionDelegateRequest {
+                target: self.target(),
+                binding,
+                operation_id,
+                message_id: None,
+                text: text.into(),
+                model,
+                reasoning,
+            },
+            options,
+        )
+        .await
+    }
+
+    /// Submit the full request, including an optional caller-selected message ID.
+    pub async fn delegate_request(
+        &self,
+        request: SessionDelegateRequest,
+        options: CallOptions,
+    ) -> Result<SessionDelegateReceipt, CallError> {
+        if request.target.session_id != self.session_id {
+            return Err(CallError::Protocol {
+                message: "delegation request targets another Session".into(),
+            });
+        }
+        self.client.session_delegate(request, options).await
+    }
+
+    /// Read incoming and outgoing delegations for this Session.
+    pub async fn delegations(
+        &self,
+        options: CallOptions,
+    ) -> Result<SessionDelegationsResult, CallError> {
         self.client
-            .team_retire_scope(
-                TeamRetireScopeRequest {
-                    target: self.target(),
-                    binding,
-                    operation_id,
-                    drain_handoffs,
+            .session_delegations(
+                SessionDelegationsRequest {
+                    target: Some(self.target()),
+                    task_message_id: None,
+                    operation_id: None,
                 },
                 options,
             )
             .await
     }
+
+    /// Wait for local work and queued input to drain. A paused, blocked, closing
+    /// or closed Session returns immediately with its actual state.
+    pub async fn wait_idle(&self, options: CallOptions) -> Result<SessionSnapshot, CallError> {
+        self.client
+            .wait_for_state(
+                SubscriptionScope::Session {
+                    session_id: self.session_id.clone(),
+                },
+                options.clone(),
+                || async {
+                    let snapshot = self.state(options.clone()).await?;
+                    let host = self.client.initial_info();
+                    if snapshot.host_id != host.host_id
+                        || snapshot.host_incarnation != host.host_incarnation
+                        || snapshot.session_id != self.session_id
+                    {
+                        return Err(CallError::Protocol {
+                            message:
+                                "session.state returned a different Session or Host incarnation"
+                                    .into(),
+                        });
+                    }
+                    Ok(snapshot)
+                },
+                |snapshot| {
+                    let data = &snapshot.data;
+                    data.lifecycle != SessionLifecycle::Open
+                        || matches!(data.status, SessionStatus::Blocked | SessionStatus::Paused)
+                        || (data.active_turn_id.is_none()
+                            && !data.owned_work.preparing
+                            && data.owned_work.compaction.is_none()
+                            && !data.owned_work.result_handoff
+                            && data.next_step.is_empty()
+                            && data.next_turn.is_empty()
+                            && data.agent_next_step.is_empty()
+                            && data.agent_next_turn.is_empty())
+                },
+                |current, event| {
+                    if let StateEvent::Session { source, data } = event
+                        && source.host_id == current.host_id
+                        && source.host_incarnation == current.host_incarnation
+                        && source.session_id == current.session_id
+                        && data.controller_revision > current.data.controller_revision
+                    {
+                        current.agent_id = source.agent_id;
+                        current.binding_revision = data.binding_revision;
+                        current.data = *data;
+                    }
+                },
+            )
+            .await
+    }
+
     /// Changes commit as one candidate. A running Turn keeps its old binding.
     pub async fn update(
         &self,

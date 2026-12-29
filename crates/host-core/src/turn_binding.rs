@@ -1,14 +1,12 @@
 //! Trusted capabilities bound to one active public Turn.
 //! No capability is decoded from model arguments or persisted history.
 use crate::{
-    collaboration::{
-        ChildDelegationSpec, ChildSettleHook, CreationCleanupPermit, RootCloseHook, TeamHostHandle,
-    },
     control::{CallerContext, ConnectionRegistry, InternalAuthority},
     session::SessionController,
     *,
 };
 use minicore_host_protocol::*;
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{
     Arc, Mutex, Weak,
@@ -35,7 +33,6 @@ pub struct PreparedTurnBinding {
     pub(crate) close_routes: Option<Arc<crate::configuration::ExternalCloseRoutes>>,
     capability: TurnCapability,
     cleanup: Arc<Mutex<Option<ToolCleanupHandles>>>,
-    delegated: bool,
 }
 type ToolCleanupHandles = Vec<Arc<dyn crate::TurnToolCleanup>>;
 
@@ -76,6 +73,7 @@ impl PreparedTurnBinding {
             binding_revision: owner.binding_revision(),
             owner: Arc::downgrade(owner),
             active: AtomicBool::new(false),
+            agent_targets: Mutex::default(),
         });
         Self {
             snapshot: None,
@@ -85,7 +83,6 @@ impl PreparedTurnBinding {
             close_routes: None,
             remote_generation: owner.remote_generation(),
             cleanup: Arc::new(Mutex::new(Some(Vec::new()))),
-            delegated: owner.is_delegated_owned(),
             capability: TurnCapability {
                 access: Arc::downgrade(access),
                 authority,
@@ -95,8 +92,8 @@ impl PreparedTurnBinding {
     pub fn source(&self) -> &TurnSource {
         self.capability.source()
     }
-    pub fn is_delegated(&self) -> bool {
-        self.delegated
+    pub fn collaboration(&self) -> Result<Arc<CollaborationRegistry>, Fault> {
+        self.capability.collaboration()
     }
     pub fn capability(&self) -> TurnCapability {
         self.capability.clone()
@@ -163,11 +160,20 @@ impl Drop for ActivationLease {
     }
 }
 
+/// The target shown in one approval request. This records no permission:
+/// Runtime still owns the decision, cancellation and invocation lifecycle.
+pub(crate) enum ApprovedAgentTarget {
+    Single(SessionId),
+    Children(Vec<SessionId>),
+    Unresolved,
+}
+
 struct TurnAuthority {
     source: TurnSource,
     binding_revision: BindingRevision,
     owner: Weak<SessionController>,
     active: AtomicBool,
+    agent_targets: Mutex<HashMap<ToolCallId, ApprovedAgentTarget>>,
 }
 impl InternalAuthority for TurnAuthority {
     fn check(&self) -> Result<(), Fault> {
@@ -195,6 +201,27 @@ pub struct TurnCapability {
 }
 
 impl TurnCapability {
+    pub(crate) fn record_approved_agent_target(
+        &self,
+        call: &ToolCallId,
+        target: ApprovedAgentTarget,
+    ) {
+        self.authority
+            .agent_targets
+            .lock()
+            .expect("agent approval mutex poisoned")
+            .insert(call.clone(), target);
+    }
+    pub(crate) fn take_approved_agent_target(
+        &self,
+        call: &ToolCallId,
+    ) -> Option<ApprovedAgentTarget> {
+        self.authority
+            .agent_targets
+            .lock()
+            .expect("agent approval mutex poisoned")
+            .remove(call)
+    }
     pub fn source(&self) -> &TurnSource {
         &self.authority.source
     }
@@ -214,6 +241,9 @@ impl TurnCapability {
     fn host(&self) -> Result<Arc<Host>, Fault> {
         self.access()?.host_owned()
     }
+    pub(crate) fn collaboration(&self) -> Result<Arc<CollaborationRegistry>, Fault> {
+        Ok(self.host()?.collaboration.clone())
+    }
     pub fn check_active(&self) -> Result<(), Fault> {
         self.access()?.read(&self.caller()?, || Ok(()))
     }
@@ -232,11 +262,26 @@ impl TurnCapability {
                 .ok_or_else(inactive)
         })
     }
-    pub fn max_active_team_members(&self) -> Result<NonZeroUsize, Fault> {
+    pub fn max_active_delegations(&self) -> Result<NonZeroUsize, Fault> {
         let host = self.host()?;
         self.access()?.read(&self.caller()?, || {
-            Ok(host.configuration.snapshot().config.max_active_team_members)
+            Ok(host.configuration.snapshot().config.max_active_delegations)
         })
+    }
+    pub fn max_delegation_depth(&self) -> Result<NonZeroUsize, Fault> {
+        self.check_active()?;
+        Ok(self
+            .host()?
+            .configuration
+            .snapshot()
+            .config
+            .max_delegation_depth)
+    }
+    pub fn active_delegation_context(&self) -> Option<DelegationContext> {
+        self.check_active().ok()?;
+        self.owner()
+            .ok()?
+            .active_delegation_context(&self.source().turn.turn_id)
     }
     pub fn agent_snapshot(&self, target: &AgentRef) -> Result<AgentInfo, Fault> {
         self.host()?.agent_info(&self.caller()?, target)
@@ -273,9 +318,6 @@ impl TurnCapability {
     pub fn session_state(&self, target: &SessionRef) -> Result<SessionSnapshot, Fault> {
         self.host()?.session_state(&self.caller()?, &target.into())
     }
-    pub fn sessions(&self, target: &AgentRef) -> Result<Vec<crate::SessionSummary>, Fault> {
-        self.host()?.sessions(&self.caller()?, target)
-    }
     pub async fn turn_result_snapshot(
         &self,
         t: &SessionRef,
@@ -287,23 +329,6 @@ impl TurnCapability {
     }
     pub async fn create_agent(&self, req: AgentCreate) -> Result<AgentCreateReceipt, Fault> {
         self.host()?.create_agent_async(&self.caller()?, req).await
-    }
-    pub async fn create_session(&self, req: SessionCreate) -> Result<SessionCreateReceipt, Fault> {
-        self.host()?
-            .create_session_async(&self.caller()?, req)
-            .await
-    }
-    pub fn send(&self, request: SendMessage) -> Result<MessageAccepted, Fault> {
-        self.host()?.send(&self.caller()?, request)
-    }
-    pub fn cancel_turn(&self, request: TurnCancelRequest) -> Result<TurnCancelReceipt, Fault> {
-        self.host()?.turn_cancel(&self.caller()?, request)
-    }
-    pub fn cancel_session(&self, req: SessionCancelRequest) -> Result<SessionCancelReceipt, Fault> {
-        self.host()?.session_cancel(&self.caller()?, req)
-    }
-    pub fn close_session(&self, req: SessionCloseRequest) -> Result<SessionCloseReceipt, Fault> {
-        self.host()?.session_close(&self.caller()?, req)
     }
     pub(crate) fn retain_tool_output(
         &self,
@@ -317,72 +342,89 @@ impl TurnCapability {
     pub async fn wait_input(&self) -> Result<(), Fault> {
         self.owner()?.wait_input_owned(self).await
     }
-    pub(crate) fn team_host_handle(&self) -> Result<TeamHostHandle, Fault> {
-        let _ = self.access()?;
-        let s = self.source();
-        Ok(TeamHostHandle::new(
-            Weak::clone(&self.access),
-            s.host_id.clone(),
-            s.host_incarnation.clone(),
-        ))
-    }
-    pub(crate) fn bind_root_scope(
+    pub async fn create_session_for_collaboration(
         &self,
-        seal_token: Arc<tokio_util::sync::CancellationToken>,
-        on_root_close: RootCloseHook,
-    ) -> Result<(), Fault> {
-        let owner = self.owner()?;
-        self.access()?.accept_business(&self.caller()?, || {
-            owner.bind_root_scope_with_seal_owned(Some(seal_token), on_root_close)
-        })
-    }
-    pub(crate) fn dispatch_delegated_child(
-        &self,
-        spec: ChildDelegationSpec,
-        input: MessageInput,
-        on_settled: ChildSettleHook,
-    ) -> Result<MessageAccepted, Fault> {
+        req: SessionCreate,
+        alias: Option<String>,
+        text: Option<String>,
+        allow_delegation: Option<bool>,
+        origin: ToolCallRef,
+    ) -> Result<(SessionCreateReceipt, Option<DelegationSnapshot>), Fault> {
         self.host()?
-            .dispatch_delegated_child_owned(self, spec, input, on_settled)
+            .create_session_for_collaboration(self, req, alias, text, allow_delegation, origin)
+            .await
     }
-    pub(crate) fn send_delegated_reply(
+    pub fn delegate_to_session(
         &self,
-        spec: &ChildDelegationSpec,
+        target: SessionId,
+        text: String,
+        alias: Option<String>,
+        turn_override: Option<TurnModelOverride>,
+        allow_delegation: Option<bool>,
+        origin: ToolCallRef,
+    ) -> Result<(MessageAccepted, DelegationSnapshot), Fault> {
+        self.host()?.delegate_from_turn(
+            self,
+            target,
+            text,
+            alias,
+            turn_override,
+            allow_delegation,
+            origin,
+        )
+    }
+    pub fn send(&self, request: SendMessage) -> Result<MessageAccepted, Fault> {
+        self.host()?.send_from_turn(self, request)
+    }
+    pub fn send_cross_session(
+        &self,
+        target: SessionId,
         input: MessageInput,
     ) -> Result<MessageAccepted, Fault> {
-        self.host()?.send_delegated_reply_owned(self, spec, input)
+        self.send(SendMessage::new(input, target))
     }
-    pub async fn create_session_for_delegation(
+    pub fn cancel_delegations(
         &self,
-        request: SessionCreate,
-    ) -> Result<(SessionCreateReceipt, Option<CreationCleanupPermit>), Fault> {
-        if request.initial_message.is_some() {
-            return Err(Fault::new(
-                FaultKind::SessionInputInvalid,
-                "delegation preparation must create an empty target first",
-            ));
-        }
+        target: SessionId,
+        task_message_id: Option<MessageId>,
+    ) -> Result<serde_json::Value, Fault> {
+        self.host()?
+            .cancel_delegation_from_turn(self, target, task_message_id)
+    }
+    pub fn close_session_for_collaboration(
+        &self,
+        target: SessionId,
+    ) -> Result<SessionCloseReceipt, Fault> {
+        self.host()?.close_from_turn(self, target)
+    }
+    pub fn session_state_by_id(&self, id: &SessionId) -> Result<SessionSnapshot, Fault> {
+        self.host()?
+            .authorize_internal_target(self, id, InternalCollabOp::Inspect)?
+            .snapshot(&self.caller()?)
+    }
+    pub fn session_info_by_id(&self, id: &SessionId) -> Result<SessionInfo, Fault> {
+        self.host()?
+            .authorize_internal_target(self, id, InternalCollabOp::Inspect)?
+            .info(&self.caller()?)
+    }
+    pub async fn history_read_by_id(
+        &self,
+        id: &SessionId,
+        req: &HistoryReadRequest,
+    ) -> Result<(SessionHistorySnapshot, HistoryPageCursor), Fault> {
         let host = self.host()?;
-        let agent_id = request.target.agent_id.clone();
-        let mode = request
-            .mode
-            .unwrap_or(self.agent_snapshot(&request.target)?.mode);
-        let receipt = host.create_session_async(&self.caller()?, request).await?;
-        let cleanup = if mode == StorageMode::Memory && receipt.result.steps.session.succeeded() {
-            receipt
-                .session_id
-                .clone()
-                .map(|session_id| CreationCleanupPermit {
-                    host: Arc::downgrade(&host),
-                    target: SessionRef {
-                        agent_id,
-                        session_id,
-                    },
-                })
-        } else {
-            None
-        };
-        Ok((receipt, cleanup))
+        host.authorize_internal_target(self, id, InternalCollabOp::Inspect)?;
+        host.history_read_with_cursor(
+            &self.caller()?,
+            &SessionTarget {
+                session_id: id.clone(),
+            },
+            req,
+        )
+        .await
+    }
+    pub fn subscribe_session_for_wait(&self, id: &SessionId) -> Result<SessionSubscription, Fault> {
+        self.host()?.subscribe_session_for_wait(self, id)
     }
     pub fn toolcall_get(
         &self,

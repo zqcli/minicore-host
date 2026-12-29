@@ -1,14 +1,19 @@
 //! The child speaks the real process protocol on stdio. A separate loopback
 //! socket carries only test barriers, observed identities and assertion failures.
 use crate::{
-    app_support::config_file,
-    common::op_id,
+    app_support::{self, config_file},
+    app_tool_support::{Provider, answer, bindings, tool},
+    common::{input, op_id},
     diagnostic_support::stop,
+    observation_common::{next, request as observe, scope},
     reload_common::{options, request},
 };
 use minicore_host::{Host, HostClient, SessionClient, default_host_builder};
-use minicore_host_core::{HostConfig, storage::DataRoot};
+use minicore_host_core::{
+    HostConfig, ObservationEvent, StateEvent, runtime_resources::HostCredentials, storage::DataRoot,
+};
 use minicore_host_protocol::*;
+use minicore_host_provider::SecretApiKey;
 use serde_json::{Value, json};
 use std::{fs, path::Path, process::Command, sync::Arc, time::Duration};
 use tokio::{
@@ -38,7 +43,9 @@ def barrier(phase, **fields):
 init = read()
 assert init['method'] == 'ext.initialize' and init['params']['ext_protocol_version'] == 4
 assert 'automation' in init['params']['host_capabilities']
-caps = dict(ext_protocol_version=4, model_provider={})
+caps = dict(ext_protocol_version=4)
+if 'model.provider' in init['params']['grants']:
+    caps['model_provider'] = {}
 if 'automation' not in init['params']['grants']:
     # First boot: the directory Agents do not yet have identities to grant.
     send(id=init['id'], result=caps)
@@ -53,6 +60,7 @@ ids = itertools.count()
 revision = dict(mode='revision', binding_revision=0)
 source = dict(kind='automation', automation_id='fixture')
 subscription = model = None
+projection_subs = set()
 events = []
 def uid():
     return secrets.token_hex(10)
@@ -73,6 +81,12 @@ def dispatch(frame):
         finish_model()
     else:
         # This also rejects pushes before the subscribe response or after resync.
+        if projection_subs:
+            assert p['subscription_id'] in projection_subs and method == 'events.push', frame
+            check_state(p['event'])
+            if p['subscription_id'] == subscription:
+                events.append(p['event'])
+            return
         assert subscription is not None and p['subscription_id'] == subscription, frame
         if method == 'events.resync_required':
             assert p['fault']['type'] == 'HOST_OBSERVATION_RESYNC_REQUIRED', p
@@ -80,7 +94,7 @@ def dispatch(frame):
         else:
             assert method == 'events.push' and 'id' not in frame, frame
             event = p['event']
-            assert event['kind'] != 'session.membership_changed' and b not in json.dumps(event), event
+            assert event['kind'] not in ('session.membership_changed', 'delegation.state') and b not in json.dumps(event), event
             assert event['kind'] != 'model.output.delta'
             events.append(event)
 def event(kind):
@@ -145,6 +159,8 @@ def exercise(setup):
         assert info['origin'] == source and info['mode'] == mode and info['binding_revision'] == 0
         return target
     memory, saved = create('memory'), create('persistent')
+    forbidden('session.delegate', target=saved, binding=revision, operation_id=uid(), text='task')
+    forbidden('session.delegations', target=saved)
     for patch in [dict(mode='steer'), dict(history_scope='full_raw_route'),
                   dict(binding=dict(mode='current'))]:
         params = dict(target=saved, binding=revision, message_id=uid(), mode='follow_up', text='x')
@@ -154,6 +170,7 @@ def exercise(setup):
         forbidden('events.subscribe', scope=scope, categories=[category])
     sub = rpc('events.subscribe', scope=scope, categories=['state','message','completion'])
     subscription = sub['subscription_id']
+    assert all(s['kind'] != 'delegation.state' for s in sub['initial_states'])
     assert {s['session_id'] for s in sub['initial_states']} == {
         visible, memory['session_id'], saved['session_id']}
 
@@ -192,6 +209,88 @@ def exercise(setup):
     forbidden('agent.get', target=dict(agent, agent_id=b))
     return saved
 
+def no_associations(row):
+    assert row.get('delegation') is None and row.get('delegations', []) == [], row
+
+def check_state(state):
+    assert state['kind'] in ('session.state', 'turn.state', 'toolcall.state'), state
+    assert state['session_id'] == visible, state
+    assert all(identifier not in json.dumps(state) for identifier in hidden), state
+    no_associations(state['data'])
+
+def projection(setup):
+    global subscription, visible, hidden
+    visible, hidden = setup['visible'], setup['hidden']
+    target = dict(session_id=visible)
+    forbidden('session.state', target=dict(session_id=hidden[1]))
+    def subscribe():
+        sub = rpc('events.subscribe', scope=dict(kind='agent', **agent), categories=['state'])
+        projection_subs.add(sub['subscription_id'])
+        for state in sub['initial_states']:
+            check_state(state)
+        return sub
+    def baseline():
+        # Only the original subscription needs to span both delegations. Stop
+        # duplicate fan-out before releasing the next model gate. Any pushes
+        # already in transit still go through check_state in dispatch().
+        sub = subscribe()
+        ended = rpc('events.unsubscribe', subscription_id=sub['subscription_id'])
+        assert ended == dict(ended=True), ended
+        return sub['initial_states']
+    def advance(phase, kind, ready):
+        # Drain the bounded stdio event queue while the operator drives the
+        # models. Only block on the control socket once the live milestone arrives.
+        report(phase=phase)
+        while True:
+            update = event(kind)
+            if ready(update):
+                return update, json.loads(commands.readline())
+    def state():
+        snapshot = rpc('session.state', target=target)
+        check_state(dict(snapshot, kind='session.state'))
+        return snapshot['data']
+    subscription = subscribe()['subscription_id']
+    active, task = advance('listening', 'session.state', lambda s: s['data']['active_turn_id'] is not None)
+    incoming = task['turn_id']
+    assert active['data']['active_turn_id'] == incoming, active
+    assert state()['active_turn_id'] == incoming
+    assert any(s['kind'] == 'session.state' and s['data']['active_turn_id'] == incoming
+               for s in baseline())
+
+    live, origin = advance('incoming_checked', 'toolcall.state', lambda s: s['data']['state'] == 'finished')
+    def finished(s):
+        return (s['kind'] == 'toolcall.state' and s['turn_id'] == origin['turn_id'] and
+                s['tool_call_id'] == origin['tool_call_id'] and s['data']['state'] == 'finished')
+    assert finished(live), live
+    assert state()['active_turn_id'] == origin['turn_id']
+    assert any(finished(s) for s in baseline())
+    forbidden('toolcall.get', target=target, tool=origin)
+
+    _, expected = advance('outgoing_checked', 'session.state',
+                          lambda s: s['data']['active_turn_id'] not in (None, incoming, origin['turn_id']))
+    # Drain the original live stream through the final handoff before checking
+    # history. Message bodies, tool arguments and results are original content;
+    # the grant excludes the separate Host-authored delegation associations.
+    while event('session.state')['data']['controller_revision'] < expected['revision']:
+        pass
+    page = rpc('session.history.read', target=target, request=dict(direction='forward', limit=100))
+    rows = page['data']['items']
+    assert {r['position'] for r in rows}.issuperset(expected['positions'])
+    for row in rows:
+        no_associations(row)
+    result = rpc('turn.result', target=target, turn_id=origin['turn_id'])
+    assert any(r['position'] in expected['positions'] for r in result['records'])
+    for record in result['records']:
+        no_associations(record)
+    report(phase='projection_checked')
+    while True:
+        frame = read()
+        if frame['method'] == 'ext.shutdown':
+            assert 'id' not in frame and sys.stdin.read() == ''
+            report(phase='stopped')
+            return
+        dispatch(frame)
+
 def run():
     global agent
     frame = read()
@@ -200,6 +299,8 @@ def run():
         ready = frame['params']
         agent = dict(host_id=ready['host_id'], agent_id=ready['automation']['agents'][0])
         setup = barrier('ready', params=ready)
+        if 'projection' in setup:
+            return projection(setup)
         saved = exercise(setup) if 'visible' in setup else setup
         details = rpc('agent.get', target=agent)
         assert details['id'] == agent['agent_id']
@@ -276,6 +377,18 @@ fn write(path: impl AsRef<Path>, value: &Value) {
     fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
 }
 
+fn python() -> &'static str {
+    ["python3", "python"]
+        .into_iter()
+        .find(|bin| {
+            Command::new(bin)
+                .args(["-c", "import sys; sys.exit(sys.version_info < (3,7))"])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        })
+        .expect("Python 3 required for process extensions")
+}
+
 async fn open(root: &Path) -> Arc<Host> {
     let builder = default_host_builder().unwrap();
     Host::open_directory_configured(root.join("data"), root.join("config"), |config| {
@@ -326,15 +439,7 @@ async fn scenario() {
         "reasoning":["auto"],"context_window":128000,"supports_tools":true}]);
     file["model_retries"] = json!(0);
     write(config.join("host.json"), &file);
-    let python = ["python3", "python"]
-        .into_iter()
-        .find(|bin| {
-            Command::new(bin)
-                .args(["-c", "import sys; sys.exit(sys.version_info < (3,7))"])
-                .output()
-                .is_ok_and(|o| o.status.success())
-        })
-        .expect("Python 3 required for process extensions");
+    let python = python();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
     let extensions = |agents: &[&AgentId]| {
@@ -434,6 +539,52 @@ async fn scenario() {
     }))
     .await;
     let sessions = old.expect("observed").await;
+    // A human delegation on an otherwise visible Session produces actual state
+    // events. The extension drains this stream through the subsequent close.
+    ordinary
+        .pause(BindingExpectation::Current {}, op_id(), options())
+        .await
+        .unwrap();
+    let task = ordinary
+        .delegate(
+            BindingExpectation::Current {},
+            op_id(),
+            "operator task",
+            None,
+            None,
+            options(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        task.result.snapshot.execution,
+        DelegationExecutionStatus::Queued {}
+    );
+    ordinary
+        .remove_input(
+            BindingExpectation::Current {},
+            op_id(),
+            task.result.task_message_id.clone(),
+            None,
+            options(),
+        )
+        .await
+        .unwrap();
+    let observed = human
+        .wait_delegation(
+            task.result.task_message_id,
+            Some(ordinary.target()),
+            options(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(observed, DelegationLookupStatus::Found { delegation } if delegation.execution == DelegationExecutionStatus::NotExecuted {})
+    );
+    ordinary
+        .resume(BindingExpectation::Current {}, op_id(), options())
+        .await
+        .unwrap();
     let list = human
         .list_sessions(a.clone(), Default::default(), options())
         .await
@@ -470,7 +621,43 @@ async fn scenario() {
     );
     old.proceed(json!({})).await;
     old.expect("rebind").await;
-    rebind(&ordinary, &b).await;
+    // Resume can still be loading cold history or checkpointing activity. Subscribe
+    // before checking both owners' facts so the last completion cannot be missed.
+    let preview = timeout(Duration::from_secs(10), async {
+        let mut events = human
+            .subscribe(
+                observe(scope(&ordinary.target()), &[EventCategory::State]),
+                options(),
+            )
+            .await
+            .unwrap();
+        loop {
+            let state = ordinary.state(options()).await.unwrap();
+            assert!(
+                state.data.block_reason.is_none(),
+                "{:?}",
+                state.data.block_reason
+            );
+            if state.data.residency == Residency::Loaded {
+                let preview = ordinary
+                    .rebind_preview(b.agent_id.clone(), Default::default(), options())
+                    .await
+                    .unwrap();
+                if preview.blocking_kinds.is_empty() {
+                    assert!(preview.blocking_reasons.is_empty());
+                    break preview;
+                }
+            }
+            while !matches!(
+                next(&mut events).await,
+                ObservationEvent::State(StateEvent::Session { .. })
+            ) {}
+        }
+    })
+    .await
+    .expect("ordinary Session did not finish loading and saving metadata");
+    let receipt = ordinary.rebind(op_id(), preview, options()).await.unwrap();
+    assert_eq!(receipt.result.agent_id, b.agent_id);
     old.proceed(json!({})).await;
     old.expect("resynced").await;
 
@@ -528,4 +715,255 @@ async fn scenario() {
         state = control.changed(&state).await.unwrap();
     }
     assert!(state.shutdown_fault.is_none());
+}
+
+// Keep the HTTP provider separate from the unprivileged automation process. Only
+// the operator controls the model gates; the child sees real reverse-RPC frames.
+async fn open_projection_host(root: &Path) -> Arc<Host> {
+    Host::open_directory_configured(
+        root.join("data"),
+        root.join("config"),
+        |config| async move {
+            default_host_builder()?
+                .prepare_with_credentials(
+                    config,
+                    HostCredentials {
+                        provider_keys: [(
+                            "fixture".into(),
+                            SecretApiKey::new(app_support::MODEL_KEY).unwrap(),
+                        )]
+                        .into(),
+                        remote_access_key: None,
+                    },
+                )
+                .await
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn ordinary_session(operator: &HostClient, name: &str) -> SessionRef {
+    let mut create: AgentCreate = serde_json::from_value(app_support::agent_request()).unwrap();
+    create.name = name.into();
+    create.config.session_defaults.tools = bindings(&["agent"]);
+    create.config.session_defaults.execution.approval = ApprovalMode::Auto;
+    let receipt = operator.create_agent(create, options()).await.unwrap();
+    SessionRef {
+        agent_id: receipt.agent_id.unwrap(),
+        session_id: receipt.session_id.unwrap(),
+    }
+}
+
+async fn dispatch_to_paused_session(
+    provider: &mut Provider,
+    caller: &SessionClient,
+    target: &SessionClient,
+    call: &str,
+) -> (DelegationSnapshot, crate::app_tool_support::ModelRequest) {
+    let binding = BindingExpectation::Current {};
+    target.pause(binding, op_id(), options()).await.unwrap();
+    caller
+        .send(binding, input("delegate one task"), options())
+        .await
+        .unwrap();
+    provider.request().await.answer(tool(
+        call,
+        "agent",
+        json!({
+            "action":"delegate", "target":target.session_id(), "text":"held task"
+        }),
+    ));
+    let follow_up = provider.request().await;
+    let snapshot: DelegationSnapshot =
+        serde_json::from_value(follow_up.tool_result(call)["snapshot"].clone()).unwrap();
+    assert_eq!(snapshot.execution, DelegationExecutionStatus::Queued {});
+    assert_eq!(&snapshot.target.session_id, target.session_id());
+    assert_eq!(
+        &snapshot.caller.as_ref().unwrap().session_id,
+        caller.session_id()
+    );
+    (snapshot, follow_up)
+}
+
+#[tokio::test]
+async fn automation_cannot_observe_cross_agent_delegation_associations() {
+    timeout(Duration::from_secs(45), projection_scenario())
+        .await
+        .expect("automation projection fixture stalled");
+}
+
+async fn projection_scenario() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("config");
+    let mut provider = Provider::start().await;
+    let mut settings = app_support::config(Some(provider.endpoint.clone()), false);
+    settings.tools = bindings(&["agent"]);
+    config_file::write_host(&config, &settings);
+    let (a, b) = {
+        let boot = open_projection_host(root.path()).await;
+        let operator = HostClient::in_process(boot.clone()).unwrap();
+        let pair = (
+            ordinary_session(&operator, "A").await,
+            ordinary_session(&operator, "B").await,
+        );
+        stop(&boot).await;
+        pair
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let mut grant = permissions();
+    grant["agents"] = json!([a.agent_id]);
+    write(
+        config.join("extensions.json"),
+        &json!({"extensions":{"fixture":{"backend":{
+            "kind":"process", "grants":{"automation":grant},
+            "process":{"command":python(),"args":["-I","-u","-c",EXTENSION,port]}
+        }}}}),
+    );
+    let host = open_projection_host(root.path()).await;
+    let operator = HostClient::in_process(host.clone()).unwrap();
+    let visible = operator.session(&a);
+    let hidden = operator.session(&b);
+    for session in [&visible, &hidden] {
+        let info = session.info(options()).await.unwrap();
+        assert!(info.origin.is_user() && info.created_by_session_id.is_none());
+        assert_eq!(info.mode, StorageMode::Persistent);
+    }
+    let mut child = Child::initialized(&listener).await;
+    child
+        .ready(
+            &operator,
+            &AgentRef {
+                host_id: operator.initial_info().host_id.clone(),
+                agent_id: a.agent_id.clone(),
+            },
+        )
+        .await;
+    child
+        .proceed(
+            json!({"projection":true,"visible":a.session_id,"hidden":[b.agent_id,b.session_id]}),
+        )
+        .await;
+    child.expect("listening").await;
+    let binding = BindingExpectation::Current {};
+    let states = || {
+        operator.subscribe(
+            observe(scope(&visible.target()), &[EventCategory::State]),
+            options(),
+        )
+    };
+    let mut live = states().await.unwrap();
+
+    // B -> A: the operator sees the caller while A's model is held open.
+    let (incoming, follow_up) =
+        dispatch_to_paused_session(&mut provider, &hidden, &visible, "from-b").await;
+    follow_up.answer(answer("started"));
+    hidden.wait_idle(options()).await.unwrap();
+    visible.resume(binding, op_id(), options()).await.unwrap();
+    let active = provider.request().await;
+    let state = visible.state(options()).await.unwrap().data;
+    let association = state.delegation.unwrap();
+    assert_eq!(association.parent, b);
+    assert_eq!(association.child, a);
+    assert_eq!(association.task_message_id, incoming.task_message_id);
+    let has_incoming = |event: &StateEvent| matches!(event, StateEvent::Session {data, ..} if data.delegation.as_ref() == Some(&association));
+    while !matches!(next(&mut live).await, ObservationEvent::State(ref event) if has_incoming(event))
+    {
+    }
+    assert!(
+        states()
+            .await
+            .unwrap()
+            .result()
+            .initial_states
+            .iter()
+            .any(has_incoming)
+    );
+    child
+        .proceed(json!({"turn_id":state.active_turn_id.unwrap()}))
+        .await;
+    child.expect("incoming_checked").await;
+    active.answer(answer("A finished"));
+    provider.request().await.answer(answer("B received result"));
+    hidden.wait_idle(options()).await.unwrap();
+    visible.wait_idle(options()).await.unwrap();
+
+    // A -> B: hold A at the next model step so the same completed ToolCall is
+    // visible through operator lookup, live updates and a fresh State baseline.
+    let (outgoing, follow_up) =
+        dispatch_to_paused_session(&mut provider, &visible, &hidden, "from-a").await;
+    let origin = outgoing.origin.unwrap();
+    let tool = visible.toolcall(origin.clone(), options()).await.unwrap();
+    let associations = &tool.data.state.delegations;
+    assert_eq!(associations.len(), 1);
+    assert_eq!(associations[0].parent, a);
+    assert_eq!(associations[0].child, b);
+    assert_eq!(associations[0].task_message_id, outgoing.task_message_id);
+    let has_outgoing = |event: &StateEvent| {
+        matches!(event, StateEvent::Toolcall {source, data}
+        if source.tool_call_id == origin.tool_call_id && source.turn.turn_id == origin.turn_id
+            && data.state == minicore_host_core::ToolCallState::Finished && &data.delegations == associations)
+    };
+    while !matches!(next(&mut live).await, ObservationEvent::State(ref event) if has_outgoing(event))
+    {
+    }
+    assert!(
+        states()
+            .await
+            .unwrap()
+            .result()
+            .initial_states
+            .iter()
+            .any(has_outgoing)
+    );
+    child.proceed(json!(origin)).await;
+    child.expect("outgoing_checked").await;
+    follow_up.answer(answer("started"));
+    visible.wait_idle(options()).await.unwrap();
+    hidden.resume(binding, op_id(), options()).await.unwrap();
+    provider.request().await.answer(answer("B finished"));
+    provider.request().await.answer(answer("A received result"));
+    let idle = visible.wait_idle(options()).await.unwrap();
+    let page = visible
+        .history(
+            HistoryReadRequest {
+                cursor: None,
+                limit: 100,
+                direction: HistoryDirection::Forward,
+            },
+            options(),
+        )
+        .await
+        .unwrap();
+    let positions: Vec<_> = page
+        .data
+        .items
+        .iter()
+        .filter(|row| {
+            row.delegations.iter().any(|d| {
+                d.task_message_id == outgoing.task_message_id && d.child == b && d.parent == a
+            })
+        })
+        .map(|row| row.position)
+        .collect();
+    assert!(
+        positions.len() >= 2,
+        "tool result and handoff must both retain the association"
+    );
+    let turn = visible
+        .turn_result(origin.turn_id, options())
+        .await
+        .unwrap();
+    assert!(turn.history().iter().any(|row| {
+        row.delegations
+            .iter()
+            .any(|d| d.task_message_id == outgoing.task_message_id && d.child == b)
+    }));
+    child
+        .proceed(json!({"positions":positions, "revision":idle.data.controller_revision}))
+        .await;
+    child.expect("projection_checked").await;
+    stop(&host).await;
+    child.stopped().await;
 }

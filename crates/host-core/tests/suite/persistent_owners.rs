@@ -77,6 +77,7 @@ fn seed(path: &Path) -> (HostId, AgentId, Vec<SessionId>) {
                     .unwrap(),
                     parent: None,
                     delegation_root: None,
+                    created_by_session_id: None,
                     closed: None,
                     binding_revision: 0,
                     external_continuity: minicore_host_protocol::ExternalContinuity::None {},

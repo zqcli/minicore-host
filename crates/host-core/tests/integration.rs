@@ -1,6 +1,8 @@
 mod owner_diagnostics;
 mod support;
 
+#[path = "suite/collaboration_v2.rs"]
+mod collaboration_v2;
 #[path = "suite/compaction_engine.rs"]
 mod compaction_engine;
 #[path = "suite/compaction_http.rs"]

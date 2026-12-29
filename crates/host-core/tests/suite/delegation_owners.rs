@@ -624,7 +624,7 @@ async fn persisted_title_and_name_are_confirmed_with_the_same_config_candidate()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn parent_pause_cascades_to_delegated_children_and_resume_preserves_explicit_child_pause() {
+async fn parent_pause_is_independent_of_delegated_children_and_their_explicit_pauses() {
     let mut f = crate::support::gated_host::Fixture::new();
     let caller = f.connection.caller();
     let mut config = AgentConfig::default();
@@ -637,7 +637,7 @@ async fn parent_pause_cascades_to_delegated_children_and_resume_preserves_explic
             &caller,
             AgentCreate {
                 operation_id: OperationId::new().unwrap(),
-                name: "pause cascade".into(),
+                name: "independent pause".into(),
                 mode: StorageMode::Memory,
                 config,
                 initial_message: None,
@@ -654,14 +654,14 @@ async fn parent_pause_cascades_to_delegated_children_and_resume_preserves_explic
     let root = f.next(&parent).await;
     root.tool(
         "create-a",
-        serde_json::json!({"action":"create", "member":"worker-a", "text":"first task a"}),
+        serde_json::json!({"action":"create", "alias":"worker-a", "text":"first task a"}),
     );
     let (root, child_a_call) = f.delegated_calls(&parent).await;
     let child_a = child_a_call.source.session.clone();
 
     root.tool(
         "create-b",
-        serde_json::json!({"action":"create", "member":"worker-b", "text":"first task b"}),
+        serde_json::json!({"action":"create", "alias":"worker-b", "text":"first task b"}),
     );
     let (root, child_b_call) = f.delegated_calls(&parent).await;
     let child_b = child_b_call.source.session.clone();
@@ -687,7 +687,7 @@ async fn parent_pause_cascades_to_delegated_children_and_resume_preserves_explic
         .unwrap();
     assert_eq!(child_b_paused.result.pause_reasons, [PauseReason::Explicit]);
 
-    // Pausing parent cascades ParentPaused to both delegated children.
+    // Pausing the caller changes only its own scheduling.
     let parent_paused = f
         .host
         .session_pause(
@@ -705,31 +705,26 @@ async fn parent_pause_cascades_to_delegated_children_and_resume_preserves_explic
         .host
         .session_state(&caller, &SessionTarget::from(&child_a))
         .unwrap();
-    assert_eq!(state_a.data.scheduling, Scheduling::Paused);
-    assert_eq!(state_a.data.pause_reasons, [PauseReason::ParentPaused]);
-
+    assert_eq!(state_a.data.scheduling, Scheduling::Auto);
+    assert!(state_a.data.pause_reasons.is_empty());
     let state_b = f
         .host
         .session_state(&caller, &SessionTarget::from(&child_b))
         .unwrap();
     assert_eq!(state_b.data.scheduling, Scheduling::Paused);
-    assert_eq!(
-        state_b.data.pause_reasons,
-        [PauseReason::Explicit, PauseReason::ParentPaused]
-    );
-
-    // Finishing child_a's active turn does not start its queued follow-up while parent is paused.
+    assert_eq!(state_b.data.pause_reasons, [PauseReason::Explicit]);
     child_a_call.complete("child_a first done");
     f.finished(&child_a_call.source).await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(120), f.calls.recv())
-            .await
-            .is_err(),
-        "child_a must remain paused until parent resumes"
+    let child_a_second = f.next(&child_a).await;
+    assert_eq!(
+        f.host
+            .session_state(&caller, &SessionTarget::from(&parent))
+            .unwrap()
+            .data
+            .scheduling,
+        Scheduling::Paused
     );
 
-    // Resuming parent clears ParentPaused on child_a and starts its queued Turn,
-    // while keeping child_b explicitly paused.
     let parent_resumed = f
         .host
         .session_resume(
@@ -757,41 +752,7 @@ async fn parent_pause_cascades_to_delegated_children_and_resume_preserves_explic
     assert_eq!(state_b_after.data.scheduling, Scheduling::Paused);
     assert_eq!(state_b_after.data.pause_reasons, [PauseReason::Explicit]);
 
-    let child_a_second = f.next(&child_a).await;
-
-    // Individual resume on a ParentPaused child works even while parent is paused.
-    f.host
-        .session_pause(
-            &caller,
-            SessionControlRequest {
-                binding: BindingExpectation::Current {},
-                target: parent.session_id.clone().into(),
-                operation_id: OperationId::new().unwrap(),
-            },
-        )
-        .unwrap();
-    assert_eq!(
-        f.host
-            .session_state(&caller, &SessionTarget::from(&child_a))
-            .unwrap()
-            .data
-            .pause_reasons,
-        [PauseReason::ParentPaused]
-    );
-    let child_a_unpaused = f
-        .host
-        .session_resume(
-            &caller,
-            SessionControlRequest {
-                binding: BindingExpectation::Current {},
-                target: child_a.session_id.clone().into(),
-                operation_id: OperationId::new().unwrap(),
-            },
-        )
-        .unwrap();
-    assert_eq!(child_a_unpaused.result.scheduling, Scheduling::Auto);
-    assert!(child_a_unpaused.result.pause_reasons.is_empty());
-
+    resume(&f.host, &caller, &child_b);
     child_a_second.complete("child_a second done");
     child_b_call.complete("child_b done");
     root.complete("parent done");

@@ -271,6 +271,10 @@ impl PromptInheritance {
 #[serde(deny_unknown_fields)]
 pub struct SessionData {
     pub origin: SessionOrigin,
+    /// Trusted SessionId that created this Session via internal collaboration (`agent(create)`).
+    /// Immutable across rebinds and restarts; never set by delegating to an existing Session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_session_id: Option<SessionId>,
     pub created_at: Timestamp,
     pub last_activity_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]

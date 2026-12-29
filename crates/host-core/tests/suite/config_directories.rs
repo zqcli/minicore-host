@@ -194,37 +194,37 @@ fn directory_does_not_echo_malformed_environment_references() {
 }
 
 #[test]
-fn active_team_member_limit_defaults_and_requires_a_positive_integer() {
+fn active_delegation_limit_defaults_and_requires_a_positive_integer() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("host.json");
     let mut host = default_host_file();
     host.as_object_mut()
         .unwrap()
-        .remove("max_active_team_members");
+        .remove("max_active_delegations");
     write_json(&path, &host);
     assert_eq!(
         load_config_directory(root.path())
             .unwrap()
             .host
-            .max_active_team_members
+            .max_active_delegations
             .get(),
         12
     );
-    assert_eq!(HostConfig::default().max_active_team_members.get(), 12);
+    assert_eq!(HostConfig::default().max_active_delegations.get(), 12);
 
-    host["max_active_team_members"] = json!(24);
+    host["max_active_delegations"] = json!(24);
     write_json(&path, &host);
     assert_eq!(
         load_config_directory(root.path())
             .unwrap()
             .host
-            .max_active_team_members
+            .max_active_delegations
             .get(),
         24
     );
 
     for invalid in [json!(0), json!(-1), json!(1.5), Value::Null] {
-        host["max_active_team_members"] = invalid;
+        host["max_active_delegations"] = invalid;
         write_json(&path, &host);
         let error = load_config_directory(root.path()).unwrap_err();
         assert_eq!(error.kind(), Some(FaultKind::HostConfigInvalid));

@@ -103,6 +103,7 @@ impl RecoveryFixture {
                     prompt_inheritance: Default::default(),
                     parent: None,
                     delegation_root: None,
+                    created_by_session_id: None,
                     closed: None,
                     external_continuity: ExternalContinuity::None {},
                     binding_revision: 0,
@@ -504,7 +505,7 @@ impl ResourceResolver for GatedPreparation {
 }
 
 #[tokio::test]
-async fn real_host_revision_conflict_clears_after_session_update() {
+async fn actual_host_revision_change_reprepares_once_without_session_update() {
     use crate::{Host, HostConfig, PreparedHostConfiguration};
     let model = model(vec![final_events("new Host revision")]);
     let resources = Arc::new(Resources {
@@ -566,51 +567,18 @@ async fn real_host_revision_conflict_clears_after_session_update() {
     )
     .await
     .unwrap();
-    gate.release.add_permits(1);
     let mut states = host.session_states(&caller, &target).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let state = states.snapshot().unwrap().data;
-            if let Some(block) = state.block_reason {
-                assert_eq!(
-                    block.fault.unwrap().kind(),
-                    Some(FaultKind::SessionConfigConflict)
-                );
-                assert_eq!(state.next_turn[0].message_id, id);
-                assert!(!state.owned_work.preparing);
-                break;
-            }
-            states.changed().await.unwrap();
-        }
-    })
-    .await
-    .unwrap();
+    assert_eq!(states.snapshot().unwrap().data.next_turn[0].message_id, id);
     assert_eq!(model.calls.load(Ordering::SeqCst), 0);
-    host.session_update(
-        &caller,
-        SessionUpdateRequest {
-            binding: BindingExpectation::Current {},
-            target: target.clone(),
-            operation_id: OperationId::new().unwrap(),
-            expected_config_revision: 0,
-            changes: SessionUpdateChanges {
-                config: SessionConfigPatch {
-                    role: Some(host.session_info(&caller, &target).unwrap().config.role),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        },
-    )
-    .await
-    .unwrap();
+    gate.release.add_permits(1);
     let session = host.session(&caller, &target).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if let Some(turn) = session.turns(&caller).unwrap().first() {
                 let result = session.wait_turn(&caller, &turn.id).await.unwrap();
                 assert_eq!(result.info.outcome, Some(TurnOutcome::Completed));
-                assert_eq!(result.info.config_revision, 1);
+                assert_eq!(result.info.config_revision, 0);
+                assert!(states.snapshot().unwrap().data.block_reason.is_none());
                 break;
             }
             states.changed().await.unwrap();

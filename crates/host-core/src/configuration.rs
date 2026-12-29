@@ -21,12 +21,13 @@ use std::{
 };
 
 pub use crate::config::{
-    DEFAULT_MAX_ACTIVE_TEAM_MEMBERS, DIRECT_NETWORK, DollarValue, HeaderStringSource,
-    HeaderValueSource, HeadersConfig, HostConfig, HostPrompts, LogLevel, LogOutput, LogSettings,
-    ModelDescription, ModelSettings, NetworkDescription, NetworkProfile, ProviderApi,
-    ProviderDescription, ProviderHeaderEntry, ProviderSettings, RemoteSettings, ResponsesStream,
-    default_coding_role_prompt, default_compaction_continuation_prompt, default_compaction_prompt,
-    default_subagent_prompt, is_valid_env_identifier, parse_dollar_value, provider_endpoint,
+    DEFAULT_MAX_ACTIVE_DELEGATIONS, DEFAULT_MAX_DELEGATION_DEPTH, DIRECT_NETWORK, DollarValue,
+    HeaderStringSource, HeaderValueSource, HeadersConfig, HostConfig, HostPrompts, LogLevel,
+    LogOutput, LogSettings, ModelDescription, ModelSettings, NetworkDescription, NetworkProfile,
+    ProviderApi, ProviderDescription, ProviderHeaderEntry, ProviderSettings, RemoteSettings,
+    ResponsesStream, default_coding_role_prompt, default_compaction_continuation_prompt,
+    default_compaction_prompt, default_subagent_prompt, is_valid_env_identifier,
+    parse_dollar_value, provider_endpoint,
 };
 
 impl From<crate::HostSettings> for HostConfig {

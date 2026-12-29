@@ -1,7 +1,7 @@
 # Error Codes & Diagnostic Taxonomy
 
 > - **Purpose**: Authoritative registry of all MiniCore `FaultKind` error codes (`1xxx–4xxx`), `FaultDetails` schemas, client `CallError` mappings, internal-to-public error boundaries, and `diagnostic_id` log correlation.
-> - **Baseline**: `0.26.10` · **Updated**: `2026-12-21`
+> - **Baseline**: `0.27.0` · **Updated**: `2026-12-29`
 > - **Update when**: Adding or modifying any `FaultKind`, `FaultClass`, `FaultDetails` schema, `allows_retry_after_ms` flag, or `CallError` mapping in [`crates/host-protocol/src/fault.rs`](../crates/host-protocol/src/fault.rs). Keep normative error-handling semantics in [SPEC.md](../SPEC.md#11-异常与错误处理).
 
 ## Table of Contents
@@ -52,10 +52,10 @@ MiniCore separates **external raw failures**, **internal execution errors**, **p
 | --- | --- | --- | --- |
 | `1000–1999` | `HOST_` | 22 | Host service, access control, shared storage, catalogs, config, Host workspace queries, and Host unexpected internals (`1999`) |
 | `2000–2999` | `AGENT_` | 7 | Agent configuration, lifecycle, lookup, deletion, and Agent unexpected internals (`2999`) |
-| `3000–3999` | `SESSION_` | 43 | Session lifecycle, busy state, input/queue, history read/write, config/resources, binding/rebind, outputs/cursors, interactions, compaction, Session workspace/diff, deletion, and Session unexpected internals (`3999`) |
+| `3000–3999` | `SESSION_` | 42 | Session lifecycle, busy state, input/queue, history read/write, config/resources, binding/rebind, outputs/cursors, interactions, compaction, Session workspace/diff, deletion, and Session unexpected internals (`3999`) |
 | `4000–4999` | `TURN_` | 11 | Turn execution, model upstream & local/stream failures (`4201–4299`), external session lookup (`4301`), and Turn unexpected internals (`4999`) |
 
-Total registered leaves: **83**.
+Total registered leaves: **82**.
 
 ---
 
@@ -109,8 +109,7 @@ Total registered leaves: **83**.
 | `3101` | `SESSION_LIFECYCLE_CLOSED` | None | No | Operation is forbidden on an already `closed` Session |
 | `3102` | `SESSION_LIFECYCLE_CLOSING` | None | No | Operation rejected because the Session is `closing` or being deleted |
 | `3103` | `SESSION_BUSY` | None | No | Session is currently running a Turn, compacting, or executing a conflicting operation |
-| `3104` | `SESSION_DELEGATION_ACTIVE` | None | No | Operation rejected because the Session is an active delegated child inside a live Team scope |
-| `3105` | `SESSION_TEAM_SCOPE_ACTIVE` | None | No | Operation rejected because the root Session still owns an active or unretired Team scope |
+| `3104` | `SESSION_DELEGATION_ACTIVE` | None | No | Active incoming or outgoing delegations or pending handoffs block this operation |
 | `3106` | `SESSION_RECONCILE_REQUIRED` | None | No | Session metadata persistence outcome is uncertain and requires explicit reconciliation before further execution |
 | `3201` | `SESSION_TURN_NOT_FOUND` | None | No | Referenced `TurnId` does not exist in this Session |
 | `3202` | `SESSION_INPUT_NOT_FOUND` | None | No | Referenced queued `MessageId` was not found (e.g. already bound or removed) |

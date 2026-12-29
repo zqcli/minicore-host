@@ -26,7 +26,7 @@ impl SessionController {
         request: InputRemoveRequest,
     ) -> Result<InputRemoveReceipt, Fault> {
         let message_id = &request.message_id;
-        let receipt = self.access.accept(caller, || {
+        let (receipt, dropped) = self.access.accept(caller, || {
             let mut state = self.lock();
             Self::check_binding(&state, request.binding)?;
             Self::available(&state)?;
@@ -66,33 +66,42 @@ impl SessionController {
                 .lanes_mut(channel)
                 .remove_at(queue, index)
                 .expect("located input");
+            let order = removed.order;
+            let dropped = input::clear_entries(
+                &mut state,
+                [removed],
+                err(
+                    FaultKind::SessionInputNotFound,
+                    "Queued task was removed before execution",
+                ),
+            )
+            .dropped;
             self.publish(&mut state);
-            Ok(InputRemoveReceipt {
-                host_id: self.host_id.clone(),
-                host_incarnation: self.incarnation.clone(),
-                operation_id: request.operation_id,
-                agent_id: state.binding.agent_id.clone(),
-                session_id: self.id.clone(),
-                message_id: request.message_id.clone(),
-                result: InputRemoveResult {
-                    channel: Some(channel),
-                    queue,
-                    order: removed.order,
-                    controller_revision: state.controller_revision,
+            Ok((
+                InputRemoveReceipt {
+                    host_id: self.host_id.clone(),
+                    host_incarnation: self.incarnation.clone(),
+                    operation_id: request.operation_id,
+                    agent_id: state.binding.agent_id.clone(),
+                    session_id: self.id.clone(),
+                    message_id: request.message_id.clone(),
+                    result: InputRemoveResult {
+                        channel: Some(channel),
+                        queue,
+                        order,
+                        controller_revision: state.controller_revision,
+                    },
                 },
-            })
+                dropped,
+            ))
         })?;
-        self.handoff_delegation_owned();
+        self.settle_dropped_owned(dropped);
         Ok(receipt)
     }
 
     pub(super) fn control_facts(state: &SessionState) -> SessionControlFacts {
         let pause_reasons: Vec<_> = [
             state.lifecycle.paused.then_some(PauseReason::Explicit),
-            state
-                .lifecycle
-                .parent_paused
-                .then_some(PauseReason::ParentPaused),
             state
                 .lifecycle
                 .unloaded_with_input
@@ -216,7 +225,7 @@ impl SessionController {
             let cleared = if clear {
                 clear_inbox(&mut state)
             } else {
-                Vec::new()
+                Default::default()
             };
             self.publish(&mut state);
             let turn = match target {
@@ -268,9 +277,18 @@ impl SessionController {
                     })
                 }
             });
-            Ok((CancelResult { status, cleared }, receipt, handle, record))
+            Ok((
+                CancelResult {
+                    status,
+                    cleared: cleared.message_ids,
+                },
+                receipt,
+                handle,
+                record,
+                cleared.dropped,
+            ))
         };
-        let (result, receipt, handle, record) = if policy.is_some() {
+        let (result, receipt, handle, record, dropped) = if policy.is_some() {
             self.access
                 .accept_execution_allowed(caller, AutomationMethod::TurnCancel, accept)?
         } else {
@@ -280,7 +298,7 @@ impl SessionController {
         if let Some(handle) = handle {
             handle.cancel();
         }
-        self.handoff_delegation_owned();
+        self.settle_dropped_owned(dropped);
         Ok((result, receipt))
     }
 
@@ -327,61 +345,5 @@ impl SessionController {
         if enabled {
             self.wake();
         }
-    }
-
-    pub(crate) fn is_paused_for_delegation(&self) -> bool {
-        self.state
-            .lock()
-            .expect("Session mutex poisoned")
-            .lifecycle
-            .is_step_paused()
-    }
-
-    pub(crate) fn delegation_pause_link(&self) -> (SessionRef, Option<SessionRef>, bool) {
-        let parent = self.live_parent();
-        let s = self.lock();
-        let self_ref = SessionRef {
-            agent_id: s.binding.agent_id.clone(),
-            session_id: self.id.clone(),
-        };
-        (self_ref, parent, s.lifecycle.paused)
-    }
-
-    pub(crate) fn set_parent_paused(self: &Arc<Self>, paused: bool) -> bool {
-        if !paused {
-            let _ = self.ensure_executor();
-        }
-        let (changed, record) = {
-            let mut state = self.lock();
-            if state.lifecycle.lifecycle != SessionLifecycle::Open
-                || state.lifecycle.releasing
-                || state.lifecycle.released
-                || state.lifecycle.reclaimed
-                || state.lifecycle.parent_paused == paused
-            {
-                return false;
-            }
-            let prev = diagnostics::Schedule::capture(&state);
-            state.lifecycle.parent_paused = paused;
-            if paused {
-                state.lifecycle.pause_generation =
-                    state.lifecycle.pause_generation.saturating_add(1);
-            }
-            self.publish(&mut state);
-            let reason = if paused {
-                "parent_pause"
-            } else {
-                "parent_resume"
-            };
-            let mut recs = Vec::new();
-            recs.extend(self.scheduling_record(&state, prev, reason, None));
-            recs.extend(self.pause_transition_record(&state, prev, reason, None));
-            (true, recs)
-        };
-        diagnostic::emit(record);
-        if changed && !paused {
-            self.wake();
-        }
-        changed
     }
 }

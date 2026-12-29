@@ -505,11 +505,7 @@ pub trait ResourceResolver: Send + Sync + 'static {
             None => self.close_external_session(session_id),
         }
     }
-    /// Collaboration scopes shared by resource generations of the same builder.
-    fn team_manager(&self) -> Option<Arc<crate::team::TeamManager>> {
-        None
-    }
-    /// Retire the previous binding's dynamic team prompt independently of the prefix.
+    /// Retire the previous binding's dynamic delegation prompt independently of the prefix.
     fn clear_team_tail(&self, _session_id: &SessionId) {}
     /// Invalidate any cached system-prompt prefix bound to `session_id` so the
     /// next model request reassembles a fresh prefix from current configuration.

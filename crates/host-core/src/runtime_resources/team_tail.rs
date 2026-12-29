@@ -1,6 +1,7 @@
-//! Append-only per-Session `<current-team>` anchor projection without mutating
+//! Append-only per-Session `<delegations>` anchor projection without mutating
 //! persisted Session history.
 
+use crate::TurnCapability;
 use minicore_host_protocol::SessionId;
 use minicore_host_runtime::{model::ModelMessage, prompt::HistoryHead};
 use std::{
@@ -8,16 +9,27 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// Native steps and external protocol v4 `team_snapshot` use the same live view.
+pub(super) fn delegation_snapshot_provider(
+    cap: TurnCapability,
+) -> Arc<dyn Fn() -> Option<String> + Send + Sync> {
+    Arc::new(move || {
+        cap.collaboration()
+            .ok()
+            .and_then(|registry| registry.render_delegations_tail(&cap.source().session, &cap))
+    })
+}
+
 #[derive(Default)]
 struct TeamTailState {
     /// Append-only `(after_history_len, block)` anchors so previously emitted
-    /// `<current-team>` blocks stay at their exact historical index and never
+    /// `<delegations>` blocks stay at their exact historical index and never
     /// mutate earlier prompt prefixes.
     anchors: Vec<(usize, Arc<str>)>,
     head: Option<HistoryHead>,
 }
 
-/// Per-Session append-only `<current-team>` projection state shared across
+/// Per-Session append-only `<delegations>` projection state shared across
 /// Turns (and across reloads) without mutating persisted Session history.
 #[derive(Clone, Default)]
 pub(super) struct TeamTailRegistry {

@@ -25,7 +25,6 @@ mod query;
 mod rebind;
 mod registry;
 use registry::HostCoordinationLock;
-mod retire_scope;
 mod retirement;
 mod shutdown;
 mod usage;
@@ -47,6 +46,7 @@ pub struct Host {
     // Construction mode remains factual after shutdown releases the store.
     mode: StorageMode,
     access: Arc<ConnectionRegistry>,
+    pub(crate) collaboration: Arc<crate::CollaborationRegistry>,
     resources_released: AtomicBool,
     state: Mutex<HostState>,
     sessions: Mutex<registry::SessionRegistry>,
@@ -138,6 +138,7 @@ impl Host {
         let has_store = store.is_some();
         let owner = Arc::new_cyclic(|weak| Self {
             self_weak: weak.clone(),
+            collaboration: crate::CollaborationRegistry::new(id.clone(), incarnation.clone()),
             configuration_directory: std::sync::OnceLock::new(),
             id,
             incarnation,
@@ -187,6 +188,13 @@ impl Host {
             }),
         });
         owner.access.attach_host(&owner);
+        owner
+            .collaboration
+            .bind_handle(crate::CollaborationHostHandle::new(
+                Arc::downgrade(&owner.access),
+                owner.id.clone(),
+                owner.incarnation.clone(),
+            ));
         Ok(owner)
     }
     fn resources_owned(&self) -> Result<Arc<ConfigurationOwner>, Fault> {
@@ -264,7 +272,7 @@ impl Host {
         receiver_ref: &SessionRef,
         message_kind: AgentMessageKind,
     ) -> MessageSource {
-        self.enrich_agent_source_with(sender_ref, receiver_ref, message_kind, None, None)
+        self.enrich_agent_source_with(sender_ref, receiver_ref, message_kind, None)
     }
     pub(crate) fn enrich_agent_source_with(
         &self,
@@ -272,7 +280,6 @@ impl Host {
         receiver_ref: &SessionRef,
         message_kind: AgentMessageKind,
         relation_override: Option<AgentMessageRelation>,
-        member_fallback: Option<&str>,
     ) -> MessageSource {
         let agent_name = self.agent_name_owned(&sender_ref.agent_id);
         let sender_facts = self
@@ -288,10 +295,6 @@ impl Host {
             .as_ref()
             .map(|facts| facts.role.clone())
             .filter(|role| !role.is_empty());
-        let member = sender_facts
-            .as_ref()
-            .and_then(|facts| facts.member.clone())
-            .or_else(|| member_fallback.map(str::to_owned));
         let relation = relation_override.unwrap_or_else(|| {
             compute_agent_relation(
                 sender_ref,
@@ -303,7 +306,7 @@ impl Host {
         MessageSource::agent_with(
             sender_ref.clone(),
             AgentSenderContext {
-                member,
+                member: None,
                 agent_name,
                 role,
                 relation: Some(relation),
@@ -373,26 +376,12 @@ fn compute_agent_relation(
     {
         return AgentMessageRelation::Child;
     }
-    let sender_root = sender_facts.and_then(|facts| {
-        facts
-            .delegation_root
-            .as_ref()
-            .or_else(|| facts.is_root_scope.then_some(sender_ref))
-    });
-    let receiver_root = receiver_facts.and_then(|facts| {
-        facts
-            .delegation_root
-            .as_ref()
-            .or_else(|| facts.is_root_scope.then_some(receiver_ref))
-    });
-    if let (Some(left), Some(right)) = (sender_root, receiver_root)
-        && left == right
+    if let (Some(left), Some(right)) = (
+        sender_facts.and_then(|s| s.delegated_by.as_ref()),
+        receiver_facts.and_then(|s| s.delegated_by.as_ref()),
+    ) && left == right
     {
-        return if left == sender_ref {
-            AgentMessageRelation::Parent
-        } else {
-            AgentMessageRelation::Peer
-        };
+        return AgentMessageRelation::Peer;
     }
     AgentMessageRelation::External
 }

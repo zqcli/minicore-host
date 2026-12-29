@@ -277,25 +277,16 @@ impl SessionController {
         record.emit();
     }
 
-    pub(crate) fn usage_query_labels(
-        &self,
-        request: &crate::usage::UsageQueryRequest,
-    ) -> Result<Option<SessionUsageLabels>, Fault> {
+    pub(crate) fn usage_query_labels(&self) -> Option<(SessionUsageLabels, Option<Fault>)> {
         let state = self.lock();
-        if let Some(fault) = state.transcript.usage_fault.as_deref()
-            && request.includes_session(
-                &self.id,
-                state.info.delegated_by.as_ref(),
-                state.info.delegation_root.as_ref(),
-                state.info.delegated_by.is_some(),
-            )
-        {
-            return Err(fault.clone());
-        }
         if state.lifecycle.deleting {
-            return Ok(None);
+            return None;
         }
-        Ok(Self::labels_from_state(&state))
+        // Scope recovery failures alongside the ledger, where all ancestors are known.
+        Some((
+            Self::labels_from_state(&state)?,
+            state.transcript.usage_fault.as_deref().cloned(),
+        ))
     }
 
     pub(crate) fn usage_retention_labels(&self) -> Option<SessionUsageLabels> {
@@ -347,11 +338,13 @@ impl SessionController {
             session_id: state.info.id.clone(),
             title: state.info.title.clone(),
             preview: state.info.first_user_preview.clone(),
-            is_delegated: state.info.delegated_by.is_some(),
+            is_delegated: state.info.created_by_session_id.is_some()
+                || state.info.delegated_by.is_some(),
             ephemeral: state.info.mode == StorageMode::Memory,
+            created_by_session_id: state.info.created_by_session_id.clone(),
             delegated_by: state.info.delegated_by.clone(),
             delegation_root: state.info.delegation_root.clone(),
-            member_name: state.team.member_name.clone(),
+            member_name: None,
             last_activity_ms: state.info.last_activity_at.unix_milliseconds(),
         })
     }

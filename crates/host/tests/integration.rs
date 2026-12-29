@@ -35,6 +35,8 @@ mod app_log_readiness;
 mod app_tool_approval;
 #[path = "suite/automation_extension.rs"]
 mod automation_extension;
+#[path = "suite/collaboration_sdk.rs"]
+mod collaboration_sdk;
 #[path = "suite/compaction.rs"]
 mod compaction;
 #[path = "suite/credential_environment.rs"]

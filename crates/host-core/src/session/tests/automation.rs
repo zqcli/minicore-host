@@ -334,12 +334,12 @@ async fn automation_turn_result_rejects_aggregate_encoded_size_without_truncatin
 }
 
 #[tokio::test]
-async fn automation_close_rejects_an_idle_root_with_attached_team() {
+async fn automation_close_rejects_pending_initial_delivery() {
     let fixture = fixture(SessionOrigin::User {});
     let session = &fixture.session;
     let connection = automation_connection(&fixture);
     let caller = connection.caller();
-    session.bind_root_scope_owned(Arc::new(|| {})).unwrap();
+    session.set_initial_delivery_pending(true);
     let fault = session
         .begin_close_owned(
             OperationId::new().unwrap(),
@@ -348,10 +348,10 @@ async fn automation_close_rejects_an_idle_root_with_attached_team() {
         )
         .err()
         .unwrap();
-    assert_eq!(fault.kind(), Some(FaultKind::HostAccessForbidden));
+    assert_eq!(fault.kind(), Some(FaultKind::SessionBusy));
     assert_eq!(
         session.snapshot(&caller).unwrap().data.lifecycle,
         SessionLifecycle::Open
     );
-    session.ensure_root_scope_open_local().unwrap();
+    session.set_initial_delivery_pending(false);
 }

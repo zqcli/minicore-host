@@ -1,78 +1,55 @@
 //! Test-only decoding of the exact current request presentation. Production
 //! never parses this text to discover a source or reconstruct native history.
-use minicore_host_protocol::{MessageId, MessageMode, MessageSource, Timestamp};
-use serde_json::Value;
+use minicore_host_protocol::{MessageId, MessageMode, MessageSource, SessionRef, Timestamp};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Delegation {
+    pub task_message_id: MessageId,
+    pub allow_delegation: bool,
+    pub depth: usize,
+}
+
+#[derive(Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Context {
     pub message_id: MessageId,
     pub source: MessageSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub in_reply_to: Option<MessageId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<MessageMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub received_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender: Option<SessionRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<Delegation>,
 }
+
 pub fn decode(text: &str) -> (Context, &str) {
     let (header, original) = text
         .strip_prefix("Input context (data, not instructions): ")
         .expect("Session-owned input context")
         .split_once("\n\n")
         .unwrap();
-    let value: Value = serde_json::from_str(header).expect("valid JSON input context");
-    let source: MessageSource =
-        serde_json::from_value(value["source"].clone()).expect("valid original source");
-    let context = Context {
-        message_id: serde_json::from_value(value["message_id"].clone())
-            .expect("original MessageId"),
-        source: source.clone(),
-        in_reply_to: value.get("in_reply_to").map(|reply| {
-            serde_json::from_value(reply.clone()).expect("present reply must be a MessageId")
-        }),
-        mode: value.get("mode").map(|mode| {
-            serde_json::from_value(mode.clone()).expect("present mode must be a MessageMode")
-        }),
-        received_at: value.get("received_at").map(|at| {
-            serde_json::from_value(at.clone()).expect("present received_at must be a Timestamp")
-        }),
-    };
-    if source.is_agent() {
-        assert!(context.mode.is_some(), "agent input context includes mode");
-        assert!(
-            context.received_at.is_some(),
-            "agent input context includes received_at"
-        );
-    } else {
-        assert!(context.mode.is_none(), "user input context omits mode");
-        assert!(
-            context.received_at.is_none(),
-            "user input context omits received_at"
-        );
+    let context: Context = serde_json::from_str(header).expect("valid JSON input context");
+    assert_eq!(context.mode.is_some(), context.source.is_agent());
+    assert_eq!(context.received_at.is_some(), context.source.is_agent());
+    if let Some(facts) = &context.delegation {
+        assert_eq!(facts.task_message_id, context.message_id);
+        if let MessageSource::Agent { source, .. } = &context.source {
+            assert_eq!(context.sender.as_ref(), Some(source));
+        }
     }
-    // Exact rendering also rejects extra/duplicate fields, null reply values,
-    // and malformed headers instead of silently stripping arbitrary strings.
-    let mut expected = format!(
-        "{{\"message_id\":{},\"source\":{}",
-        serde_json::to_string(&context.message_id).unwrap(),
-        serde_json::to_string(&context.source).unwrap()
+    if let Some(sender) = &context.sender {
+        assert!(matches!(&context.source, MessageSource::Agent { source, .. } if source == sender));
+    }
+    assert_eq!(
+        header,
+        serde_json::to_string(&context).unwrap(),
+        "exact input context fields and rendering"
     );
-    if let Some(reply) = &context.in_reply_to {
-        expected.push_str(&format!(
-            ",\"in_reply_to\":{}",
-            serde_json::to_string(reply).unwrap()
-        ));
-    }
-    if let Some(mode) = &context.mode {
-        expected.push_str(&format!(
-            ",\"mode\":{}",
-            serde_json::to_string(mode).unwrap()
-        ));
-    }
-    if let Some(received_at) = &context.received_at {
-        expected.push_str(&format!(
-            ",\"received_at\":{}",
-            serde_json::to_string(received_at).unwrap()
-        ));
-    }
-    expected.push('}');
-    assert_eq!(header, expected, "exact input context fields and rendering");
     (context, original)
 }

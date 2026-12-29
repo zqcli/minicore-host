@@ -33,15 +33,7 @@ impl SessionController {
                 }),
             tool_cleanup: active
                 .is_some_and(|a| a.info.state == TurnState::Finalizing && a.tool_cleanup.pending()),
-            scope_cleanup: state.team.is_root_scope
-                && (state.team.root_sealed
-                    || state
-                        .team
-                        .root_seal_token
-                        .as_ref()
-                        .is_some_and(|t| t.is_cancelled()))
-                && state.team.root_close_hook.is_some(),
-            result_handoff: state.team.handoff_pending,
+            result_handoff: state.pending_settlements > 0,
         })
     }
 
@@ -101,6 +93,7 @@ impl SessionController {
                 block_reason: control.block_reason,
                 deletion: state.lifecycle.deletion.as_ref().map(|d| d.data.clone()),
                 end_reason: state.lifecycle.end_reason.clone(),
+                created_by_session_id: state.info.created_by_session_id.clone(),
                 delegated_by: state.info.delegated_by.clone(),
                 delegation_root: state.info.delegation_root.clone(),
             }))

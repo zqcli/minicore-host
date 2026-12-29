@@ -82,6 +82,9 @@ impl AgentOwner {
                 CreationOrigin::SessionRequest,
                 SessionOrigin::User {},
                 Some(fork),
+                None,
+                None,
+                None,
             )
             .await?;
         if let CreateStep::Failed { error } = receipt.result.steps.session {
@@ -113,6 +116,8 @@ impl AgentOwner {
         config: SessionConfig,
         prompt_inheritance: PromptInheritance,
         origin: SessionOrigin,
+        created_by_session_id: Option<SessionId>,
+        title: Option<String>,
         mut fork: Option<SessionForkSeed>,
     ) -> Result<Arc<SessionController>, Fault> {
         if mode == StorageMode::Persistent {
@@ -136,7 +141,7 @@ impl AgentOwner {
                 inherited_history_len: f.map_or(0, |s| s.records.len() as u64),
                 created_at: now,
                 last_activity_at: now,
-                title: None,
+                title,
                 first_user_preview: f.and_then(|s| SessionController::history_preview(&s.records)),
                 last_outcome: f.and_then(|s| SessionController::history_last_outcome(&s.records)),
                 mode,
@@ -146,6 +151,7 @@ impl AgentOwner {
                 prompt_inheritance,
                 parent: None,
                 delegation_root: None,
+                created_by_session_id,
                 binding_revision: 0,
                 external_continuity: ExternalContinuity::None {},
                 external_context: None,
@@ -189,6 +195,7 @@ impl AgentOwner {
                 None,
                 origin,
             );
+            s.set_creation_facts_owned(created_by_session_id, title);
             match fork {
                 Some(f) => s
                     .with_fork_origin(f.tree_parent, f.origin)

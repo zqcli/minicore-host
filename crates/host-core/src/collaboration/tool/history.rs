@@ -1,81 +1,20 @@
-use crate::team::{
-    action::{CreateAction, SendAction},
-    handoff::turn_outcome_str,
-    registry::{ProjectedMember, TeamManager, available_agents, id_fault},
-};
+use super::CreateAction;
+use crate::collaboration::available_agents_from_infos;
 use crate::{SessionInfo, SessionSnapshot, TurnCapability};
 use minicore_host_protocol::*;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-pub(crate) fn send_children(
-    cap: &TurnCapability,
-    scopes: &TeamManager,
-    caller: &SessionRef,
-    req: SendAction,
-) -> Result<Value, Fault> {
-    let children = scopes.active_direct_children(caller)?;
-    let (mut deliveries, mut ok_cnt, mut err_cnt, mut first_err) =
-        (Vec::with_capacity(children.len()), 0usize, 0usize, None);
-    for spec in children {
-        let (member, child) = (&spec.member, &spec.child);
-        let input = MessageInput {
-            message_id: MessageId::new().map_err(id_fault)?,
-            mode: req.mode,
-            text: req.text.clone(),
-            in_reply_to: None,
-        };
-        match cap.send_delegated_reply(&spec, input) {
-            Ok(acc) => {
-                ok_cnt += 1;
-                deliveries.push(json!({
-                    "member": member,
-                    "agent_id": child.agent_id,
-                    "session_id": child.session_id,
-                    "message_id": acc.message_id,
-                    "status": "accepted",
-                    "result": acc.result,
-                }));
-            }
-            Err(err) => {
-                err_cnt += 1;
-                first_err.get_or_insert_with(|| err.clone());
-                deliveries.push(json!({
-                    "member": member,
-                    "agent_id": child.agent_id,
-                    "session_id": child.session_id,
-                    "status": "failed",
-                    "error": err,
-                }));
-            }
-        }
-    }
-    if ok_cnt == 0
-        && let Some(err) = first_err
-    {
-        return Err(err);
-    }
-    let s = cap.source();
-    Ok(json!({
-        "kind": "children.send",
-        "host_id": s.host_id,
-        "host_incarnation": s.host_incarnation,
-        "delivered_count": ok_cnt,
-        "failed_count": err_cnt,
-        "deliveries": deliveries,
-    }))
-}
-
-pub(crate) const DEFAULT_INSPECT_HISTORY_LIMIT: u64 = 6;
+pub(super) const DEFAULT_INSPECT_HISTORY_LIMIT: u64 = 6;
 const DEFAULT_INSPECT_HISTORY_BYTES: usize = 32 * 1024;
 const EXPLICIT_INSPECT_HISTORY_BYTES: usize = 64 * 1024;
 const MAX_INSPECT_ITEM_STRING_BYTES: usize = 4 * 1024;
 
-pub(crate) fn resolve_agent_selector(
+pub(super) fn resolve_agent_selector(
     cap: &TurnCapability,
     selector: &str,
 ) -> Result<AgentId, Fault> {
-    let avail = available_agents(cap)?;
+    let avail = available_agents_from_infos(&cap.agent_infos()?, &cap.source().session.agent_id);
     if let Some(f) = avail.iter().find(|e| e.agent == selector) {
         return Ok(f.agent_id.clone());
     }
@@ -99,20 +38,24 @@ pub(crate) fn resolve_agent_selector(
     Err(Fault::new(FaultKind::HostAgentNotFound, msg))
 }
 
-pub(crate) fn build_create_patch(
+pub(super) fn build_create_patch(
     cap: &TurnCapability,
     action: &CreateAction,
     target_agent: &AgentRef,
     own_agent: &AgentRef,
 ) -> Result<SessionConfigPatch, Fault> {
     let target_cfg = cap.agent_snapshot(target_agent)?.config;
-    let caller_cfg = cap.session_snapshot(&cap.source().session)?.config;
+    let caller_cfg = cap
+        .session_info_by_id(&cap.source().session.session_id)?
+        .config;
     let same = target_agent == own_agent;
     let model = action.model.clone().or(same.then_some(caller_cfg.model));
     let eff = model.as_ref().unwrap_or(&target_cfg.session_defaults.model);
-    let web_search = caller_cfg
-        .web_search
-        .filter(|_| cap.model_supports_web_search(eff).unwrap_or(false));
+    let web_search = if caller_cfg.web_search.is_some() && cap.model_supports_web_search(eff)? {
+        caller_cfg.web_search
+    } else {
+        None
+    };
     let instructions = action.instructions.as_deref().map(|extra| {
         match (target_cfg.instructions.trim(), extra.trim()) {
             ("", e) => e.to_owned(),
@@ -135,55 +78,21 @@ pub(crate) fn build_create_patch(
     })
 }
 
-pub(crate) fn settled_inspect_json(
-    cap: &TurnCapability,
-    settled: ProjectedMember,
-    member_name: Option<String>,
-) -> Value {
-    let src = cap.source();
-    let member = member_name.unwrap_or(settled.member);
-    json!({
-        "host_id": src.host_id,
-        "host_incarnation": src.host_incarnation,
-        "agent_id": settled.agent_id,
-        "session_id": settled.session_id,
-        "member": member,
-        "status": settled.state,
-        "last_outcome": settled.last_outcome,
-        "can_send": settled.can_send,
-        "ephemeral_released": settled.ephemeral_released,
-        "result_preview": settled.result_preview,
-        "history": Value::Null,
-    })
-}
-
-pub(crate) fn session_inspect_json(
+pub(super) fn session_inspect_json(
     snap: SessionSnapshot,
     info: SessionInfo,
-    summary: Option<ProjectedMember>,
     history: Value,
-    member_name: Option<String>,
 ) -> Value {
-    let status = summary.as_ref().map_or(snap.data.status, |s| s.state);
-    let last_outcome = summary
-        .as_ref()
-        .and_then(|s| s.last_outcome.clone())
-        .or_else(|| {
-            snap.data
-                .last_outcome
-                .map(|o| turn_outcome_str(o).to_owned())
-        });
-    let can_send = summary.as_ref().is_some_and(|s| s.can_send);
     let steer = snap.data.next_step.len() + snap.data.agent_next_step.len();
     let follow_up = snap.data.next_turn.len() + snap.data.agent_next_turn.len();
-    let mut val = json!({
+    json!({
         "host_id": snap.host_id,
         "host_incarnation": snap.host_incarnation,
         "agent_id": snap.agent_id,
         "session_id": snap.session_id,
-        "status": status,
-        "last_outcome": last_outcome,
-        "can_send": can_send,
+        "status": snap.data.status,
+        "last_outcome": snap.data.last_outcome,
+        "binding_revision": snap.binding_revision,
         "title": info.title,
         "model": info.config.model,
         "reasoning": info.config.reasoning,
@@ -199,14 +108,10 @@ pub(crate) fn session_inspect_json(
             "block_reason": snap.data.block_reason,
         },
         "history": history,
-    });
-    if let Some(m) = member_name {
-        val["member"] = Value::String(m);
-    }
-    val
+    })
 }
 
-pub(crate) fn compact_history(
+pub(super) fn compact_history(
     page: HistoryPageData<crate::HistoryRecordData>,
     cursor: crate::HistoryPageCursor,
     dir: HistoryDirection,
@@ -230,7 +135,7 @@ pub(crate) fn compact_history(
     Ok(out)
 }
 
-pub(crate) fn compact_history_items(
+pub(super) fn compact_history_items(
     mut items: Vec<crate::HistoryRecordData>,
     dir: HistoryDirection,
     default_page: bool,
@@ -248,7 +153,7 @@ pub(crate) fn compact_history_items(
     for item in items {
         let mut val = encoded(item)?;
         cap_content_strings(&mut val, &mut truncated);
-        let size = serde_json::to_string(&val).map_or(0, |s| s.len());
+        let size = serde_json::to_string(&val).map_err(internal)?.len();
         if !kept.is_empty() && used.saturating_add(size) > budget {
             truncated = true;
             break;
@@ -290,10 +195,118 @@ fn cap_content_strings(value: &mut Value, truncated: &mut bool) {
     }
 }
 
-pub(crate) fn encoded(v: impl Serialize) -> Result<Value, Fault> {
+pub(super) fn encoded(v: impl Serialize) -> Result<Value, Fault> {
     serde_json::to_value(v).map_err(internal)
 }
 
-pub(crate) fn internal(e: impl std::fmt::Display) -> Fault {
+pub(super) fn internal(e: impl std::fmt::Display) -> Fault {
     Fault::new(FaultKind::HostInternalUnexpected, e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact_history_items;
+    use minicore_host_protocol::*;
+    use serde_json::Value;
+
+    fn history_page(text: &str) -> HistoryPageData<crate::HistoryRecordData> {
+        HistoryPageData {
+            items: (41..=46)
+                .map(|position| crate::HistoryRecordData {
+                    execution: None,
+                    position,
+                    recorded_at: Timestamp::from_unix_milliseconds(0).unwrap(),
+                    turn_id: None,
+                    response_index: None,
+                    delegations: Vec::new(),
+                    item: crate::HistoryItemData::Compaction {
+                        text: text.to_owned(),
+                        source_position: position,
+                        covered_items: 1,
+                        context_tokens: None,
+                    },
+                })
+                .collect(),
+            next_cursor: Some("older-page".to_owned()),
+            upper_bound: 47,
+        }
+    }
+
+    fn positions(items: &[Value]) -> Vec<u64> {
+        items
+            .iter()
+            .map(|item| item["position"].as_u64().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn history_projection_preserves_owner_order() {
+        for direction in [HistoryDirection::Forward, HistoryDirection::Backward] {
+            for default_page in [true, false] {
+                let (items, truncated) =
+                    compact_history_items(history_page("summary").items, direction, default_page)
+                        .unwrap();
+                assert_eq!(positions(&items), vec![41, 42, 43, 44, 45, 46]);
+                assert!(!truncated);
+            }
+        }
+    }
+
+    #[test]
+    fn history_projection_preserves_replay_named_tool_arguments() {
+        use minicore_host_runtime::model::{AssistantPart, ModelFinishReason, ToolCall};
+
+        let arguments = serde_json::json!({
+            "provider_replay": {"customer_value": "keep"},
+            "nested": [{"provider_replay": [1, 2, 3]}]
+        });
+        let mut row = history_page("").items.remove(0);
+        row.item = crate::HistoryItemData::Assistant {
+            response: crate::ModelResponseData {
+                model: None,
+                content: vec![AssistantPart::ToolCall(
+                    ToolCall::new(
+                        "business-key".parse().unwrap(),
+                        "echo".parse().unwrap(),
+                        arguments.clone(),
+                        0,
+                    )
+                    .unwrap(),
+                )],
+                finish_reason: ModelFinishReason::ToolCalls,
+                usage: Default::default(),
+                usage_scope: crate::UsageScope::SingleRequest,
+                prompt_tokens: None,
+                generated_tokens: None,
+                timing: None,
+            },
+        };
+        let (items, truncated) =
+            compact_history_items(vec![row], HistoryDirection::Forward, true).unwrap();
+        assert!(!truncated);
+        assert!(items[0]["response"].get("provider_replay").is_none());
+        assert_eq!(
+            items[0]["response"]["content"][0]["data"]["arguments"],
+            arguments
+        );
+    }
+
+    #[test]
+    fn history_budget_keeps_requested_edge_in_owner_order() {
+        let page = history_page(&"x".repeat(12 * 1024));
+        for (default_page, forward, backward) in [
+            (true, vec![41, 42], vec![45, 46]),
+            (false, vec![41, 42, 43, 44, 45], vec![42, 43, 44, 45, 46]),
+        ] {
+            for (direction, expected) in [
+                (HistoryDirection::Forward, forward),
+                (HistoryDirection::Backward, backward),
+            ] {
+                let (items, truncated) =
+                    compact_history_items(page.items.clone(), direction, default_page).unwrap();
+                assert_eq!(positions(&items), expected);
+                assert!(truncated);
+            }
+        }
+    }
 }

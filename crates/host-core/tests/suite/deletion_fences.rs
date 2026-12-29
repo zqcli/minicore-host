@@ -1,7 +1,6 @@
 //! Independent deletion acceptance probes using real owners and gated model fixtures.
 #![allow(dead_code)]
 use futures_util::stream;
-use minicore_host_core::team::{AgentTool, TeamManager};
 use minicore_host_core::*;
 use minicore_host_protocol::*;
 use minicore_host_runtime::{
@@ -11,7 +10,7 @@ use minicore_host_runtime::{
         ModelRequest, ModelStartFuture, ModelStream, ReasoningPreference,
     },
     prompt::DefaultPromptProvider,
-    tools::{Tool, ToolContext, ToolExecutionOutcome, ToolInvocation, ToolSet},
+    tools::ToolSet,
 };
 use serde_json::Value;
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
@@ -107,7 +106,6 @@ impl Model for GatedModel {
 struct Resources {
     calls: mpsc::UnboundedSender<ModelCall>,
     bindings: mpsc::UnboundedSender<PreparedTurnBinding>,
-    scopes: Arc<TeamManager>,
 }
 impl ResourceResolver for Resources {
     fn validate(&self, _: &SessionConfig) -> Result<(), Fault> {
@@ -139,7 +137,7 @@ impl ResourceResolver for Resources {
                 if tool.name == "agent" {
                     tools.register(AgentTool::new(
                         binding.capability(),
-                        Arc::clone(&self.scopes),
+                        binding.collaboration()?,
                     ));
                 }
             }
@@ -165,7 +163,6 @@ struct Fixture {
     directory: tempfile::TempDir,
     host: Arc<Host>,
     connection: ConnectionHandle,
-    scopes: Arc<TeamManager>,
     bindings: mpsc::UnboundedReceiver<PreparedTurnBinding>,
     calls: mpsc::UnboundedReceiver<ModelCall>,
 }
@@ -174,12 +171,7 @@ impl Fixture {
         let directory = tempfile::tempdir().unwrap();
         let (calls, called) = mpsc::unbounded_channel();
         let (bindings, bound) = mpsc::unbounded_channel();
-        let scopes = TeamManager::new();
-        let resources = Arc::new(Resources {
-            calls,
-            bindings,
-            scopes: Arc::clone(&scopes),
-        });
+        let resources = Arc::new(Resources { calls, bindings });
         let host = Host::open_persistent(
             directory.path(),
             HostSettings {
@@ -194,7 +186,6 @@ impl Fixture {
             directory,
             host,
             connection,
-            scopes,
             bindings: bound,
             calls: called,
         }
@@ -324,7 +315,7 @@ async fn session_delete_acceptance_expires_bound_capability_synchronously() {
     f.stop().await;
 }
 
-async fn root_delete_seals_descendant_scope(delete_agent: bool) {
+async fn delete_caller_preserves_other_sessions(delete_agent: bool) {
     let mut f = Fixture::new().await;
     let root = f.agent_with_tools(StorageMode::Persistent, true).await;
     let lead_agent_seed = if delete_agent {
@@ -337,7 +328,7 @@ async fn root_delete_seals_descendant_scope(delete_agent: bool) {
     let root_model = recv(&mut f.calls).await;
     let mut create_lead = serde_json::json!({
         "action": "create",
-        "member": "lead",
+        "alias": "lead",
         "text": "coordinate team",
         "allow_delegation": true,
         "mode": "persistent"
@@ -349,17 +340,6 @@ async fn root_delete_seals_descendant_scope(delete_agent: bool) {
     let (_root_after, lead_model) = f.delegated_calls(&root).await;
     let lead_cap = recv(&mut f.bindings).await.capability();
     let lead = lead_model.source.session.clone();
-    let lead_agent = AgentRef {
-        host_id: cap.source().host_id.clone(),
-        agent_id: lead.agent_id.clone(),
-    };
-    let before_sessions: std::collections::BTreeSet<_> = f
-        .host
-        .sessions(&f.connection.caller(), &lead_agent)
-        .unwrap()
-        .into_iter()
-        .map(|s| s.id)
-        .collect();
     if delete_agent {
         f.host
             .agent_delete(
@@ -390,65 +370,51 @@ async fn root_delete_seals_descendant_scope(delete_agent: bool) {
             )
             .unwrap();
     }
-    // Descendant lead is still active, but its scope is sealed synchronously
-    // with zero Tokio yields before any async delete/cleanup task runs.
-    assert!(lead_cap.check_active().is_ok());
-    let tool = AgentTool::new(lead_cap.clone(), Arc::clone(&f.scopes));
-    let invocation = ToolInvocation::new(
-        "create-grandchild".parse().unwrap(),
-        "agent".parse().unwrap(),
-        serde_json::json!({
-            "action": "create",
-            "member": "grandchild",
-            "text": "should be rejected"
-        }),
-    )
-    .unwrap();
-    let context = ToolContext::new(
-        tokio_util::sync::CancellationToken::new(),
-        std::time::Instant::now() + Duration::from_secs(5),
+    // Closing a caller revokes its own Turn but the independently owned target
+    // keeps its active capability, including explicit subdelegation authority.
+    assert_eq!(
+        cap.check_active().unwrap_err().kind(),
+        Some(FaultKind::HostAccessInvalid)
     );
-    let outcome = tokio::time::timeout(Duration::from_secs(5), tool.execute(invocation, context))
+    lead_cap.check_active().unwrap();
+    let (grandchild, _) = lead_cap
+        .create_session_for_collaboration(
+            SessionCreate {
+                target: AgentRef {
+                    host_id: lead_cap.source().host_id.clone(),
+                    agent_id: lead.agent_id.clone(),
+                },
+                operation_id: OperationId::new().unwrap(),
+                mode: Some(StorageMode::Memory),
+                overrides: None,
+                initial_message: None,
+            },
+            Some("grandchild".into()),
+            None,
+            None,
+            ToolCallRef {
+                turn_id: lead_cap.source().turn.turn_id.clone(),
+                tool_call_id: "create-grandchild".parse().unwrap(),
+            },
+        )
         .await
-        .expect("sealed scope rejection must settle promptly")
         .unwrap();
-    let output = match outcome {
-        ToolExecutionOutcome::Completed(output) | ToolExecutionOutcome::Failed(output) => output,
-    };
-    let payload: Value = serde_json::from_str(output.content().as_str()).unwrap();
-    assert!(
-        payload["error"].is_object(),
-        "post-delete descendant delegation must be rejected: {payload}"
-    );
-    let after_sessions: std::collections::BTreeSet<_> = f
-        .host
-        .sessions(&f.connection.caller(), &lead_agent)
-        .unwrap()
-        .into_iter()
-        .map(|s| s.id)
-        .collect();
-    assert!(
-        after_sessions.is_subset(&before_sessions) && after_sessions.contains(&lead.session_id),
-        "sealed scope must not create a grandchild session: before={before_sessions:?} after={after_sessions:?}"
-    );
-    // Background root-close cleanup may also cancel `lead`'s model stream.
-    let _ = lead_model
-        .events
-        .send(ModelEvent::text_delta("lead settled"));
-    let _ = lead_model.events.send(ModelEvent::Finish {
-        reason: ModelFinishReason::Stop,
-    });
+    let info = lead_cap
+        .session_info_by_id(&grandchild.session_id.unwrap())
+        .unwrap();
+    assert_eq!(info.created_by_session_id, Some(lead.session_id));
+    lead_model.complete("lead settled");
     f.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn root_session_delete_acceptance_seals_descendant_scope_synchronously() {
-    root_delete_seals_descendant_scope(false).await;
+async fn root_session_delete_acceptance_leaves_other_sessions_independent() {
+    delete_caller_preserves_other_sessions(false).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn root_agent_delete_acceptance_seals_descendant_scope_synchronously() {
-    root_delete_seals_descendant_scope(true).await;
+async fn root_agent_delete_acceptance_leaves_other_sessions_independent() {
+    delete_caller_preserves_other_sessions(true).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -533,7 +499,7 @@ async fn unbound_memory_deletion_disposes_input(delete_agent: bool) {
     let parent_model = recv(&mut f.calls).await;
     let mut args = serde_json::json!({
         "action": "create",
-        "member": "worker",
+        "alias": "worker",
         "mode": "memory",
         "text": "short-lived child task"
     });

@@ -106,7 +106,11 @@ impl SessionController {
 
     pub(crate) fn snapshot(&self, caller: &CallerContext) -> Result<SessionSnapshot, Fault> {
         self.read_visible(caller, AutomationMethod::SessionState, |_| {
-            Ok(self.snapshots.borrow().clone())
+            let mut snapshot = self.snapshots.borrow().clone();
+            if caller.is_automation() {
+                snapshot.data.delegation = None;
+            }
+            Ok(snapshot)
         })
     }
 

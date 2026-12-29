@@ -62,6 +62,8 @@ pub struct SessionInfo {
     pub delegated_by: Option<SessionRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_root: Option<SessionRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_session_id: Option<SessionId>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -146,7 +148,7 @@ pub struct TurnInfo {
     pub load_id: LoadId,
     pub state: TurnState,
     pub config_revision: ConfigRevision,
-    /// The original Session configuration accepted with this Turn's binding.
+    /// Effective Turn configuration, including any single-Turn model selection.
     pub config: SessionConfig,
     pub outcome: Option<TurnOutcome>,
     pub requests: u64,

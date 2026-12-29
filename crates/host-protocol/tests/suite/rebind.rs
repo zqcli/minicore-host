@@ -187,12 +187,39 @@ fn preview_is_read_only_but_all_binding_changes_require_operate() {
     let preview = Method::SessionRebindPreview.descriptor();
     assert_eq!(preview.interaction, InteractionKind::Query);
     assert_eq!(preview.access, AccessRequirement::Read);
-    for method in [
-        Method::SessionRebind,
-        Method::SessionReconcile,
-        Method::TeamRetireScope,
-    ] {
+    for method in [Method::SessionRebind, Method::SessionReconcile] {
         assert_eq!(method.descriptor().interaction, InteractionKind::Command);
         assert_eq!(method.descriptor().access, AccessRequirement::Operate);
     }
+}
+
+#[test]
+fn rebind_blockers_are_machine_readable_and_omitted_when_empty() {
+    let mut wire = json!({
+        "host_incarnation":ID, "host_config_revision":1, "session_id":ID,
+        "binding_revision":2, "session_config_revision":3, "source_agent_id":ID,
+        "target_agent_id":ID, "target_agent_config_revision":4,
+        "route_generation":null, "history_position":null, "source_changed":false,
+        "model_compatible":true, "effective_model":"default", "suggested_model":null,
+        "effective_workspace":null, "effective_external_cwd_fallback":false,
+        "history_coverage":{"kind":"unknown"}, "estimated_payload_bytes":null,
+        "estimated_tokens":null, "target_context_window":null, "capacity_status":{"kind":"unknown"},
+        "tools_diff":{"added":[],"removed":[]}, "approval_diff":null,
+        "cross_backend_disclosure":false, "blocking_reasons":[], "overrides":{}
+    });
+    let preview: SessionRebindPreview = serde_json::from_value(wire.clone()).unwrap();
+    assert!(preview.blocking_kinds.is_empty());
+    assert_eq!(json!(preview), wire);
+
+    wire["blocking_kinds"] = json!(["active_turn", "delegation_active"]);
+    wire["blocking_reasons"] = json!(["Turn running", "Pending handoff"]);
+    let preview: SessionRebindPreview = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(
+        preview.blocking_kinds,
+        [
+            RebindBlockerKind::ActiveTurn,
+            RebindBlockerKind::DelegationActive
+        ]
+    );
+    assert_eq!(json!(preview), wire);
 }

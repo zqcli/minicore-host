@@ -64,7 +64,7 @@ async fn peer_history(
         json!({
             "action": "create",
             "agent": source.agent_id,
-            "member": "peer",
+            "alias": "peer",
             "mode": "memory",
             "text": "send peer facts",
         }),
@@ -387,6 +387,7 @@ async fn manual_utility_and_uncovered_inputs_keep_provenance_and_persistent_mark
                 for d in &mut row.delegations {
                     d.outcome = None;
                     d.terminal_turn_id = None;
+                    d.terminal = None;
                 }
             }
         }
@@ -480,7 +481,7 @@ async fn automatic_utility_uses_peer_projection_and_protects_actual_fresh_input(
         .find(|m| {
             !m["content"]
                 .as_str()
-                .is_some_and(|s| s.starts_with("<current-team>\n"))
+                .is_some_and(|s| s.starts_with("<delegations>\n"))
         })
         .unwrap();
     assert_input(
@@ -582,28 +583,20 @@ async fn custom_host_compaction_and_subagent_prompts_apply_to_real_requests() {
     parent_first.finish(tool_answer(
         "spawn-custom",
         "agent",
-        json!({"action": "create", "member": "helper", "text": "do work"}),
+        json!({"action": "create", "alias": "helper", "text": "do work"}),
     ));
-    let mut saw_custom_subagent = false;
     for _ in 0..2 {
         let req = fixture.next().await;
-        let system_texts: Vec<&str> = req.body["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|m| m["role"] == "system")
-            .filter_map(|m| m["content"].as_str())
-            .collect();
-        if system_texts
-            .contains(&"<subagent_protocol>\nCUSTOM SUBAGENT PROTOCOL\n</subagent_protocol>")
-        {
-            saw_custom_subagent = true;
-            req.finish(answer("child finished"));
-        } else {
+        let messages = req.body["messages"].as_array().unwrap();
+        assert!(messages.iter().any(|m| m["role"] == "system"
+            && m["content"]
+                == "<subagent_protocol>\nCUSTOM SUBAGENT PROTOCOL\n</subagent_protocol>"));
+        if messages.iter().any(|m| m["tool_call_id"] == "spawn-custom") {
             req.finish(answer("parent accepted"));
+        } else {
+            req.finish(answer("child finished"));
         }
     }
-    assert!(saw_custom_subagent);
     fixture.next().await.finish(answer("parent received child"));
     stop(&host).await;
 }

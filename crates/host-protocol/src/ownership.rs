@@ -1,6 +1,6 @@
 use crate::{
-    AgentId, HostId, MessageId, SessionId, TextReadRequest, ToolCallId, TurnId, ValidationError,
-    invalid,
+    AgentId, DelegationTerminal, HostId, MessageId, SessionId, TextReadRequest, ToolCallId, TurnId,
+    ValidationError, invalid,
 };
 use serde::{Deserialize, Serialize};
 
@@ -205,7 +205,7 @@ pub enum SessionStatus {
     Running,
     /// Waiting for user approval or tool input.
     WaitingInput,
-    /// Scheduling is paused (explicitly or via parent pause cascade).
+    /// Scheduling is paused explicitly or after unloading with queued input.
     Paused,
     /// Context compaction is running.
     Compacting,
@@ -311,6 +311,8 @@ pub struct DelegationAssociation {
     /// Absent while active, when no Turn ran, or in records written by older hosts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_turn_id: Option<TurnId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<DelegationTerminal>,
 }
 
 #[cfg(test)]

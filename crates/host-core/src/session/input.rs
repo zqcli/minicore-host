@@ -1,5 +1,6 @@
 //! Session input acceptance and Runtime queue consumption share the owner state.
 use super::*;
+use crate::collaboration::{DroppedDelegation, QueuedDelegation};
 
 const MAX_AUTOMATION_QUEUED_INPUTS: usize = 32;
 const MAX_AUTOMATION_QUEUED_BYTES: usize = 256 * 1024;
@@ -13,6 +14,7 @@ pub(super) struct QueuedInput {
     pub(super) runtime: UserInput,
     pub(super) queue: InputQueue,
     pub(super) order: u64,
+    pub(super) delegation: Option<QueuedDelegation>,
     pub(super) delegations: Vec<DelegationAssociation>,
 }
 impl QueuedInput {
@@ -27,6 +29,10 @@ impl QueuedInput {
     pub(super) fn record(&self) -> QueuedInputRecord {
         QueuedInputRecord {
             input: self.message.clone(),
+            delegation_task_id: self
+                .delegation
+                .as_ref()
+                .map(|d| d.context.task_message_id.clone()),
             source: self.source.clone(),
             queue: self.queue,
             order: self.order,
@@ -87,9 +93,6 @@ impl InputLanes {
     }
     pub(super) fn pop_next_turn(&mut self) -> Option<QueuedInput> {
         self.next_turn.pop_front()
-    }
-    pub(super) fn drain_next_turn_all(&mut self) -> Vec<QueuedInput> {
-        self.next_turn.drain(..).collect()
     }
     pub(super) fn drain_all(&mut self) -> Vec<QueuedInput> {
         let mut all: Vec<_> = self.next_step.drain(..).collect();
@@ -259,7 +262,9 @@ impl SessionController {
             if policy.is_some() {
                 Self::check_automation_queue(&state, &message)?;
             }
-            Self::check_team_admission(&state)?;
+            if caller.is_some() {
+                Self::check_initial_delivery(&state)?;
+            }
             let initiator =
                 matches!(source, MessageSource::User {}) && message.mode == MessageMode::FollowUp;
             if initiator && let Some(scope) = history_scope {
@@ -268,25 +273,40 @@ impl SessionController {
                     .check_replay(&state.info.config.source, scope)?;
             }
             let mut entry =
-                self.prepare_input_locked(&mut state, message, runtime, source, Vec::new())?;
+                self.prepare_bound_input_locked(&mut state, message, runtime, source, Vec::new())?;
             if initiator {
                 entry.history_scope = history_scope;
             }
             let accepted = self.enqueue_input_locked(&mut state, entry);
             Ok((accepted, Self::labels_from_state(&state)))
         };
-        let ((receipt, record), labels) = match caller {
-            Some(c) => {
+        let ((receipt, record), labels) = match caller.map(|c| (c, c.source())) {
+            Some((c, MessageSource::Agent { source: sender, .. })) => self
+                .access
+                .host_owned()?
+                .accept_turn_message(c, &sender.session_id, &self.id, accept)?,
+            Some((c, _)) => {
                 self.access
                     .accept_business_allowed(c, AutomationMethod::MessageSend, accept)?
             }
             None => accept()?,
         };
+        self.touch_memory_owned();
         self.push_usage_labels(labels);
         record.emit();
         self.wake();
         Ok(receipt)
     }
+    pub(super) fn check_initial_delivery(s: &SessionState) -> Result<(), Fault> {
+        if s.initial_delivery_pending {
+            return Err(err(
+                FaultKind::SessionBusy,
+                "initial message delivery is pending",
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(test)]
     pub(super) fn accept_message_locked(
         self: &Arc<Self>,
         state: &mut SessionState,
@@ -294,10 +314,11 @@ impl SessionController {
         runtime: UserInput,
         source: MessageSource,
     ) -> Result<(MessageAccepted, Record), Fault> {
-        let entry = self.prepare_input_locked(state, message, runtime, source, Vec::new())?;
+        Self::check_binding(state, BindingExpectation::Current {})?;
+        let entry = self.prepare_bound_input_locked(state, message, runtime, source, Vec::new())?;
         Ok(self.enqueue_input_locked(state, entry))
     }
-    pub(super) fn prepare_input_locked(
+    pub(super) fn prepare_bound_input_locked(
         &self,
         state: &mut SessionState,
         message: MessageInput,
@@ -305,7 +326,6 @@ impl SessionController {
         source: MessageSource,
         delegations: Vec<DelegationAssociation>,
     ) -> Result<QueuedInput, Fault> {
-        Self::check_binding(state, BindingExpectation::Current {})?;
         Self::open(state)?;
         self.access.ensure_execution_owned()?;
         if state.lifecycle.host_stopping {
@@ -334,6 +354,7 @@ impl SessionController {
         let order = state.inbox.lanes_mut(channel).alloc_order(queue)?;
         Ok(QueuedInput {
             history_scope: None,
+            delegation: None,
             delegations,
             received_at: Timestamp::now(),
             message,
@@ -421,10 +442,106 @@ impl SessionController {
     }
 }
 
-pub(super) fn clear_inbox(state: &mut SessionState) -> Vec<MessageId> {
+#[derive(Default)]
+pub(super) struct ClearedInbox {
+    pub message_ids: Vec<MessageId>,
+    pub dropped: Vec<DroppedDelegation>,
+}
+
+pub(super) fn clear_entries(
+    state: &mut SessionState,
+    entries: impl IntoIterator<Item = QueuedInput>,
+    fault: Fault,
+) -> ClearedInbox {
+    let mut cleared = ClearedInbox::default();
+    for entry in entries {
+        if let Some(task) = entry.delegation {
+            if state.initial_task_id.as_ref() == Some(&task.context.task_message_id) {
+                state.initial_task_id = None;
+            }
+            cleared.dropped.push(DroppedDelegation {
+                task_message_id: task.context.task_message_id,
+                target: SessionRef {
+                    agent_id: state.binding.agent_id.clone(),
+                    session_id: state.info.id.clone(),
+                },
+                accepted_at: entry.received_at,
+                fault: fault.clone().ensure_diagnostic_id(),
+                closed: state.lifecycle.lifecycle != SessionLifecycle::Open
+                    || state.lifecycle.host_stopping,
+            });
+        }
+        cleared.message_ids.push(entry.message.message_id);
+    }
+    state.pending_settlements += cleared.dropped.len();
+    cleared
+}
+
+pub(super) fn clear_inbox(state: &mut SessionState) -> ClearedInbox {
     let mut entries = state.inbox.user.drain_all();
     entries.extend(state.inbox.agent.drain_all());
-    entries.into_iter().map(|i| i.message.message_id).collect()
+    state.initial_task_id = None;
+    let fault = if state.lifecycle.host_stopping {
+        err(
+            FaultKind::HostLifecycleUnavailable,
+            "Host stopped before delegated execution",
+        )
+    } else if state.lifecycle.lifecycle != SessionLifecycle::Open {
+        err(
+            FaultKind::SessionLifecycleClosing,
+            "Session closed before delegated execution",
+        )
+    } else {
+        err(
+            FaultKind::SessionInputNotFound,
+            "Queued task was cancelled before execution",
+        )
+    };
+    clear_entries(state, entries, fault)
+}
+
+pub(super) fn take_task(state: &mut SessionState, id: &MessageId) -> Option<QueuedInput> {
+    take_matching_task(state, |d| &d.task_message_id == id)
+}
+pub(super) fn take_matching_task(
+    state: &mut SessionState,
+    matches: impl Fn(&crate::DelegationContext) -> bool,
+) -> Option<QueuedInput> {
+    for lane in [&mut state.inbox.user, &mut state.inbox.agent] {
+        if let Some(index) = lane
+            .next_turn
+            .iter()
+            .position(|q| q.delegation.as_ref().is_some_and(|d| matches(&d.context)))
+        {
+            return lane.next_turn.remove(index);
+        }
+    }
+    None
+}
+
+// A delegated task always occupies a whole Turn. The preview and claim share
+// one selector so an intervening higher-priority input invalidates preparation.
+pub(super) fn peek_next_turn_candidate(state: &SessionState) -> Option<&QueuedDelegation> {
+    let inbox = &state.inbox;
+    if let Some(id) = &state.initial_task_id
+        && let Some(task) = inbox
+            .agent
+            .next_turn
+            .iter()
+            .filter_map(|entry| entry.delegation.as_ref())
+            .find(|d| &d.context.task_message_id == id)
+    {
+        return Some(task);
+    }
+    if inbox.has_any_next_step() {
+        return None;
+    }
+    inbox
+        .user
+        .next_turn
+        .front()
+        .or_else(|| inbox.agent.next_turn.front())
+        .and_then(|q| q.delegation.as_ref())
 }
 
 pub(super) fn take_batch(
@@ -432,15 +549,38 @@ pub(super) fn take_batch(
     new_turn: bool,
     turn_id: &TurnId,
 ) -> Vec<QueuedInput> {
-    let mut batch = state.inbox.user.drain_next_step();
-    batch.extend(state.inbox.agent.drain_next_step());
-    if new_turn {
-        if let Some(input) = state.inbox.user.pop_next_turn() {
-            batch.push(input);
-        } else if batch.is_empty() {
-            batch.extend(state.inbox.agent.drain_next_turn_all());
+    let task = new_turn
+        .then(|| peek_next_turn_candidate(state).map(|d| d.context.task_message_id.clone()))
+        .flatten();
+    let batch = if let Some(id) = task {
+        let entry = take_task(state, &id).expect("selected task remains queued");
+        if state.initial_task_id.as_ref() == Some(&id) {
+            state.initial_task_id = None;
         }
-    }
+        vec![entry]
+    } else {
+        let mut batch = state.inbox.user.drain_next_step();
+        batch.extend(state.inbox.agent.drain_next_step());
+        if new_turn {
+            if state
+                .inbox
+                .user
+                .next_turn
+                .front()
+                .is_some_and(|entry| entry.delegation.is_none())
+            {
+                batch.push(state.inbox.user.pop_next_turn().expect("checked front"));
+            } else if batch.is_empty() {
+                let lane = &mut state.inbox.agent.next_turn;
+                let n = lane
+                    .iter()
+                    .take_while(|entry| entry.delegation.is_none())
+                    .count();
+                batch.extend(lane.drain(..n));
+            }
+        }
+        batch
+    };
     state
         .inbox
         .bound_ids

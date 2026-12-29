@@ -1,5 +1,5 @@
 //! Prepare immutable Host resource candidates outside owner locks.
-//! One builder shares the collaboration TeamManager and weak Workspace
+//! One builder shares Session prompt caches and weak Workspace
 //! bindings across reloads; only explicitly configured credential sources are read.
 use crate::config::invalid;
 use crate::extensions::{AutomationRpcDispatcher, ExtensionRegistry};
@@ -9,7 +9,6 @@ use crate::runtime_resources::{
     resolver::{PreparedModel, ProductionResources},
     workspaces::WorkspaceBindings,
 };
-use crate::team::TeamManager;
 use crate::{
     DIRECT_NETWORK, HostConfig, HostConfigurationFuture, HostConfigurationPreparer,
     PreparedHostConfiguration, ProviderApi, ToolEnvironmentExclusions,
@@ -28,7 +27,7 @@ impl ProductionResources {
         if name == crate::FIND_HISTORY_TOOL_NAME {
             Some(crate::history_tool::find_history_tool_spec())
         } else if name == "agent" {
-            Some(crate::team::agent_tool_spec())
+            Some(crate::collaboration::agent_tool_spec())
         } else {
             crate::local_tools::local_tool_spec(name)
                 .or_else(|| extensions.tools.get(name).map(|(_, spec, _)| spec.clone()))
@@ -37,11 +36,10 @@ impl ProductionResources {
 }
 
 /// The deployment's statically compiled registry. Keep one builder across
-/// reloads: agent-tool delegation scopes remain owned across public Turns.
+/// reloads to preserve Session prompt prefixes and history anchors.
 #[derive(Clone)]
 pub struct HostResourceBuilder {
     automation_dispatcher: Option<Arc<dyn AutomationRpcDispatcher>>,
-    scopes: Arc<TeamManager>,
     workspaces: Arc<WorkspaceBindings>,
     extensions: ExtensionRegistry,
     environment: ToolEnvironmentExclusions,
@@ -149,7 +147,6 @@ impl HostResourceBuilder {
     pub fn new(extensions: ExtensionRegistry) -> Self {
         Self {
             automation_dispatcher: None,
-            scopes: TeamManager::new(),
             workspaces: Arc::default(),
             environment: Default::default(),
             extensions,
@@ -272,7 +269,6 @@ impl HostResourceBuilder {
         credential_sources: BTreeMap<String, ModelCredentialSource>,
         extensions: ExtensionRegistry,
     ) -> Result<PreparedHostConfiguration, Fault> {
-        let scopes = Arc::clone(&self.scopes);
         let preparer = Arc::new(self.clone());
         let workspaces = Arc::clone(&self.workspaces);
         let hooks = extensions.hooks.clone();
@@ -488,7 +484,6 @@ impl HostResourceBuilder {
                 networks,
                 network_overrides: std::sync::Mutex::new(BTreeMap::new()),
                 model_variants: std::sync::Mutex::new(BTreeMap::new()),
-                scopes,
                 enabled: config.tools.iter().map(|tool| tool.name.clone()).collect(),
                 prompts: Arc::new(config.prompts.clone()),
                 model_retries: config.model_retries,

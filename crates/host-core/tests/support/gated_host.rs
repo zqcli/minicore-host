@@ -1,6 +1,6 @@
 //! Real Host/Runtime owner fixture with an explicit gated model test double.
 use futures_util::stream;
-use minicore_host_core::team::{AgentTool, TeamManager};
+use minicore_host_core::{AgentTool, CollaborationRegistry, TurnCapability};
 use minicore_host_core::{
     BoundResources, ConnectionHandle, Host, HostConfig, PreparedHostConfiguration,
     PreparedTurnBinding, ResourceFuture, ResourceResolver, TurnSource,
@@ -21,6 +21,9 @@ use tokio::sync::mpsc;
 
 pub(crate) struct ModelCall {
     pub(crate) source: TurnSource,
+    pub(crate) capability: TurnCapability,
+    pub(crate) collaboration: Arc<CollaborationRegistry>,
+    pub(crate) model: ModelRef,
     pub(crate) request: ModelRequest,
     pub(crate) events: mpsc::UnboundedSender<ModelEvent>,
 }
@@ -75,6 +78,8 @@ impl ModelCall {
 struct GatedModel {
     descriptor: ModelDescriptor,
     source: TurnSource,
+    capability: TurnCapability,
+    collaboration: Arc<CollaborationRegistry>,
     calls: mpsc::UnboundedSender<ModelCall>,
 }
 impl Model for GatedModel {
@@ -86,6 +91,9 @@ impl Model for GatedModel {
         self.calls
             .send(ModelCall {
                 source: self.source.clone(),
+                capability: self.capability.clone(),
+                collaboration: self.collaboration.clone(),
+                model: self.descriptor.model_ref.clone(),
                 request,
                 events,
             })
@@ -108,12 +116,8 @@ impl Model for GatedModel {
 }
 pub(crate) struct Resources {
     pub(crate) calls: mpsc::UnboundedSender<ModelCall>,
-    pub(crate) scopes: Arc<TeamManager>,
 }
 impl ResourceResolver for Resources {
-    fn team_manager(&self) -> Option<Arc<TeamManager>> {
-        Some(Arc::clone(&self.scopes))
-    }
     fn validate(&self, _: &SessionConfig) -> Result<(), Fault> {
         Ok(())
     }
@@ -128,13 +132,15 @@ impl ResourceResolver for Resources {
         Box::pin(async move {
             let model = Arc::new(GatedModel {
                 descriptor: ModelDescriptor::new(
-                    "fixture/model".parse().unwrap(),
+                    config.model.clone(),
                     128000,
-                    BTreeSet::from([ReasoningPreference::Auto]),
+                    BTreeSet::from([ReasoningPreference::Auto, config.reasoning]),
                     true,
                 )
                 .unwrap(),
                 source: binding.source().clone(),
+                capability: binding.capability(),
+                collaboration: binding.collaboration()?,
                 calls: self.calls.clone(),
             });
             let mut builder = ToolSet::builder();
@@ -142,7 +148,7 @@ impl ResourceResolver for Resources {
                 if tool.name == "agent" {
                     builder.register(AgentTool::new(
                         binding.capability(),
-                        Arc::clone(&self.scopes),
+                        binding.collaboration()?,
                     ));
                 } else {
                     return Err(Fault::new(
@@ -158,7 +164,7 @@ impl ResourceResolver for Resources {
                 replay_origin: None,
                 execution: ExecutionConfig::new(
                     model,
-                    ReasoningPreference::Auto,
+                    config.reasoning,
                     tools,
                     None,
                     Arc::new(DefaultPromptProvider::new(None)),
@@ -180,10 +186,7 @@ impl Fixture {
     }
     pub(crate) fn with_configuration(config: HostConfig) -> (Self, Arc<Resources>) {
         let (calls, called) = mpsc::unbounded_channel();
-        let resources = Arc::new(Resources {
-            calls,
-            scopes: TeamManager::new(),
-        });
+        let resources = Arc::new(Resources { calls });
         let candidate =
             PreparedHostConfiguration::new(config, resources.clone(), Vec::new(), None).unwrap();
         let host = Host::memory_configured(candidate).unwrap();

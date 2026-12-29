@@ -66,6 +66,7 @@ fn explicit_empty_and_omitted_native_instructions_remain_readable() {
                 prompt_inheritance: Default::default(),
                 parent: None,
                 delegation_root: None,
+                created_by_session_id: None,
                 closed: None,
                 binding_revision: 0,
                 external_continuity: minicore_host_protocol::ExternalContinuity::None {},

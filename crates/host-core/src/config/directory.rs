@@ -68,8 +68,10 @@ pub(crate) struct HostFile {
     #[serde(default = "crate::config::host::default_model_retries")]
     pub(crate) model_retries: u8,
     pub(crate) tools: Vec<ToolBinding>,
-    #[serde(default = "crate::config::host::default_max_active_team_members")]
-    pub(crate) max_active_team_members: NonZeroUsize,
+    #[serde(default = "crate::config::host::default_max_active_delegations")]
+    pub(crate) max_active_delegations: NonZeroUsize,
+    #[serde(default = "crate::config::host::default_max_delegation_depth")]
+    pub(crate) max_delegation_depth: NonZeroUsize,
     #[serde(default)]
     pub(crate) workspace_roots: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -311,7 +313,8 @@ pub fn load_config_directory(root: impl AsRef<Path>) -> Result<LoadedConfigurati
         inline_secrets: expanded.inline_secrets,
         extensions: read_json_or(&extensions_path, Some(ExtensionsFile::default()))?.extensions,
         tools: file.tools,
-        max_active_team_members: file.max_active_team_members,
+        max_active_delegations: file.max_active_delegations,
+        max_delegation_depth: file.max_delegation_depth,
         workspace_roots: file.workspace_roots,
         network: file.network,
         remote: file.remote,

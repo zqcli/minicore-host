@@ -146,6 +146,17 @@ impl SessionController {
         request: SessionTreeSelectRequest,
         binding_revision: BindingRevision,
     ) -> Result<SessionTreeSelectionData, Fault> {
+        // A standalone controller has no Host-owned outgoing work.
+        if self
+            .access
+            .host_owned()
+            .is_ok_and(|host| host.collaboration.has_outgoing_active_for_tree(&self.id))
+        {
+            return Err(err(
+                FaultKind::SessionDelegationActive,
+                "Cannot change branches with active outgoing delegations",
+            ));
+        }
         let needs_load = self.lock().transcript.records.is_none();
         let loaded = if needs_load {
             Some(self.backend.load().await?)
@@ -337,7 +348,6 @@ fn tree_index(t: &TranscriptState) -> Option<&HistoryTree> {
 
 fn tree_idle(state: &SessionState) -> Result<(), Fault> {
     SessionController::open(state)?;
-    SessionController::check_team_admission(state)?;
     if state.runner.active.is_some()
         || state.initial_delivery_pending
         || state.metadata.update_saving != 0
@@ -346,7 +356,7 @@ fn tree_idle(state: &SessionState) -> Result<(), Fault> {
         || state.runner.preparing
         || state.compactor.active.is_some()
         || state.inbox.has_any_input()
-        || state.team.handoff_pending
+        || state.pending_settlements > 0
     {
         return Err(err(
             FaultKind::SessionBusy,

@@ -3,6 +3,15 @@ use super::*;
 use crate::backend::JournalHistory;
 
 impl SessionController {
+    pub(crate) fn set_creation_facts_owned(
+        &self,
+        creator: Option<SessionId>,
+        title: Option<String>,
+    ) {
+        let mut s = self.lock();
+        s.info.created_by_session_id = creator;
+        s.info.title = title;
+    }
     pub(crate) fn seed_metadata_revision(&self, floor: u64) {
         let mut s = self.lock();
         s.metadata_revision = s.metadata_revision.max(floor);
@@ -53,6 +62,7 @@ impl SessionController {
         s.transcript.preview_needs_history = reopened && s.info.first_user_preview.is_none();
         s.info.config_revision = record.data.config_revision;
         s.info.agent_config_revision = record.data.agent_config_revision;
+        s.info.created_by_session_id = record.data.created_by_session_id.clone();
         s.info.delegated_by = record.data.parent.clone();
         s.info.delegation_root = record.data.delegation_root.clone();
         s.external.continuity = record.data.external_continuity.clone();

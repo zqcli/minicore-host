@@ -143,6 +143,8 @@ pub struct SessionSummary {
     pub delegated_by: Option<SessionRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_root: Option<SessionRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_session_id: Option<SessionId>,
 }
 
 /// Only this Session's current work. Independent child execution is not a
@@ -155,7 +157,6 @@ pub struct SessionOwnedWork {
     pub preparing: bool,
     pub compaction: Option<OwnedCompactionWork>,
     pub tool_cleanup: bool,
-    pub scope_cleanup: bool,
     pub result_handoff: bool,
 }
 

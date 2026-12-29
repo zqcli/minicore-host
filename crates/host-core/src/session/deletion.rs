@@ -1,6 +1,8 @@
 //! Session deletion claims, settlement, and data reclamation.
 use super::*;
+use crate::collaboration::DroppedDelegation;
 use crate::persistence::disk;
+type DeleteClaim = (SessionDeleteAccepted, Vec<Record>, Vec<DroppedDelegation>);
 
 impl SessionController {
     pub(crate) fn claim_delete_owned(
@@ -8,13 +10,10 @@ impl SessionController {
         close: bool,
         operation: &OperationId,
         binding: BindingExpectation,
-    ) -> Result<(SessionDeleteAccepted, Vec<Record>), Fault> {
+    ) -> Result<DeleteClaim, Fault> {
         self.claim_delete_state_owned(close, Some(operation.clone()), binding)
     }
-    pub(crate) fn claim_cascade_delete_owned(
-        &self,
-        close: bool,
-    ) -> Result<(SessionDeleteAccepted, Vec<Record>), Fault> {
+    pub(crate) fn claim_cascade_delete_owned(&self, close: bool) -> Result<DeleteClaim, Fault> {
         self.claim_delete_state_owned(close, None, BindingExpectation::Current {})
     }
 
@@ -23,7 +22,7 @@ impl SessionController {
         close: bool,
         operation: Option<OperationId>,
         binding: BindingExpectation,
-    ) -> Result<(SessionDeleteAccepted, Vec<Record>), Fault> {
+    ) -> Result<DeleteClaim, Fault> {
         let mut state = self.lock();
         Self::check_binding(&state, binding)?;
         if state.lifecycle.reclaimed {
@@ -58,10 +57,11 @@ impl SessionController {
             close,
             data: DataDeletion::Pending {},
         });
-        state.team.seal_root();
-        if close {
-            let _ = self.apply_close_locked(&mut state);
-        }
+        let dropped = if close {
+            self.apply_close_locked(&mut state).1
+        } else {
+            Vec::new()
+        };
         self.publish(&mut state);
         let records = self.close_records(&state, previous, cancellable, "delete", operation);
         Ok((
@@ -73,10 +73,14 @@ impl SessionController {
                 close,
             },
             records,
+            dropped,
         ))
     }
 
-    pub(crate) fn fence_delete_close_owned(&self, operation: &OperationId) -> Vec<Record> {
+    pub(crate) fn fence_delete_close_owned(
+        &self,
+        operation: &OperationId,
+    ) -> (Vec<Record>, Vec<DroppedDelegation>) {
         let mut state = self.lock();
         let previous = state.lifecycle.lifecycle;
         let cancellable = state
@@ -84,15 +88,17 @@ impl SessionController {
             .active
             .as_ref()
             .is_some_and(runner::ActiveTurn::is_cancellable);
-        state.team.seal_root();
-        let _ = self.apply_close_locked(&mut state);
+        let (_, dropped) = self.apply_close_locked(&mut state);
         self.publish(&mut state);
-        self.close_records(
-            &state,
-            previous,
-            cancellable,
-            "delete",
-            Some(operation.clone()),
+        (
+            self.close_records(
+                &state,
+                previous,
+                cancellable,
+                "delete",
+                Some(operation.clone()),
+            ),
+            dropped,
         )
     }
 
@@ -108,7 +114,7 @@ impl SessionController {
         if let Some(h) = handle {
             h.cancel();
         }
-        self.handoff_delegation_owned();
+        self.notify_idle_owned();
     }
 
     pub(crate) async fn settle_delete_owned(&self) -> Result<(), Fault> {
@@ -171,7 +177,6 @@ impl SessionController {
                 .expect("Session store mutex poisoned")
                 .take(),
         );
-        self.scope_root_closed_owned();
         self.reclaim_bodies();
         Ok(match mode {
             StorageMode::Persistent => DataDeletion::Deleted {},

@@ -69,10 +69,11 @@ async fn task051_confirmed_file_bytes_do_not_bypass_save_callback_or_resource_re
     persisted.acquire().await.unwrap().forget();
     assert!(!records(&fixture).is_empty());
     let operation = OperationId::new().unwrap();
-    let (accepted, records) = fixture
+    let (accepted, records, dropped) = fixture
         .session
         .claim_delete_owned(true, &operation, BindingExpectation::Current {})
         .unwrap();
+    fixture.session.settle_dropped_owned(dropped);
     diagnostic::emit(records);
     assert_eq!(accepted.lifecycle, SessionCloseLifecycle::Closing);
     fixture.session.begin_delete_close_owned();

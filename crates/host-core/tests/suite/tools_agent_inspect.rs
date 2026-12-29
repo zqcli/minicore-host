@@ -1,13 +1,11 @@
-//! Real-owner `agent` inspect coverage for `team` (including `available_agents`
-//! and `available_models`), `self`, `parent`, and `member`.
+//! Real-owner catalog, local alias and Session history inspection.
 use crate::support::gated_host::Fixture;
 use minicore_host_core::{HostConfig, ModelSettings, ProviderSettings};
 use minicore_host_protocol::*;
-use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use serde_json::json;
 
 #[tokio::test]
-async fn inspect_team_includes_available_agents_and_available_models_and_session_views() {
+async fn inspect_overview_includes_available_agents_and_available_models_and_session_views() {
     let mut host_config = HostConfig::default();
     host_config.providers.insert(
         "openai".into(),
@@ -81,13 +79,17 @@ async fn inspect_team_includes_available_agents_and_available_models_and_session
     f.send(&root, "coordinate inspection");
     let mut root_call = f.next(&root).await;
 
-    // 1. `inspect` defaults to `"team"` and exposes both `available_agents` and `available_models`.
-    root_call.tool("inspect-team", json!({"action":"inspect"}));
+    // 1. `inspect` defaults to `"overview"` and exposes both `available_agents` and `available_models`.
+    root_call.tool("inspect-overview", json!({"action":"inspect"}));
     root_call = f.next(&root).await;
-    let team = root_call.last_tool_result();
-    assert!(team["delegation_capacity"].is_object());
-    assert_eq!(team["self"]["can_send"], false);
-    let agents = team["available_agents"].as_array().unwrap();
+    let overview = root_call.last_tool_result();
+    assert!(overview["delegation_capacity"].is_object());
+    assert_eq!(overview["session"], json!(root));
+    assert_eq!(overview["delegation_capacity"]["used"], 0);
+    assert_eq!(overview["aliases"], json!({}));
+    assert_eq!(overview["incoming"], json!([]));
+    assert_eq!(overview["outgoing"], json!([]));
+    let agents = overview["available_agents"].as_array().unwrap();
     assert_eq!(agents.len(), 2);
     assert!(
         agents
@@ -99,20 +101,20 @@ async fn inspect_team_includes_available_agents_and_available_models_and_session
             .iter()
             .any(|entry| entry["role"] == "Coordinator" && entry["self"] == true)
     );
-    let models = team["available_models"].as_array().unwrap();
+    let models = overview["available_models"].as_array().unwrap();
     assert!(
         !models.is_empty(),
-        "available_models must be populated in inspect(target=\"team\"): {team}"
+        "available_models must be populated in inspect(target=\"overview\"): {overview}"
     );
     assert!(
         models.iter().any(|entry| entry == "openai/gpt-5"),
-        "expected configured model in available_models: {team}"
+        "expected configured model in available_models: {overview}"
     );
 
-    // 2. Spawn a child member and verify `inspect` on `"self"`, `member`, and child's `"parent"`.
+    // 2. Inspect the caller, the child via its local alias, and the child’s parent.
     root_call.tool(
         "spawn-worker",
-        json!({"action":"create","member":"worker","text":"do work"}),
+        json!({"action":"create","alias":"worker","text":"do work"}),
     );
     let (root_step2, child_call) = f.delegated_calls(&root).await;
     let child = child_call.source.session.clone();
@@ -126,7 +128,8 @@ async fn inspect_team_includes_available_agents_and_available_models_and_session
     let child_call = f.next(&child).await;
     let parent_view = child_call.last_tool_result();
     assert_eq!(parent_view["session_id"], json!(root.session_id));
-    assert_eq!(parent_view["can_send"], true);
+    assert_eq!(parent_view["status"], "idle");
+    assert!(parent_view["history"]["items"].is_array());
 
     child_call.tool(
         "child-inspect-self",
@@ -135,17 +138,29 @@ async fn inspect_team_includes_available_agents_and_available_models_and_session
     let child_call = f.next(&child).await;
     let self_view = child_call.last_tool_result();
     assert_eq!(self_view["session_id"], json!(child.session_id));
-    assert_eq!(self_view["member"], "worker");
-    assert_eq!(self_view["can_send"], false);
-
+    assert_eq!(self_view["status"], "running");
+    assert_eq!(
+        self_view["activity"]["active_turn_id"],
+        json!(child_call.source.turn.turn_id)
+    );
     child_call.tool(
-        "child-send-self",
-        json!({"action":"send","member":"worker","text":"not routed"}),
+        "child-local-alias",
+        json!({"action":"send","target":"worker","text":"not routed"}),
     );
     let child_call = f.next(&child).await;
     assert_eq!(
-        child_call.last_tool_result()["error"]["message"],
-        "cannot send a message to yourself"
+        child_call.last_tool_result()["error"]["code"],
+        FaultKind::SessionInputInvalid.code()
+    );
+
+    child_call.tool(
+        "child-send-self",
+        json!({"action":"send","target":child.session_id,"text":"not routed"}),
+    );
+    let child_call = f.next(&child).await;
+    assert_eq!(
+        child_call.last_tool_result()["error"]["code"],
+        FaultKind::HostAccessForbidden.code()
     );
 
     child_call.complete("worker done");
@@ -153,95 +168,123 @@ async fn inspect_team_includes_available_agents_and_available_models_and_session
 
     let root_call = f.next(&root).await;
     root_call.tool(
-        "inspect-member",
-        json!({"action":"inspect","member":"worker"}),
+        "inspect-worker",
+        json!({"action":"inspect","target":"worker"}),
     );
     let root_call = f.next(&root).await;
-    let member_view = root_call.last_tool_result();
-    assert_eq!(member_view["member"], "worker");
-    assert_eq!(member_view["session_id"], json!(child.session_id));
-    let _unused: BTreeMap<String, Value> = BTreeMap::new();
+    let worker_view = root_call.last_tool_result();
+    assert_eq!(worker_view["title"], "do work");
+    assert_eq!(worker_view["last_outcome"], "completed");
+    assert_eq!(worker_view["session_id"], json!(child.session_id));
     root_call.complete("all inspected");
     f.finished(&root_call.source).await;
 }
 
 #[tokio::test]
-async fn reused_member_handle_routes_only_to_the_current_entry() {
+async fn settled_alias_cannot_be_stolen_and_routes_to_the_original_session() {
     let mut f = Fixture::new();
     let root = f.agent().await;
-    let create = |text| json!({"action":"create","member":"worker","text":text});
-    f.send(&root, "reuse a settled handle");
-    f.next(&root)
-        .await
-        .tool("dispatch-first", create("first task"));
+    f.send(&root, "reuse a settled Session");
+    f.next(&root).await.tool(
+        "dispatch-first",
+        json!({"action":"create","alias":"worker","text":"first task"}),
+    );
     let (parent, first) = f.delegated_calls(&root).await;
-    let old = first.source.session.clone();
+    let worker = first.source.session.clone();
+    let first_id = parent.last_tool_result()["task_message_id"].clone();
     parent.complete("first dispatched");
     f.finished(&parent.source).await;
     first.complete("first settled");
-
     let notified = f.next(&root).await;
-    notified.tool("dispatch-second", create("second task"));
-    let (parent, second) = f.delegated_calls(&root).await;
-    let current = second.source.session.clone();
-    assert_ne!(old, current);
-
-    parent.tool(
-        "inspect-roster",
-        json!({"action":"inspect","target":"team"}),
-    );
-    let parent = f.next(&root).await;
-    let team = parent.last_tool_result();
-    let rows = team["members"].as_array().unwrap();
-    for (session, can_send) in [(&old, false), (&current, true)] {
-        let row = rows
-            .iter()
-            .find(|row| row["session_id"] == session.session_id.as_str())
-            .unwrap();
-        assert_eq!(row["member"], "worker");
-        assert_eq!(row["can_send"], can_send);
-    }
-    assert_eq!(team["self"]["can_send"], false);
-    parent.tool(
-        "inspect-current",
-        json!({"action":"inspect","member":"worker"}),
+    notified.tool(
+        "reject-conflict",
+        json!({"action":"create","alias":"worker"}),
     );
     let parent = f.next(&root).await;
     assert_eq!(
-        parent.last_tool_result()["session_id"],
-        json!(current.session_id)
+        parent.last_tool_result()["error"]["code"],
+        FaultKind::SessionInputInvalid.code()
+    );
+    assert_eq!(
+        f.host
+            .sessions(
+                &f.connection.caller(),
+                &AgentRef {
+                    host_id: parent.source.host_id.clone(),
+                    agent_id: root.agent_id.clone()
+                }
+            )
+            .unwrap()
+            .len(),
+        2
+    );
+    parent.tool(
+        "dispatch-second",
+        json!({"action":"delegate","target":"worker","text":"second task"}),
+    );
+    let (parent, second) = f.delegated_calls(&root).await;
+    assert_eq!(second.source.session, worker);
+    let second_id = parent.last_tool_result()["task_message_id"].clone();
+    assert_ne!(first_id, second_id);
+    parent.tool(
+        "inspect-activity",
+        json!({"action":"inspect","target":"overview"}),
+    );
+    let parent = f.next(&root).await;
+    let view = parent.last_tool_result();
+    assert_eq!(view["aliases"]["worker"], json!(worker.session_id));
+    let rows = view["outgoing"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (id, status) in [(&first_id, "completed"), (&second_id, "running")] {
+        let row = rows
+            .iter()
+            .find(|row| &row["task_message_id"] == id)
+            .unwrap();
+        assert_eq!(row["execution"]["status"], status);
+        assert_eq!(row["target"], json!(worker));
+    }
+    parent.tool(
+        "inspect-current",
+        json!({"action":"inspect","target":"worker"}),
+    );
+    let parent = f.next(&root).await;
+    assert_eq!(
+        parent.last_tool_result()["activity"]["active_turn_id"],
+        json!(second.source.turn.turn_id)
     );
     parent.tool(
         "wait-current",
-        json!({"action":"wait","members":["worker"],"timeout_ms":1}),
+        json!({"action":"wait","targets":["worker"],"timeout_ms":0}),
     );
     let parent = f.next(&root).await;
     assert_eq!(parent.last_tool_result()["status"], "timed_out");
-
-    parent.tool(
-        "send-current",
-        json!({"action":"send","member":"worker","text":"follow-up on second task","mode":"follow_up"}),
-    );
+    parent.tool("send-current",json!({"action":"send","target":"worker","text":"follow-up on second task","mode":"follow_up"}));
     let parent = f.next(&root).await;
     assert_eq!(
         parent.last_tool_result()["session_id"],
-        json!(current.session_id)
+        json!(worker.session_id)
     );
     parent.complete("second dispatched");
     f.finished(&parent.source).await;
     second.complete("second reply");
-    let follow_up = f.next(&current).await;
-    follow_up.complete("follow-up reply");
-    let notified = f.next(&root).await;
+    let (notified, follow_up) = f.delegated_calls(&root).await;
+    assert_eq!(follow_up.source.session, worker);
+    assert!(follow_up.capability.active_delegation_context().is_none());
+    follow_up.complete("ordinary follow-up reply");
+    f.finished(&follow_up.source).await;
     notified.tool(
         "inspect-latest-settled",
-        json!({"action":"inspect","member":"worker"}),
+        json!({"action":"inspect","target":"worker"}),
     );
     let notified = f.next(&root).await;
     assert_eq!(
         notified.last_tool_result()["session_id"],
-        json!(current.session_id)
+        json!(worker.session_id)
     );
     notified.complete("current result received");
     f.finished(&notified.source).await;
+    assert!(
+        f.calls.try_recv().is_err(),
+        "ordinary follow-up must not trigger a handoff"
+    );
 }

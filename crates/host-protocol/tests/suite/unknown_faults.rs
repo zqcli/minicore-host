@@ -99,6 +99,15 @@ fn ensure_diagnostic_id_attaches_missing_id_and_preserves_existing_id() {
 }
 
 #[test]
+fn delegation_blockers_share_one_lifecycle_fault_and_retire_3105() {
+    let kind = FaultKind::SessionDelegationActive;
+    assert_eq!(kind.code(), 3104);
+    assert_eq!(kind.type_name(), "SESSION_DELEGATION_ACTIVE");
+    assert!(kind.is_a(FaultClass::SessionLifecycle));
+    assert!(!FAULT_KINDS.iter().any(|kind| kind.code() == 3105));
+}
+
+#[test]
 fn error_codes_doc_matches_fault_registry() {
     use std::collections::BTreeSet;
     let doc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -108,6 +117,10 @@ fn error_codes_doc_matches_fault_registry() {
         .join("error-codes.md");
     let content = std::fs::read_to_string(&doc_path)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", doc_path.display()));
+    assert!(content.contains(&format!(
+        "Total registered leaves: **{}**.",
+        FAULT_KINDS.len()
+    )));
     let mut registered = BTreeSet::new();
     for kind in FAULT_KINDS {
         let code = kind.code();

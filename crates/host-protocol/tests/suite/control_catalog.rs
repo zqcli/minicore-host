@@ -147,6 +147,9 @@ fn session_control_facts_preserve_pause_loading_and_blocking_separately() {
 #[test]
 fn invalid_control_combinations_are_rejected() {
     let mut wire = control_facts();
+    wire["pause_reasons"] = json!(["parent_paused"]);
+    assert!(serde_json::from_value::<SessionControlFacts>(wire).is_err());
+    let mut wire = control_facts();
     wire["scheduling"] = json!("auto");
     assert!(serde_json::from_value::<SessionControlFacts>(wire).is_err());
     let mut wire = control_facts();
@@ -190,9 +193,9 @@ fn close_and_stop_do_not_claim_running_or_open() {
 }
 #[test]
 fn catalog_invariants_and_method_lookup_are_strict() {
-    assert_eq!(PUBLIC_METHODS.len(), 60);
+    assert_eq!(PUBLIC_METHODS.len(), 61);
     assert_eq!(METHOD_CATALOG.len(), PUBLIC_METHODS.len());
-    assert_eq!(PUBLIC_METHODS.iter().collect::<BTreeSet<_>>().len(), 60);
+    assert_eq!(PUBLIC_METHODS.iter().collect::<BTreeSet<_>>().len(), 61);
     for (method, descriptor) in PUBLIC_METHODS.iter().zip(METHOD_CATALOG.iter()) {
         assert_eq!(descriptor.method, *method);
         assert_eq!(method.descriptor(), *descriptor);
@@ -204,6 +207,7 @@ fn catalog_invariants_and_method_lookup_are_strict() {
     }
     for unknown in [
         "host.state",
+        "team.retire_scope",
         "agent.set_default_session",
         "host.receipt.get",
         "message.get",
@@ -222,6 +226,14 @@ fn catalog_invariants_and_method_lookup_are_strict() {
 }
 #[test]
 fn catalog_access_distinguishes_observation_from_business_operations() {
+    let delegate = Method::SessionDelegate.descriptor();
+    assert_eq!(delegate.method.as_str(), "session.delegate");
+    assert_eq!(delegate.interaction, InteractionKind::CommandWithDelivery);
+    assert_eq!(delegate.access, AccessRequirement::Operate);
+    let delegations = Method::SessionDelegations.descriptor();
+    assert_eq!(delegations.method.as_str(), "session.delegations");
+    assert_eq!(delegations.interaction, InteractionKind::Query);
+    assert_eq!(delegations.access, AccessRequirement::Read);
     let extensions = Method::HostExtensions.descriptor();
     assert_eq!(extensions.method.as_str(), "host.extensions");
     assert_eq!(extensions.interaction, InteractionKind::Query);

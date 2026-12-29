@@ -116,7 +116,7 @@ async fn published_manual_completion_fences_turn_binding_until_prefix_refresh() 
 
 struct ReentrantInvalidation {
     session: Weak<SessionController>,
-    observed: Mutex<Option<(BindingRevision, Option<u64>)>>,
+    observed: Mutex<Option<(BindingRevision, Option<RebindBarrier>)>>,
 }
 
 impl ResourceResolver for ReentrantInvalidation {
@@ -203,6 +203,7 @@ async fn rebind_fences_admission_and_only_matching_owner_can_release() {
         Some(FaultKind::SessionBusy)
     );
     assert!(!session.lock().inbox.has_any_input());
+    session.promote_rebind_barrier(2).unwrap();
     let (_, eof, _, _) = session.load_cold_history_for_rebind(2).await.unwrap();
     assert_eq!(eof, 0);
     let plan = session
@@ -233,7 +234,10 @@ async fn rebind_fences_admission_and_only_matching_owner_can_release() {
         Some(FaultKind::SessionBusy)
     );
     session.finish_rebind_post_commit(2);
-    assert_eq!(*resolver.observed.lock().unwrap(), Some((1, Some(2))));
+    assert_eq!(
+        *resolver.observed.lock().unwrap(),
+        Some((1, Some(RebindBarrier::Executing(2))))
+    );
     assert_eq!(session.info(&caller).unwrap().agent_id, target);
     assert_eq!(session.check_binding_owned(current).unwrap(), 1);
     assert_eq!(
@@ -259,6 +263,7 @@ async fn uncertain_publication_requires_exact_operation_before_recovery() {
     assert!(session.info(&automation.caller()).unwrap().origin.is_user());
     let current = BindingExpectation::Current {};
     let before = session.try_acquire_rebind_barrier(3, current).unwrap();
+    session.promote_rebind_barrier(3).unwrap();
     let (_, eof, _, _) = session.load_cold_history_for_rebind(3).await.unwrap();
     let plan = session
         .prepare_rebind_record(3, &target, 1, before.config, eof)
@@ -368,156 +373,30 @@ async fn restored_metadata_floor_and_update_survive_reentrant_resolver_panic() {
 }
 
 #[tokio::test]
-async fn team_retirement_fences_load_resume_tree_and_metadata_before_claim() {
+async fn initial_delivery_blocks_send_and_rebind_until_publication() {
     let (fixture, _) = idle_fixture();
     let session = &fixture.session;
     let caller = fixture.connection.caller();
-    let binding = BindingExpectation::Current {};
-    let control = |kind| {
-        session.control(
-            &caller,
-            SessionControlRequest {
-                binding,
-                target: (&session.id).into(),
-                operation_id: OperationId::new().unwrap(),
-            },
-            kind,
-        )
-    };
-    let select = || SessionTreeSelectRequest {
-        binding,
-        anchor: None,
-        edit_prompt: false,
-    };
-    session.begin_team_retire().unwrap();
-    for fault in [
-        control(SessionControlAction::Load).unwrap_err(),
-        control(SessionControlAction::Resume).unwrap_err(),
-        session.tree_select(&caller, select()).await.unwrap_err(),
-        session
-            .export_for_fork(&caller, None, binding)
-            .await
-            .unwrap_err(),
-        session
-            .update_control(&caller, prompt_update(session))
-            .await
-            .unwrap_err(),
-    ] {
-        assert_eq!(fault.kind(), Some(FaultKind::SessionBusy));
-    }
-    {
-        let s = session.lock();
-        assert!(!s.transcript.loaded && !s.runner.preparing);
-        assert!(s.runner.load_task.is_none() && s.runner.append_task.is_none());
-        assert_eq!(s.metadata.update_saving, 0);
-        assert!(SessionController::idle_for_reclaim_locked(&s));
-    }
-    session.end_team_retire();
-    control(SessionControlAction::Load).unwrap();
-    until(&fixture, |s| s.transcript.loaded && !s.runner.preparing).await;
-    control(SessionControlAction::Unload).unwrap();
-    control(SessionControlAction::Resume).unwrap();
-    until(&fixture, |s| s.transcript.loaded && !s.runner.preparing).await;
-    session.tree_select(&caller, select()).await.unwrap();
-    assert!(
-        session
-            .export_for_fork(&caller, None, binding)
-            .await
-            .unwrap()
-            .records
-            .is_empty()
-    );
-    session
-        .update_control(&caller, prompt_update(session))
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn team_retirement_fences_resume_of_unconfirmed_history() {
-    use crate::backend::TestAppendFault;
-    let (fixture, backend) = failure_setup(
-        model(vec![final_events("retry the journal only")]),
-        ToolSet::default(),
-        vec![
-            Some(TestAppendFault::Prefix(10)),
-            Some(TestAppendFault::NoWrite),
-            Some(TestAppendFault::NoWrite),
-        ],
-    );
-    let session = &fixture.session;
-    let caller = fixture.connection.caller();
-    send(&fixture, "fail then recover");
-    until_blocked(&fixture).await;
-    let appends = backend.appends.load(Ordering::SeqCst);
-    session.begin_team_retire().unwrap();
-    assert_eq!(
-        session.resume(&caller).unwrap_err().kind(),
-        Some(FaultKind::SessionBusy)
-    );
-    {
-        let s = session.lock();
-        assert_eq!(
-            s.lifecycle.block_reason.as_ref().unwrap().kind(),
-            Some(FaultKind::SessionHistoryWriteFailed)
-        );
-        assert!(s.transcript.flushed_position < s.transcript.position);
-        assert!(!s.runner.preparing);
-        assert!(SessionController::idle_for_reclaim_locked(&s));
-    }
-    assert_eq!(backend.appends.load(Ordering::SeqCst), appends);
-    session.end_team_retire();
-    session.resume(&caller).unwrap();
-    until(&fixture, |s| {
-        !s.runner.preparing && s.lifecycle.block_reason.is_none()
-    })
-    .await;
-    assert_eq!(records(&fixture).len(), 3);
-}
-
-#[tokio::test]
-async fn team_retirement_fences_new_inputs_and_rejects_queued_peer_work() {
-    let (fixture, _) = idle_fixture();
-    let session = &fixture.session;
-    let caller = fixture.connection.caller();
-    session.lock().lifecycle.paused = true;
-    let input = || MessageInput {
+    session.set_initial_delivery_pending(true);
+    let input = MessageInput {
         message_id: MessageId::new().unwrap(),
+        text: "user".into(),
         mode: MessageMode::FollowUp,
-        text: "independent peer work".into(),
         in_reply_to: None,
     };
-    session.begin_team_retire().unwrap();
+    assert_eq!(
+        session.send(&caller, input.clone()).unwrap_err().kind(),
+        Some(FaultKind::SessionBusy)
+    );
     assert_eq!(
         session
-            .compact(
-                &caller,
-                CompactRequest {
-                    target: (&session.id).into(),
-                    binding: BindingExpectation::Current {},
-                    operation_id: OperationId::new().unwrap(),
-                }
-            )
-            .unwrap_err()
+            .try_acquire_rebind_barrier(1, BindingExpectation::Current {})
+            .err()
+            .unwrap()
             .kind(),
         Some(FaultKind::SessionBusy)
     );
-    assert_eq!(
-        session.send(&caller, input()).unwrap_err().kind(),
-        Some(FaultKind::SessionBusy)
-    );
-    assert!(!session.lock().inbox.has_any_input());
-    session.end_team_retire();
-    session.send(&caller, input()).unwrap();
-    assert_eq!(
-        session.begin_team_retire().unwrap_err().kind(),
-        Some(FaultKind::SessionTeamScopeActive)
-    );
-    session.begin_root_team_retire().unwrap();
-    assert_eq!(
-        session.send(&caller, input()).unwrap_err().kind(),
-        Some(FaultKind::SessionBusy)
-    );
-    session.end_team_retire();
-    session.send(&caller, input()).unwrap();
+    assert!(!SessionController::idle_for_reclaim_locked(&session.lock()));
+    session.set_initial_delivery_pending(false);
+    assert!(SessionController::idle_for_reclaim_locked(&session.lock()));
 }

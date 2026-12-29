@@ -110,6 +110,119 @@ fn automation_has_no_operator_rights_and_only_explicit_methods_are_admitted() {
 }
 
 #[test]
+fn delegation_events_match_both_endpoints_but_never_automation() {
+    use crate::observation::{ObservationEvent, ObservationNotification, StateEvent};
+    use futures_util::FutureExt;
+    use minicore_host_protocol::{
+        DelegationSnapshot, MessageId, SessionId, SubscribeRequest, SubscriptionScope as Scope,
+        TurnId,
+    };
+    use serde_json::json;
+
+    let access = registry();
+    let grant = policy();
+    let agent = grant.agents.first().unwrap().clone();
+    let other_agent = AgentId::new().unwrap();
+    let automation = access
+        .connect_automation(grant, 1, ExtensionInstanceId(2))
+        .unwrap();
+    let local = access.connect().unwrap();
+    let caller = SessionId::new().unwrap();
+    let target = SessionId::new().unwrap();
+    let origin = TurnId::new().unwrap();
+    let execution = TurnId::new().unwrap();
+    let snapshot: DelegationSnapshot = serde_json::from_value(json!({
+        "host_id": access.host_id, "host_incarnation": access.incarnation,
+        "task_message_id": MessageId::new().unwrap(), "revision": 1,
+        "caller": {"agent_id": agent, "session_id": caller},
+        "target": {"agent_id": other_agent, "session_id": target},
+        "origin": {"turn_id": origin, "tool_call_id":"call-1"},
+        "execution": {"status":"running", "turn_id":execution},
+        "delivery": {"status":"pending"}, "accepted_at":"2026-12-29T00:00:00Z"
+    }))
+    .unwrap();
+    let hub = &access.observation;
+    let subscribe = |conn: &ConnectionHandle, scope| {
+        hub.register(
+            &conn.caller(),
+            &access,
+            SubscribeRequest {
+                scope,
+                categories: [EventCategory::State].into(),
+            },
+        )
+        .unwrap()
+    };
+    let agent_scope = |agent_id| Scope::Agent {
+        host_id: access.host_id.clone(),
+        agent_id,
+    };
+    let turn = |session: &SessionId, id: &TurnId| Scope::Turn {
+        session_id: session.clone(),
+        turn_id: id.clone(),
+    };
+    let mut restricted = subscribe(&automation, agent_scope(agent.clone()));
+    let matching = [
+        Scope::Host {
+            host_id: access.host_id.clone(),
+        },
+        agent_scope(agent.clone()),
+        agent_scope(other_agent),
+        Scope::Session {
+            session_id: caller.clone(),
+        },
+        Scope::Session {
+            session_id: target.clone(),
+        },
+        turn(&caller, &origin),
+        turn(&target, &execution),
+    ]
+    .map(|scope| subscribe(&local, scope));
+    let unrelated = [
+        Scope::Host {
+            host_id: HostId::new().unwrap(),
+        },
+        Scope::Agent {
+            host_id: HostId::new().unwrap(),
+            agent_id: agent,
+        },
+        Scope::Session {
+            session_id: SessionId::new().unwrap(),
+        },
+        turn(&caller, &execution),
+        turn(&target, &origin),
+    ]
+    .map(|scope| subscribe(&local, scope));
+    hub.publish_delegation(snapshot.clone());
+    for mut sub in matching {
+        let Some(ObservationNotification::Event(push)) =
+            sub.recv().now_or_never().unwrap().unwrap()
+        else {
+            panic!("missing delegation push");
+        };
+        let wire = json!(push.event);
+        assert_eq!(wire["kind"], "delegation.state");
+        let ObservationEvent::State(StateEvent::Delegation(received)) =
+            serde_json::from_value(wire).unwrap()
+        else {
+            panic!("wrong event kind");
+        };
+        assert_eq!(*received, snapshot);
+        assert!(sub.recv().now_or_never().is_none());
+    }
+    for mut sub in unrelated {
+        assert!(sub.recv().now_or_never().is_none());
+    }
+    assert!(restricted.recv().now_or_never().is_none());
+    // A single Session owner cannot grant access to both sides of a delegation.
+    hub.publish_scoped(
+        ObservationEvent::State(StateEvent::Delegation(Box::new(snapshot))),
+        true,
+    );
+    assert!(restricted.recv().now_or_never().is_none());
+}
+
+#[test]
 fn automation_revocation_is_scoped_and_only_committed_after_successful_publication() {
     let access = registry();
     let open = |generation, instance| {

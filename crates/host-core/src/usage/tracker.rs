@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use minicore_host_protocol::usage::{UsageMessageTotals, UsageQueryRequest, UsageQueryResult};
-use minicore_host_protocol::{AgentId, BindingRevision, SessionId, SessionRef, TurnOutcome};
+use minicore_host_protocol::{AgentId, BindingRevision, Fault, SessionId, SessionRef, TurnOutcome};
 use minicore_host_runtime::model::{ModelTiming, ModelUsageSource, Usage};
 use minicore_host_runtime::tools::ToolResultOutcome;
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,7 @@ use super::query;
 
 pub(crate) const INDEX_SCHEMA_VERSION: u32 = 7;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SessionUsageLabels {
     pub binding_revision: BindingRevision,
     pub metadata_revision: u64,
@@ -38,6 +38,8 @@ pub(crate) struct SessionUsageLabels {
     pub preview: Option<String>,
     pub is_delegated: bool,
     pub ephemeral: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_session_id: Option<SessionId>,
     pub delegated_by: Option<SessionRef>,
     pub delegation_root: Option<SessionRef>,
     pub member_name: Option<String>,
@@ -64,6 +66,8 @@ pub(crate) struct SessionUsageEntry {
     pub delegated_tasks: u64,
     pub ephemeral: bool,
     pub deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_session_id: Option<SessionId>,
     pub delegated_by: Option<SessionRef>,
     pub delegation_root: Option<SessionRef>,
     pub member_name: Option<String>,
@@ -94,6 +98,7 @@ impl SessionUsageEntry {
             delegated_tasks: 0,
             ephemeral: l.ephemeral,
             deleted: false,
+            created_by_session_id: l.created_by_session_id.clone(),
             delegated_by: l.delegated_by.clone(),
             delegation_root: l.delegation_root.clone(),
             member_name: l.member_name.clone(),
@@ -131,7 +136,12 @@ impl SessionUsageEntry {
         sync!(binding_revision, metadata_revision, agent_id);
         sync!(title, preview);
         sync!(is_delegated, ephemeral);
-        sync!(delegated_by, delegation_root, member_name);
+        sync!(
+            created_by_session_id,
+            delegated_by,
+            delegation_root,
+            member_name
+        );
         if l.last_activity_ms > self.last_activity_ms {
             self.last_activity_ms = l.last_activity_ms;
             c = true;
@@ -476,14 +486,25 @@ impl UsageTracker {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn query(
         &self,
         request: &UsageQueryRequest,
         now_ms: i64,
         live: &[SessionUsageLabels],
     ) -> UsageQueryResult {
-        // Empty live Sessions have no accounting facts. For existing Sessions
-        // borrow the rollups and overlay only the newest eligible metadata.
+        self.query_checked(request, now_ms, live, &BTreeMap::new())
+            .unwrap()
+    }
+
+    pub(crate) fn query_checked(
+        &self,
+        request: &UsageQueryRequest,
+        now_ms: i64,
+        live: &[SessionUsageLabels],
+        faults: &BTreeMap<SessionId, Fault>,
+    ) -> Result<UsageQueryResult, Fault> {
+        // Borrow the rollups and overlay only the newest eligible metadata.
         let mut overlays = BTreeMap::<&str, &SessionUsageLabels>::new();
         for labels in live {
             let key = labels.session_id.as_str();
@@ -494,9 +515,21 @@ impl UsageTracker {
                 overlays.insert(key, labels);
             }
         }
+        // A failed cold read may leave no ledger row at all. Live-only sessions
+        // can also connect a retained grandchild to the requested root.
+        let live_only: Vec<_> = overlays
+            .values()
+            .filter(|labels| {
+                (faults.contains_key(&labels.session_id)
+                    || (request.root_session.is_some() && request.include_delegated))
+                    && !self.sessions.contains_key(labels.session_id.as_str())
+            })
+            .map(|labels| SessionUsageEntry::from_labels(labels))
+            .collect();
         let refs: Vec<_> = self
             .sessions
             .values()
+            .chain(&live_only)
             .map(|s| {
                 let live = overlays
                     .get(s.session_id.as_str())
@@ -505,6 +538,6 @@ impl UsageTracker {
                 (s, live)
             })
             .collect();
-        query::aggregate_usage(&refs, request, now_ms)
+        query::aggregate_usage_checked(&refs, request, now_ms, faults)
     }
 }

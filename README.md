@@ -1,15 +1,18 @@
 # minicore-host
 
 > - **Purpose**: Human landing page, quickstart, and top-level documentation index for `minicore-host`.
-> - **Baseline**: `0.26.12` · **Updated**: `2026-12-23`
+> - **Baseline**: `0.27.0` · **Updated**: `2026-12-29`
 > - **Update when**: Quickstart commands, core capabilities, or top-level doc links change. Keep detailed config/approval rules in `docs/guide.md`.
 
 Multi-agent, multi-session Host backend workspace for MiniCore (5 crates). The
-workspace implements [SPEC.md](SPEC.md) (design v4.11.22) with strict owner
+workspace implements the [0.27.0 specification](SPEC.md) with strict owner
 boundaries, native durable storage, Session-owned Turn execution,
 OpenAI-compatible providers (Chat Completions and Responses SSE/WSS), scoped
-workspace/diff queries, native `usage.query` telemetry indexing, and the
-owner-bound `agent` delegation tool.
+workspace/diff queries, native `usage.query` telemetry indexing, and
+[cross-Session collaboration](docs/guide.md#cross-session-collaboration).
+Use the `agent` tool to create a Session, send ordinary messages, or delegate
+a single Turn to an existing Session. Track execution and result delivery
+separately with `session.delegations`.
 
 Host owns Sessions directly. Keep a stable Session ID while changing Agent,
 model or workspace independently. [Preview a rebind](docs/guide.md#switching-agents)

@@ -369,7 +369,7 @@ async fn tls_wss_controls_use_same_owners() {
 }
 
 #[tokio::test]
-async fn stdio_reconcile_retirement_update_and_tree_select_require_operation_rights() {
+async fn stdio_reconcile_delegate_update_and_tree_select_require_operation_rights() {
     let (host, _) = fixture();
     let operator = HostClient::in_process(host.clone()).unwrap();
     let source = create(&operator).await;
@@ -387,7 +387,7 @@ async fn stdio_reconcile_retirement_update_and_tree_select_require_operation_rig
             .await
             .unwrap_err(),
         session
-            .retire_team_scope(binding, op_id(), true, options(2000))
+            .delegate(binding, op_id(), "restricted", None, None, options(2000))
             .await
             .unwrap_err(),
         session

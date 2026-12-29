@@ -97,7 +97,48 @@ impl ExternalAgentState {
     }
 }
 
+struct TurnPreparation {
+    config: SessionConfig,
+    revision: ConfigRevision,
+    publication_revision: Option<ConfigRevision>,
+    binding_revision: BindingRevision,
+    task: Option<MessageId>,
+    overridden: bool,
+}
+impl TurnPreparation {
+    fn capture(s: &SessionState, publication_revision: Option<ConfigRevision>) -> Self {
+        let candidate = input::peek_next_turn_candidate(s);
+        let mut config = s.info.config.clone();
+        let selection = candidate.and_then(|d| d.turn_override.as_ref());
+        if let Some(selection) = selection {
+            if let Some(model) = &selection.model {
+                config.model = model.clone();
+            }
+            if let Some(reasoning) = selection.reasoning {
+                config.reasoning = reasoning;
+            }
+        }
+        Self {
+            config,
+            revision: s.info.config_revision,
+            publication_revision,
+            binding_revision: s.binding.binding_revision,
+            task: candidate.map(|d| d.context.task_message_id.clone()),
+            overridden: selection.is_some(),
+        }
+    }
+    fn stale(&self, s: &SessionState, publication_revision: Option<ConfigRevision>) -> bool {
+        self.revision != s.info.config_revision
+            || self.binding_revision != s.binding.binding_revision
+            || self.publication_revision != publication_revision
+            || self.task.as_ref()
+                != input::peek_next_turn_candidate(s).map(|d| &d.context.task_message_id)
+    }
+}
+
 pub(in crate::session) struct ActiveTurn {
+    pub(in crate::session) delegation: Option<crate::DelegationContext>,
+    pub(in crate::session) delegation_accepted_at: Option<Timestamp>,
     pub(in crate::session) binding_revision: BindingRevision,
     pub(in crate::session) remote_generation: u64,
     pub(in crate::session) external_turn: external_agent::ExternalTurnState,
@@ -321,8 +362,15 @@ impl SessionController {
         Ok(())
     }
 
+    fn publication_revision(&self) -> Option<ConfigRevision> {
+        self.access
+            .configuration
+            .upgrade()
+            .map(|owner| owner.snapshot().revision)
+    }
     pub(in crate::session) async fn drive(self: Arc<Self>) {
         loop {
+            let publication_revision = self.publication_revision();
             let prep = {
                 let mut s = self.lock();
                 if !self.schedulable(&s)
@@ -337,7 +385,7 @@ impl SessionController {
                     let closed = self.closed_record(&s, prev);
                     drop(s);
                     diagnostic::emit(closed);
-                    self.handoff_delegation_owned();
+                    self.notify_idle_owned();
                     return;
                 }
                 s.transcript.cold_cache = None;
@@ -347,7 +395,7 @@ impl SessionController {
                 {
                     s.external.next_remote_generation += 1;
                 }
-                let cand = (s.info.config.clone(), s.info.config_revision);
+                let cand = TurnPreparation::capture(&s, publication_revision);
                 self.publish(&mut s);
                 cand
             };
@@ -381,40 +429,62 @@ impl SessionController {
                 let (snapshot, lease) = match owner.acquire_generation() {
                     Ok(pair) => pair,
                     Err(fault) => {
-                        if self.handle_resource_refusal(prep.1, fault) {
+                        if self.handle_resource_refusal(&prep, fault) {
                             continue;
                         }
                         return;
                     }
                 };
-                binding.hooks = snapshot.hooks.bind(binding.source(), &prep.0);
-                binding.observers = snapshot.observers.clone();
-                binding.generation_lease = Some(lease);
-                binding.snapshot = Some(snapshot);
-            }
-            let resources = match AssertUnwindSafe(self.prepare_resources(&prep.0, binding.clone()))
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|_| {
-                    Err(err(
-                        FaultKind::SessionInternalUnexpected,
-                        "resource preparation panicked; accepted inputs remain queued",
-                    ))
-                }) {
-                Ok(r) => r,
-                Err(fault) => {
-                    if self.handle_resource_refusal(prep.1, fault) {
+                if prep.overridden
+                    && prep.config.web_search.is_some()
+                    && snapshot
+                        .config
+                        .models
+                        .iter()
+                        .find(|m| m.model == prep.config.model)
+                        .is_some_and(|m| !snapshot.config.model_supports_web_search(m))
+                {
+                    let fault = err(
+                        FaultKind::SessionConfigInvalid,
+                        "Selected model does not support this Session's web_search setting",
+                    );
+                    if self.handle_resource_refusal(&prep, fault) {
                         continue;
                     }
                     return;
                 }
-            };
-            let context_binding =
-                crate::context::BoundContextConfiguration::new(&prep.0, resources.descriptor());
-            let (batch, records, context) = {
+                binding.hooks = snapshot.hooks.bind(binding.source(), &prep.config);
+                binding.observers = snapshot.observers.clone();
+                binding.generation_lease = Some(lease);
+                binding.snapshot = Some(snapshot);
+            }
+            let resources =
+                match AssertUnwindSafe(self.prepare_resources(&prep.config, binding.clone()))
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(err(
+                            FaultKind::SessionInternalUnexpected,
+                            "resource preparation panicked; accepted inputs remain queued",
+                        ))
+                    }) {
+                    Ok(r) => r,
+                    Err(fault) => {
+                        if self.handle_resource_refusal(&prep, fault) {
+                            continue;
+                        }
+                        return;
+                    }
+                };
+            let context_binding = crate::context::BoundContextConfiguration::new(
+                &prep.config,
+                resources.descriptor(),
+            );
+            let current_publication = self.publication_revision();
+            let (batch, records, context, running) = {
                 let mut s = self.lock();
                 s.runner.preparing = false;
-                if !self.schedulable(&s) || s.info.config_revision != prep.1 {
+                if prep.stale(&s, current_publication) || !self.schedulable(&s) {
                     self.publish(&mut s);
                     continue;
                 }
@@ -435,7 +505,10 @@ impl SessionController {
                     matches!(i.source, MessageSource::User {})
                         && i.message.mode == MessageMode::FollowUp
                 });
+                let task = batch.first().filter(|i| i.delegation.is_some());
                 s.runner.active = Some(ActiveTurn {
+                    delegation: task.and_then(|i| i.delegation.as_ref().map(|d| d.context.clone())),
+                    delegation_accepted_at: task.map(|i| i.received_at),
                     binding_revision: s.binding.binding_revision,
                     remote_generation: binding.remote_generation,
                     external_turn: Default::default(),
@@ -467,8 +540,8 @@ impl SessionController {
                         session_id: self.id.clone(),
                         load_id,
                         state: TurnState::Starting,
-                        config_revision: prep.1,
-                        config: prep.0.clone(),
+                        config_revision: prep.revision,
+                        config: prep.config.clone(),
                         outcome: None,
                         requests: 0,
                         tool_rounds: 0,
@@ -492,8 +565,15 @@ impl SessionController {
                         s.controller_revision,
                     )],
                     diagnostic::turn_context(&tid),
+                    active.delegation_accepted_at,
                 )
             };
+            if let (Some(task), Some(at), Ok(host)) =
+                (&prep.task, running, self.access.host_owned())
+            {
+                host.collaboration
+                    .mark_running(task, &binding.source().session, &turn_id, at);
+            }
             diagnostic::emit(records);
             self.run_turn(turn_id, batch, resources, binding)
                 .instrument(context.span())
@@ -524,13 +604,30 @@ impl SessionController {
         record.emit();
         diagnostic::emit(sched);
         diagnostic::emit(closed);
-        self.handoff_delegation_owned();
+        self.notify_idle_owned();
     }
 
-    fn handle_resource_refusal(&self, expected_rev: u64, fault: Fault) -> bool {
+    fn handle_resource_refusal(&self, prep: &TurnPreparation, fault: Fault) -> bool {
+        let current_publication = self.publication_revision();
         let mut s = self.lock();
-        if s.info.config_revision != expected_rev {
+        if prep.stale(&s, current_publication) || !self.schedulable(&s) {
             s.runner.preparing = false;
+            self.publish(&mut s);
+            return true;
+        }
+        if prep.overridden
+            && matches!(
+                fault.kind(),
+                Some(FaultKind::SessionConfigInvalid | FaultKind::SessionResourceMissing)
+            )
+            && let Some(task) = &prep.task
+        {
+            let entry = input::take_task(&mut s, task).expect("validated candidate");
+            let dropped = input::clear_entries(&mut s, [entry], fault).dropped;
+            s.runner.preparing = false;
+            self.publish(&mut s);
+            drop(s);
+            self.settle_dropped_owned(dropped);
             return true;
         }
         let schedule = diagnostics::Schedule::capture(&s);

@@ -228,7 +228,25 @@ operations! {
     PreviewRebind, SessionRebindPreview, SessionRebindPreviewRequest => SessionRebindPreview, session, host(session_rebind_preview), |h, c, p| { h.session_rebind_preview(&c, p).await };
     RebindSession, SessionRebind, SessionRebindRequest => SessionRebindReceipt, session_op, host(session_rebind), |h, c, p| { h.session_rebind(&c, p).await };
     ReconcileSession, SessionReconcile, SessionReconcileRequest => SessionReconcileReceipt, { Correlation::session(&p.target).operation(&p.operation_id).target_operation(&p.reconcile_operation_id) }, host(session_reconcile), |h, c, p| { h.session_reconcile(&c, p).await };
-    RetireTeamScope, TeamRetireScope, TeamRetireScopeRequest => TeamRetireScopeReceipt, session_op, host(team_retire_scope), |h, c, p| { h.team_retire_scope(&c, p).await };
+    DelegateSession, SessionDelegate, SessionDelegateRequest => SessionDelegateReceipt, {
+        let correlation = Correlation::session(&p.target).operation(&p.operation_id);
+        match &p.message_id {
+            Some(id) => correlation.message(id, None),
+            None => correlation,
+        }
+    },
+        /// Delegate one Turn to an existing Session, optionally specifying its task message ID.
+        host(session_delegate), |h, c, p| { h.session_delegate(&c, p) };
+    ListDelegations, SessionDelegations, SessionDelegationsRequest => SessionDelegationsResult, {
+        let correlation = p.target.as_ref().map(Correlation::session).unwrap_or_default();
+        match (&p.task_message_id, &p.operation_id) {
+            (Some(id), _) => correlation.message(id, None),
+            (_, Some(id)) => correlation.operation(id),
+            _ => correlation,
+        }
+    },
+        /// List a Session's delegations or look up one task by message or operation ID.
+        host(session_delegations), |h, c, p| { h.session_delegations(&c, p) };
     ListInputs, InputList, SessionTargetRequest => InputList, session, session_get(inputs), |h, c, p| { h.input_list(&c, &p.target) };
     RemoveInput, InputRemove, InputRemoveRequest => InputRemoveReceipt, { Correlation::session(&p.target).operation(&p.operation_id).message(&p.message_id, None) }, manual, |h, c, p| { h.input_remove(&c, p) };
     SessionState, SessionState, SessionTargetRequest => SessionSnapshot, session, session_get(state), |h, c, p| { h.session_state(&c, &p.target) };

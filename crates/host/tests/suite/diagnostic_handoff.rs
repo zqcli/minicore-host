@@ -1,9 +1,9 @@
-//! Real single-track `agent` tool delegation, `<delegation-result>` handoff, and root-close cleanup.
+//! Real `agent` tool delegation and handoff, including a caller that closes first.
 use crate::diagnostic_support::*;
 use minicore_host::HostClient;
 use minicore_host_core::{
     BoundResources, HistoryItemData, Host, PreparedTurnBinding, ResourceFuture, ResourceResolver,
-    team::{AgentTool, TeamManager},
+    collaboration::AgentTool,
 };
 use minicore_host_protocol::*;
 use minicore_host_provider::{OpenAiChatConfig, OpenAiChatModel, SecretApiKey};
@@ -25,7 +25,6 @@ use tokio::sync::Semaphore;
 struct Resources {
     parent: Arc<dyn Model>,
     child: Arc<dyn Model>,
-    team: Arc<TeamManager>,
 }
 impl ResourceResolver for Resources {
     fn validate(&self, config: &SessionConfig) -> Result<(), Fault> {
@@ -48,7 +47,10 @@ impl ResourceResolver for Resources {
             let parent = config.model.as_str() == "diagnostic/parent";
             let mut tools = ToolSet::builder();
             if parent && config.tools.iter().any(|t| t.name == "agent") {
-                tools.register(AgentTool::new(binding.capability(), Arc::clone(&self.team)));
+                tools.register(AgentTool::new(
+                    binding.capability(),
+                    binding.collaboration()?,
+                ));
             }
             Ok(BoundResources {
                 replay_origin: None,
@@ -91,7 +93,7 @@ fn model(id: &str, endpoint: &str) -> Arc<dyn Model> {
 fn delegate_reply() -> Reply {
     let args = json!({
         "action": "create",
-        "member": "worker",
+        "alias": "worker",
         "model": "diagnostic/child",
         "text": "PRIVATE_CHILD_TASK"
     })
@@ -112,11 +114,11 @@ struct CaseResult {
     parent: SessionRef,
     child: SessionRef,
     origin_turn_id: TurnId,
+    task_message_id: MessageId,
     close_root: bool,
 }
 
 async fn run_handoff_case(close_root: bool) -> CaseResult {
-    let team = TeamManager::new();
     let child_gate = Arc::new(Semaphore::new(0));
     let child_http = Http::start(vec![Reply {
         gate: Some(child_gate.clone()),
@@ -131,7 +133,6 @@ async fn run_handoff_case(close_root: bool) -> CaseResult {
     let host = Host::memory(Arc::new(Resources {
         parent: model("diagnostic/parent", &parent_http.endpoint),
         child: model("diagnostic/child", &child_http.endpoint),
-        team,
     }))
     .unwrap();
     let client = HostClient::in_process(host.clone()).unwrap();
@@ -162,7 +163,8 @@ async fn run_handoff_case(close_root: bool) -> CaseResult {
     }
     assert_eq!(associations.len(), 1);
     let assoc = &associations[0];
-    assert_eq!(assoc.root.as_ref(), Some(&parent));
+    assert!(assoc.root.is_none());
+    assert!(assoc.terminal.is_none());
     assert_eq!(assoc.parent, parent);
     assert_eq!(assoc.origin.turn_id, turn1);
     assert_eq!(
@@ -208,8 +210,23 @@ async fn run_handoff_case(close_root: bool) -> CaseResult {
         })
         .await
         .unwrap();
+        // Closing the caller cannot cancel an accepted Turn in another Session.
+        let child_client = client.session(&child);
+        let state = child_client.state(options()).await.unwrap();
+        assert!(state.data.active_turn_id.is_some());
+        child_gate.add_permits(1);
+        let completed = child_client.wait_idle(options()).await.unwrap();
+        assert_eq!(completed.data.last_outcome, Some(TurnOutcome::Completed));
+        let tasks = child_client.delegations(options()).await.unwrap();
+        assert_eq!(tasks.incoming.len(), 1);
+        let task = &tasks.incoming[0];
+        assert_eq!(task.task_message_id, assoc.task_message_id);
+        assert_eq!(task.execution.outcome(), Some(TurnOutcome::Completed));
+        assert!(
+            matches!(&task.delivery, DelegationDeliveryStatus::Failed { fault } if fault.diagnostic_id().is_some())
+        );
         stop(&host).await;
-        child_http.abort().await;
+        assert_eq!(child_http.finish().await.len(), 1);
         assert_eq!(parent_http.finish().await.len(), 2);
     } else {
         child_gate.add_permits(1);
@@ -237,10 +254,23 @@ async fn run_handoff_case(close_root: bool) -> CaseResult {
                 _ => None,
             })
             .expect("parent must receive <delegation-result> handoff");
-        assert!(handoff_user.0.contains("member=\"worker\""));
+        assert!(handoff_user.0.contains("label=\"worker\""));
+        assert!(
+            handoff_user
+                .0
+                .contains(&format!("session_id=\"{}\"", child.session_id))
+        );
         assert_eq!(handoff_user.1.len(), 1);
         assert_eq!(handoff_user.1[0].outcome, Some(TurnOutcome::Completed));
         assert_eq!(handoff_user.1[0].child, child);
+        assert_eq!(handoff_user.1[0].task_message_id, assoc.task_message_id);
+        assert!(matches!(
+            handoff_user.1[0].terminal,
+            Some(DelegationTerminal::Executed {
+                outcome: TurnOutcome::Completed,
+                ..
+            })
+        ));
 
         parent_client
             .close(
@@ -259,12 +289,13 @@ async fn run_handoff_case(close_root: bool) -> CaseResult {
         parent,
         child,
         origin_turn_id: turn1,
+        task_message_id: assoc.task_message_id.clone(),
         close_root,
     }
 }
 
 #[test]
-fn handoff_records_actual_child_completion_and_scope_close_without_body() {
+fn handoff_records_execution_and_delivery_independently_without_body() {
     let _lock = blocking_lock();
     let directory = tempfile::tempdir().unwrap();
     let log = directory.path().join("diagnostic.jsonl");
@@ -324,10 +355,7 @@ fn handoff_records_actual_child_completion_and_scope_close_without_body() {
             s["attributes"]["delegated_by_agent"],
             case.parent.agent_id.as_str()
         );
-        assert_eq!(
-            s["attributes"]["delegation_root"],
-            case.parent.session_id.as_str()
-        );
+        assert_eq!(s["message_id"], case.task_message_id.as_str());
         assert_eq!(
             s["attributes"]["origin_turn_id"],
             case.origin_turn_id.as_str()
@@ -337,31 +365,40 @@ fn handoff_records_actual_child_completion_and_scope_close_without_body() {
             "original-delegation-call"
         );
         assert_eq!(s["attributes"]["depth"], 1);
-        assert_eq!(s["attributes"]["temporary"], true);
         assert_eq!(s["attributes"]["allow_delegation"], false);
-        assert_eq!(s["attributes"]["active_members"], 1);
+        assert_eq!(s["attributes"]["active_delegations"], 1);
 
         let settled: Vec<_> = rows
             .iter()
             .filter(|row| {
-                row["event"] == "delegation.settled"
-                    && row["session_id"] == case.child.session_id.as_str()
+                matches!(
+                    row["event"].as_str(),
+                    Some("delegation.settled" | "delegation.settle_failed")
+                ) && row["session_id"] == case.child.session_id.as_str()
             })
             .collect();
         assert_eq!(settled.len(), 1);
         let d = settled[0];
         assert_eq!(d["component"], "agent.delegation");
-        assert_eq!(d["level"], "INFO");
+        if case.close_root {
+            assert_eq!(d["event"], "delegation.settle_failed");
+            assert_eq!(d["level"], "ERROR");
+        } else {
+            assert_eq!(d["event"], "delegation.settled");
+            assert_eq!(d["level"], "INFO");
+        }
         assert_eq!(d["attributes"]["delegation_name"], "worker");
         assert_eq!(d["attributes"]["delivered"], !case.close_root);
-        assert_eq!(d["attributes"]["scope_closed"], case.close_root);
+        assert_eq!(d["message_id"], case.task_message_id.as_str());
+        assert_eq!(d["attributes"]["outcome"], "completed");
         assert_eq!(
-            d["attributes"]["outcome"],
-            if case.close_root {
-                "cancelled"
-            } else {
-                "completed"
-            }
+            rows.iter()
+                .filter(|row| row["event"] == "message.send_error"
+                    && row["attributes"]["phase"] == "delegation_notify"
+                    && row["attributes"]["task_message_id"] == case.task_message_id.as_str()
+                    && row["attributes"]["target_session_id"] == case.parent.session_id.as_str())
+                .count(),
+            usize::from(case.close_root)
         );
         assert!(d["attributes"]["duration_ms"].is_u64());
         assert_eq!(
@@ -369,7 +406,7 @@ fn handoff_records_actual_child_completion_and_scope_close_without_body() {
                 .filter(|row| row["level"] == "ERROR"
                     && row["session_id"] == case.child.session_id.as_str())
                 .count(),
-            0
+            usize::from(case.close_root)
         );
     }
     for private in [

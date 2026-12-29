@@ -1,6 +1,7 @@
 use super::fork::SessionForkSeed;
 use super::*;
 use crate::runtime_resources::external_agent_config::{ConfigValidation, normalize_session};
+use crate::{CreateAliasReservation, InitialDelegation};
 use futures_util::FutureExt;
 use minicore_host_runtime::diagnostics::Context;
 use std::panic::AssertUnwindSafe;
@@ -19,6 +20,9 @@ struct PreparedSession {
     validation: ConfigValidation,
     initial: bool,
     session_origin: SessionOrigin,
+    created_by_session_id: Option<SessionId>,
+    initial_delegation: Option<InitialDelegation>,
+    alias_reservation: Option<CreateAliasReservation>,
     cfg_creation: bool,
     id: SessionId,
     mode: StorageMode,
@@ -53,6 +57,20 @@ impl AgentOwner {
         c: &CallerContext,
         req: SessionCreate,
     ) -> Result<SessionCreateReceipt, Fault> {
+        self.create_session_with_delegation(c, req, None, None)
+            .await
+    }
+    pub(crate) async fn create_session_with_delegation(
+        self: &Arc<Self>,
+        c: &CallerContext,
+        req: SessionCreate,
+        delegation: Option<InitialDelegation>,
+        alias_reservation: Option<CreateAliasReservation>,
+    ) -> Result<SessionCreateReceipt, Fault> {
+        let creator = match c.source() {
+            MessageSource::Agent { source, .. } => Some(source.session_id),
+            _ => None,
+        };
         let opts = SessionOptions {
             mode: req.mode,
             overrides: req.overrides,
@@ -65,6 +83,9 @@ impl AgentOwner {
             CreationOrigin::SessionRequest,
             c.session_origin(),
             None,
+            creator,
+            delegation,
+            alias_reservation,
         )
         .await
     }
@@ -88,6 +109,9 @@ impl AgentOwner {
             origin,
             session_origin,
             None,
+            None,
+            None,
+            None,
         )
         .await
     }
@@ -101,8 +125,13 @@ impl AgentOwner {
         origin: CreationOrigin,
         session_origin: SessionOrigin,
         fork: Option<SessionForkSeed>,
+        created_by_session_id: Option<SessionId>,
+        mut initial_delegation: Option<InitialDelegation>,
+        mut alias_reservation: Option<CreateAliasReservation>,
     ) -> Result<SessionCreateReceipt, Fault> {
-        let m = msg.as_ref();
+        let m = msg
+            .as_ref()
+            .or_else(|| initial_delegation.as_ref().map(|d| &d.input));
         let ctx = Context {
             operation_id: Some(op.clone()),
             message_id: m.map(|i| i.message_id.clone()),
@@ -149,6 +178,9 @@ impl AgentOwner {
                     cfg_creation,
                     session_origin,
                     fork,
+                    created_by_session_id,
+                    &mut initial_delegation,
+                    &mut alias_reservation,
                     &source,
                     ctx.clone(),
                     &mut span,
@@ -185,6 +217,9 @@ impl AgentOwner {
         cfg_creation: bool,
         session_origin: SessionOrigin,
         fork: Option<SessionForkSeed>,
+        created_by_session_id: Option<SessionId>,
+        initial_delegation: &mut Option<InitialDelegation>,
+        alias_reservation: &mut Option<CreateAliasReservation>,
         source: &AgentSource,
         ctx: Context,
         span: &mut Option<tracing::Span>,
@@ -250,7 +285,17 @@ impl AgentOwner {
                 },
             ),
         };
+        // Admission can fail under the connection gate. Keep the reservation
+        // in the caller until all fallible checks have completed so its Drop
+        // never re-enters the collaboration registry under the gate.
+        let message_id = msg
+            .as_ref()
+            .or_else(|| initial_delegation.as_ref().map(|d| &d.input))
+            .map(|m| m.message_id.clone());
         let prep = PreparedSession {
+            created_by_session_id,
+            initial_delegation: initial_delegation.take(),
+            alias_reservation: alias_reservation.take(),
             validation,
             initial,
             session_origin,
@@ -266,7 +311,7 @@ impl AgentOwner {
         };
         let steps = SessionCreateSteps {
             session: CreateStep::Running {},
-            message: msg.as_ref().map(|_| CreateStep::Pending {}),
+            message: message_id.as_ref().map(|_| CreateStep::Pending {}),
         };
         let initial = SessionCreateReceipt {
             host_id: self.host_id.clone(),
@@ -274,7 +319,7 @@ impl AgentOwner {
             operation_id: op,
             agent_id: self.id.clone(),
             session_id: None,
-            message_id: msg.as_ref().map(|v| v.message_id.clone()),
+            message_id,
             result: SessionCreateResult::without_delivery(steps),
         };
         s.creating += 1;
@@ -426,6 +471,18 @@ impl AgentOwner {
                 prep.config,
                 prep.prompt_inheritance,
                 prep.session_origin,
+                prep.created_by_session_id.clone(),
+                prep.initial_delegation
+                    .as_ref()
+                    .and_then(|d| d.input.text.trim().lines().next())
+                    .map(|first| {
+                        first
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(60)
+                            .collect::<String>()
+                    })
+                    .filter(|title| !title.trim().is_empty()),
                 prep.fork,
             )
             .await
@@ -440,7 +497,24 @@ impl AgentOwner {
         if !self.access.execution_allowed_owned() {
             session.begin_host_shutdown_owned(true);
         }
-        session.set_initial_delivery_pending(msg.is_some());
+        let managed = mode == StorageMode::Memory && prep.created_by_session_id.is_some();
+        let has_initial = msg.is_some() || prep.initial_delegation.is_some();
+        session.set_initial_delivery_pending(has_initial);
+        let initial = prep.initial_delegation.map(|d| {
+            let result = session.enqueue_delegation_owned(
+                BindingExpectation::Current {},
+                d.input,
+                d.source,
+                d.delegation,
+                true,
+            );
+            (d.reservation, result)
+        });
+        if mode == StorageMode::Memory
+            && let Some((_, Err(fault))) = &initial
+        {
+            return Err(("resources", fault.clone()));
+        }
         let strategy = {
             let mut s = self.lock_state();
             host.register_session(Arc::clone(&session));
@@ -466,9 +540,21 @@ impl AgentOwner {
         )
         .emit();
         session.publish_created(reason);
-        if let Some(m) = msg {
-            let delivered = session.send_owned(m);
+        if let Some(alias) = prep.alias_reservation {
+            alias.confirm(session.id.clone());
+        }
+        let delivered = if let Some((reservation, result)) = initial {
+            Some(result.map(|(accepted, at, record)| {
+                record.emit();
+                host.confirm_delegation(reservation, accepted.receiver(), at);
+                accepted
+            }))
+        } else {
+            msg.map(|m| session.send_owned(m))
+        };
+        if let Some(delivered) = delivered {
             session.set_initial_delivery_pending(false);
+            session.wake_owned();
             let mut s = self.lock_state();
             let r = s.creations.get_mut(work_id).expect("registered creation");
             r.result = match delivered {
@@ -485,6 +571,10 @@ impl AgentOwner {
                     message: Some(CreateStep::Failed { error }),
                 }),
             };
+        }
+        if managed {
+            host.collaboration
+                .register_memory_managed(session.id.clone());
         }
         self.changed.notify_waiters();
         Ok(())

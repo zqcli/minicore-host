@@ -94,54 +94,8 @@ impl Host {
         let t = r.target.clone();
         self.session(c, &t)?.update_control(c, r).await
     }
-    pub fn session_pause(&self, c: &CallerContext, r: CReq) -> Result<CRcpt, Fault> {
-        let t = r.target.clone();
-        let res = self
-            .session(c, &t)?
-            .control(c, r, SessionControlAction::Pause)?;
-        self.cascade_parent_pause(&t, true);
-        Ok(res)
-    }
-    pub fn session_resume(&self, c: &CallerContext, r: CReq) -> Result<CRcpt, Fault> {
-        let t = r.target.clone();
-        let res = self
-            .session(c, &t)?
-            .control(c, r, SessionControlAction::Resume)?;
-        if !res.result.pause_reasons.contains(&PauseReason::Explicit) {
-            self.cascade_parent_pause(&t, false);
-        }
-        Ok(res)
-    }
-    fn cascade_parent_pause(&self, ancestor: &SessionTarget, paused: bool) {
-        let map: std::collections::HashMap<_, _> = self
-            .all_sessions()
-            .into_iter()
-            .map(|s| {
-                let l = s.delegation_pause_link();
-                (l.0, (s, l.1, l.2))
-            })
-            .collect();
-        for (sref, (ctrl, parent, _)) in &map {
-            if sref.session_id == ancestor.session_id {
-                continue;
-            }
-            let (mut cur, mut blocked, mut steps) = (parent.as_ref(), false, 0usize);
-            while let Some(c) = cur {
-                if c.session_id == ancestor.session_id {
-                    if paused || !blocked {
-                        ctrl.set_parent_paused(paused);
-                    }
-                    break;
-                }
-                steps += 1;
-                let Some((_, np, ne)) = (steps <= map.len()).then(|| map.get(c)).flatten() else {
-                    break;
-                };
-                blocked |= *ne;
-                cur = np.as_ref();
-            }
-        }
-    }
+    fwd!(act session_pause, Pause);
+    fwd!(act session_resume, Resume);
     pub fn session_close(
         &self,
         c: &CallerContext,

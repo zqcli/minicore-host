@@ -85,8 +85,8 @@ fault_registry! {
     SessionLifecycleClosed = 3101, "SESSION_LIFECYCLE_CLOSED", [Session, SessionLifecycle], None, false;
     SessionLifecycleClosing = 3102, "SESSION_LIFECYCLE_CLOSING", [Session, SessionLifecycle], None, false;
     SessionBusy = 3103, "SESSION_BUSY", [Session], None, false;
+    // Active incoming or outgoing delegations or pending handoffs block this operation.
     SessionDelegationActive = 3104, "SESSION_DELEGATION_ACTIVE", [Session, SessionLifecycle], None, false;
-    SessionTeamScopeActive = 3105, "SESSION_TEAM_SCOPE_ACTIVE", [Session, SessionLifecycle], None, false;
     SessionReconcileRequired = 3106, "SESSION_RECONCILE_REQUIRED", [Session, SessionLifecycle], None, false;
     SessionTurnNotFound = 3201, "SESSION_TURN_NOT_FOUND", [Session, SessionLookup], None, false;
     SessionInputNotFound = 3202, "SESSION_INPUT_NOT_FOUND", [Session, SessionInput], None, false;

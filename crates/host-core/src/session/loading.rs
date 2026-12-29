@@ -123,7 +123,7 @@ impl SessionController {
             owner.push_usage_labels(labels);
             owner.catch_up_loaded_usage();
             diagnostic::emit(records);
-            owner.handoff_delegation_owned();
+            owner.notify_idle_owned();
             owner.wake();
         }));
         self.publish(state);
@@ -230,7 +230,7 @@ impl SessionController {
                         owner.checkpoint_tree().await;
                     }
                     diagnostic::emit(records);
-                    owner.handoff_delegation_owned();
+                    owner.notify_idle_owned();
                     owner.wake();
                 }
                 .with_current_subscriber(),
@@ -248,7 +248,6 @@ impl SessionController {
             && state.lifecycle.block_reason.is_none()
         {
             state.lifecycle.paused = false;
-            state.lifecycle.parent_paused = false;
             state.lifecycle.unloaded_with_input = false;
         }
     }
@@ -269,11 +268,6 @@ impl SessionController {
         let (receipt, record) = self.access.accept(caller, || {
             let mut state = self.lock();
             Self::check_binding(&state, request.binding)?;
-            // Resume can clear a block or claim a load/flush worker. Fence it
-            // before any mutation, with the lock held through the claim.
-            if may_prepare {
-                Self::check_team_admission(&state)?;
-            }
             let previous = diagnostics::Schedule::capture(&state);
             match kind {
                 SessionControlAction::Pause => {
@@ -339,7 +333,6 @@ impl SessionController {
                             return Err(f.clone());
                         }
                         state.lifecycle.paused = false;
-                        state.lifecycle.parent_paused = false;
                         state.lifecycle.unloaded_with_input = false;
                         self.publish(&mut state);
                     }

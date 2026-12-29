@@ -105,6 +105,9 @@ pub use rebind::*;
 mod message;
 pub use message::*;
 
+mod delegation;
+pub use delegation::*;
+
 mod reload;
 pub use reload::*;
 

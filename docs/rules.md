@@ -1,7 +1,7 @@
 # Engineering Rules
 
 > - **Purpose**: Single authoritative source of engineering, architecture, protocol, error-handling, verification, and Git rules for `minicore-host`.
-> - **Baseline**: `0.26.13` · **Updated**: `2026-12-25`
+> - **Baseline**: `0.27.0` · **Updated**: `2026-12-29`
 > - **Update when**: Any engineering principle, protocol boundary rule, error-design rule, verification gate, or cross-repo collaboration discipline changes. Keep normative backend semantics in [SPEC.md](../SPEC.md) and build/CI/release procedures in [docs/development.md](development.md).
 
 Read this document before non-trivial implementation work. [AGENTS.md](../AGENTS.md) stays a concise navigation map with top-level red lines; this document consolidates the rules that previously lived across multiple files.
@@ -36,7 +36,7 @@ Read this document before non-trivial implementation work. [AGENTS.md](../AGENTS
    Replacing SHA-256 with another digest, text ranges or full-value comparison does not simplify a design that never needed a second consistency proof. Remove the obsolete fields, accumulation, reconstruction, comparisons, dedicated helpers, errors and implementation-only tests together. Preserve tests of actual wire output, persistence, permissions and lifecycle behavior. Report compatibility changes and resource trade-offs; fewer source lines alone do not establish a better design.
 
 10. **Contain failure and control at the actual owner boundary.**
-    A fault in one persisted object blocks that object's use, not every sibling. Reject the whole owner only when its shared storage, authorization or another required shared invariant cannot be established. Report the precise safe failure location; do not hide unknown ownership, invent success, or permit destructive decisions based on incomplete discovery. A team-control operation retires the resources it owns, not the initiating Session; actual Session close belongs to the Session lifecycle API.
+    A fault in one persisted object blocks that object's use, not every sibling. Reject the whole owner only when its shared storage, authorization or another required shared invariant cannot be established. Report the precise safe failure location; do not hide unknown ownership, invent success, or permit destructive decisions based on incomplete discovery. For cross-Session `agent` controls, cancel only the caller's own active delegation, never an unrelated Turn. Close only memory Sessions or persistent Sessions created by the caller. Pause and resume affect only the addressed Session.
 
 ### Case study: Responses replay
 
@@ -65,13 +65,13 @@ audit, including checks whose real consumers justify keeping them.
 2. **Coarse action-oriented error codes and lossless upstream passthrough.**
    Classify errors by ownership boundary and caller action rather than inventing fine-grained codes or manual translations for every upstream network/API failure mode. Carry upstream failures under stable categories with credential-redacted original messages and structured metadata (`http_status`, `provider_type`, `provider_code`, `request_id`). Every observable fault must carry a `diagnostic_id` and be emitted to structured logs. Any change to `FaultKind`, `FaultDetails`, or `CallError` in `crates/host-protocol/src/fault.rs` must update [docs/error-codes.md](error-codes.md) in the same change (enforced by `crates/host-protocol/tests/suite/unknown_faults.rs`).
 3. **Direct ownership, lock discipline, and crate boundaries.**
-   Host directly owns both Agents and SessionControllers; each Session has a versioned Agent binding. Never hold owner state locks across I/O or child calls. Accepted work must outlive a caller's wait. Keep `host-runtime` free of Host owner dependencies. Never emit fake success or perform implicit retries outside the Runtime retry boundary. Keep `.rs` modules cohesive and decomposed by responsibility (`<= 600` pure-production LOC per `.rs` file).
+   Host directly owns Agents, SessionControllers and the cross-Session `CollaborationRegistry`; each Session has a versioned Agent binding. Never hold owner state locks across I/O or child calls. Accepted work must outlive a caller's wait. Keep `host-runtime` free of Host owner dependencies. Never emit fake success or perform implicit retries outside the Runtime retry boundary. Keep `.rs` modules cohesive and decomposed by responsibility (`<= 600` pure-production LOC per `.rs` file).
 4. **Zero credential leakage.**
    Never place real credentials or secrets in source code, logs, RPC responses, diagnostics, fixtures, tests, or examples (use `"$ENV_VAR"` in examples). Strip known credential environment variables from child processes (built-in `bash`, process extensions, external agents) and block their reintroduction via explicit `env` overrides.
 5. **Prompt layering by purpose: static configuration prefix vs append-only runtime tail.**
    - Keep Host instructions, independently optional Role and Agent instructions, the working directory, and applicable Session identity and catalogs in the native prefix. Never auto-read root `AGENTS.md`; Agents read rules for the actual project and task. AGY passes the directory separately via ACP.
    - After an applied `host.reload` or restart, new Sessions use current prompts. Preserve bound prefixes across reload; refresh Host instructions, inherited instructions and catalogs only after successful manual or automatic compaction. Preserve explicit Session overrides for Role and `instructions` independently across restart and compaction.
-   - Append live team state and lifecycle events without rewriting history. Keep `agent` actions and arguments in [team/schema.rs](../crates/host-core/src/team/schema.rs).
+   - Project per-Turn delegation facts through `Input context` for native and ACP drivers. Append `<delegations>` and lifecycle events without rewriting history or the static `<session_context>`. Keep `agent` actions and arguments in [collaboration/tool/schema.rs](../crates/host-core/src/collaboration/tool/schema.rs).
 
 ## 3. Verification, Git, and documentation discipline
 

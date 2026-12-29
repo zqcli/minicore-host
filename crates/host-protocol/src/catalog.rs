@@ -70,7 +70,8 @@ methods! {
     SessionRebindPreview, "session.rebind.preview", Query, Read;
     SessionRebind, "session.rebind", Command, Operate;
     SessionReconcile, "session.reconcile", Command, Operate;
-    TeamRetireScope, "team.retire_scope", Command, Operate;
+    SessionDelegate, "session.delegate", CommandWithDelivery, Operate;
+    SessionDelegations, "session.delegations", Query, Read;
     SessionState, "session.state", Query, Read;
     SessionLoad, "session.load", Command, Operate;
     SessionUnload, "session.unload", Command, Operate;

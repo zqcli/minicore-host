@@ -28,7 +28,6 @@ fn history(items: Vec<HistoryItem>) -> RequestHistory {
         usage_from: 0,
         preserve_from: 0,
         active_turn_start: None,
-        delegated_by: None,
         previous_coverage: 0,
     }
 }

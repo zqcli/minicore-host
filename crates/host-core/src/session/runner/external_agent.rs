@@ -406,29 +406,12 @@ impl ExternalAgentTurnSink for SessionExternalAgentSink {
 pub(super) fn format_external_agent_input_batch(batch: &[QueuedInput]) -> String {
     batch
         .iter()
-        .filter_map(|entry| {
-            let text = entry.message.text.trim();
-            if text.is_empty() {
-                return None;
+        .map(|entry| match &entry.source {
+            MessageSource::User {} if entry.delegation.is_none() => entry.message.text.clone(),
+            MessageSource::Automation { automation_id } => {
+                format!("[automation:{automation_id}]\n{}", entry.message.text)
             }
-            Some(match &entry.source {
-                MessageSource::User {} => text.to_owned(),
-                MessageSource::Automation { automation_id } => {
-                    format!("[automation:{automation_id}]\n{text}")
-                }
-                MessageSource::Agent {
-                    source,
-                    member,
-                    agent_name,
-                    ..
-                } => {
-                    let label = member
-                        .as_deref()
-                        .or(agent_name.as_deref())
-                        .unwrap_or_else(|| source.agent_id.as_str());
-                    format!("[Message from agent `{label}`]:\n{text}")
-                }
-            })
+            _ => transcript::provenance::project_queued(entry),
         })
         .collect::<Vec<_>>()
         .join("\n\n")

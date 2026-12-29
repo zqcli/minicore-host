@@ -1,4 +1,4 @@
-//! Session binding previews, optimistic changes, reconciliation and scope retirement.
+//! Session binding previews, optimistic changes and reconciliation.
 use crate::*;
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +50,22 @@ pub struct RebindApprovalDiff {
     pub to: ApprovalMode,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RebindBlockerKind {
+    ActiveTurn,
+    Preparing,
+    Compacting,
+    PendingInputs,
+    PendingInteractions,
+    DelegationActive,
+    ReconcileRequired,
+    Closing,
+    Blocked,
+    MetadataSaving,
+    Other,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionRebindPreview {
@@ -77,6 +93,8 @@ pub struct SessionRebindPreview {
     pub tools_diff: RebindToolsDiff,
     pub approval_diff: Option<RebindApprovalDiff>,
     pub cross_backend_disclosure: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocking_kinds: Vec<RebindBlockerKind>,
     pub blocking_reasons: Vec<String>,
     pub overrides: RebindOverrides,
 }
@@ -126,22 +144,3 @@ pub struct SessionReconcileResult {
     pub config_revision: ConfigRevision,
 }
 control_receipt!(SessionReconcileReceipt, SessionReconcileResult, session_id: SessionId);
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TeamRetireScopeRequest {
-    pub target: SessionTarget,
-    pub operation_id: OperationId,
-    pub binding: BindingExpectation,
-    pub drain_handoffs: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TeamRetireScopeResult {
-    pub retired: bool,
-    pub closed_memory_members: usize,
-    pub detached_persistent_members: usize,
-    pub drained_handoffs: usize,
-}
-control_receipt!(TeamRetireScopeReceipt, TeamRetireScopeResult, session_id: SessionId);

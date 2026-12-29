@@ -20,6 +20,8 @@ impl AgentOwner {
             self.retire_closed_memory_owned(child, Some(operation))
                 .await
                 .map_err(|f| (f, false))?;
+        } else if let Ok(host) = self.access.host_owned() {
+            host.collaboration.remove_session_state(&child.id);
         }
         Ok(())
     }
@@ -84,14 +86,14 @@ impl AgentOwner {
                         };
                         (child, state.close_running.insert(id.clone()))
                     };
-                    let receipt = match child.begin_close_owned(
+                    let (receipt, dropped) = match child.begin_close_owned(
                         request.operation_id,
                         request.binding,
                         policy,
                     ) {
-                        Ok((receipt, records)) => {
+                        Ok((receipt, records, dropped)) => {
                             diagnostics.extend(records);
-                            receipt
+                            (receipt, dropped)
                         }
                         Err(error) => {
                             if first {
@@ -101,12 +103,12 @@ impl AgentOwner {
                         }
                     };
                     self.lock_state().closing.insert(id.clone());
-                    Ok((child, first, receipt))
+                    Ok((child, first, receipt, dropped))
                 });
         crate::diagnostics::emit(diagnostics);
-        let (child, first, receipt) = accepted?;
+        let (child, first, receipt, dropped) = accepted?;
         child.close_external_session_owned();
-        child.handoff_delegation_owned();
+        child.settle_dropped_owned(dropped);
         if !first {
             return Ok(receipt);
         }

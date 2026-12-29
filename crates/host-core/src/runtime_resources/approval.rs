@@ -1,9 +1,11 @@
 //! Per-Turn execution policy (`ask` / `auto`), with workspace-boundary checks
-//! for built-in local tools and validated five-action agent classification.
+//! for built-in local tools and validated collaboration actions.
 //! There is no approval cache or second interaction owner.
+use crate::TurnCapability;
+use crate::collaboration::{AgentAction, ControlAction, InspectTarget};
 use crate::local_tools::{PatchInput, is_in_output_log_dir, parse_patch, resolve_policy_path};
-use crate::team::AgentAction;
-use minicore_host_protocol::{ApprovalMode, ApprovalRisk};
+use crate::turn_binding::ApprovedAgentTarget;
+use minicore_host_protocol::{ApprovalMode, ApprovalRisk, ToolCallId};
 use minicore_host_runtime::tools::{
     ApprovalRequest, ToolDecision, ToolPolicy, ToolPolicyError, ToolPolicyRequest,
 };
@@ -18,6 +20,7 @@ pub(crate) struct Policy {
     builtin_agent: bool,
     builtin_find_history: bool,
     workspace_root: Option<PathBuf>,
+    turn: Option<TurnCapability>,
 }
 
 enum PolicyDecision {
@@ -32,6 +35,7 @@ impl Policy {
         builtin_agent: bool,
         builtin_find_history: bool,
         workspace_root: Option<PathBuf>,
+        turn: Option<TurnCapability>,
     ) -> Self {
         Self {
             mode,
@@ -39,6 +43,7 @@ impl Policy {
             builtin_agent,
             builtin_find_history,
             workspace_root,
+            turn,
         }
     }
 
@@ -112,14 +117,15 @@ impl Policy {
             // Use the same parser and validation as dispatch, not an unchecked
             // action string that might conceal a mutating or invalid branch.
             "agent" if self.builtin_agent => {
-                match AgentAction::parse(arguments).map_err(|error| error.message().to_owned())? {
-                    AgentAction::Inspect(_) | AgentAction::Wait(_) => PolicyDecision::Allow,
-                    AgentAction::Create(_) | AgentAction::Send(_) | AgentAction::Control(_) => {
-                        PolicyDecision::RequireApproval {
-                            prompt: standard_prompt("agent"),
-                            risk: ApprovalRisk::Medium,
-                        }
-                    }
+                let action =
+                    AgentAction::parse(arguments).map_err(|error| error.message().to_owned())?;
+                match self.mode {
+                    ApprovalMode::Ask => classify_agent(
+                        action,
+                        self.turn.as_ref(),
+                        request.invocation.tool_call_id(),
+                    ),
+                    ApprovalMode::Auto => PolicyDecision::Allow,
                 }
             }
             // Treat unknown external tools conservatively as mutating.
@@ -171,6 +177,113 @@ impl ToolPolicy for Policy {
                 ToolDecision::require_approval(approval).map_err(|_| ToolPolicyError::Internal)
             }
         }
+    }
+}
+
+// Render and retain the same snapshot. A previously unresolved alias becoming
+// valid while the user is deciding must not authorize a different operation.
+fn describe_target(target: &str, turn: Option<&TurnCapability>, call: &ToolCallId) -> String {
+    let Some(turn) = turn else {
+        return target.to_owned();
+    };
+    let snapshot = ApprovedAgentTarget::capture(turn, target);
+    let label = match &snapshot {
+        ApprovedAgentTarget::Single(id) if id.as_str() == target => target.to_owned(),
+        ApprovedAgentTarget::Single(id) => format!("{target} ({id})"),
+        ApprovedAgentTarget::Children(ids) if ids.is_empty() => "children (none active)".to_owned(),
+        ApprovedAgentTarget::Children(ids) => {
+            let ids = ids.iter().map(|id| id.as_str()).collect::<Vec<_>>();
+            format!("children ({})", ids.join(", "))
+        }
+        ApprovedAgentTarget::Unresolved => format!("{target} (unresolved)"),
+    };
+    turn.record_approved_agent_target(call, snapshot);
+    label
+}
+
+fn classify_agent(
+    action: AgentAction,
+    turn: Option<&TurnCapability>,
+    call: &ToolCallId,
+) -> PolicyDecision {
+    let describe = |target: &str| describe_target(target, turn, call);
+    let prompt = match action {
+        AgentAction::Wait(_) => return PolicyDecision::Allow,
+        AgentAction::Inspect(inspect) => {
+            let target = match inspect.target {
+                InspectTarget::Overview | InspectTarget::SelfSession => {
+                    return PolicyDecision::Allow;
+                }
+                InspectTarget::Parent => "parent".to_owned(),
+                InspectTarget::Target(target) => target,
+            };
+            let target = describe(&target);
+            format!("Allow agent inspect to read history from Session {target}?")
+        }
+        AgentAction::Create(create) => {
+            let agent = create.agent.as_deref().unwrap_or("current Agent");
+            let mut prompt = format!("Allow agent create to open a new Session for {agent:?}");
+            if let Some(alias) = create.alias {
+                prompt.push_str(&format!(" with alias {alias:?}"));
+            }
+            if create.text.is_some() {
+                prompt.push_str(" and delegate an initial task");
+            }
+            prompt.push('?');
+            prompt
+        }
+        AgentAction::Delegate(delegate) => {
+            let target = describe(&delegate.target);
+            let mut prompt = format!("Allow agent delegate to Session {target}?");
+            if delegate.model.is_some() || delegate.reasoning.is_some() {
+                prompt.push_str("\nTurn override:");
+                if let Some(model) = delegate.model {
+                    prompt.push_str(&format!(" model={model}"));
+                }
+                if let Some(reasoning) = delegate.reasoning {
+                    prompt.push_str(&format!(" reasoning={}", serde_json::json!(reasoning)));
+                }
+                prompt.push_str(
+                    "\nThe target Session's existing history will be sent to the selected model.",
+                );
+            }
+            prompt
+        }
+        AgentAction::Send(send) => {
+            let scope = if send.target == "children" {
+                "all"
+            } else {
+                "Session"
+            };
+            let target = describe(&send.target);
+            format!(
+                "Allow agent send to {scope} {target} (mode={})?",
+                serde_json::json!(send.mode)
+            )
+        }
+        AgentAction::Control(ControlAction::Cancel {
+            target,
+            task_message_id,
+        }) => {
+            let label = describe(&target);
+            let scope = match (target.as_str(), task_message_id) {
+                ("children", _) => format!("all your active delegations to {label}"),
+                (_, Some(id)) => format!("delegation {id} on Session {label}"),
+                (_, None) => format!("all your active delegations on Session {label}"),
+            };
+            format!("Allow agent control to cancel {scope}?")
+        }
+        AgentAction::Control(ControlAction::Close { target }) => {
+            let target = describe(&target);
+            return PolicyDecision::RequireApproval {
+                prompt: format!("Allow agent control to close Session {target}?"),
+                risk: ApprovalRisk::High,
+            };
+        }
+    };
+    PolicyDecision::RequireApproval {
+        prompt,
+        risk: ApprovalRisk::Medium,
     }
 }
 

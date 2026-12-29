@@ -599,6 +599,7 @@ fn scripted_fixture(
                 .unwrap(),
             parent: None,
             delegation_root: None,
+            created_by_session_id: None,
             closed: None,
             binding_revision: 0,
             external_continuity: ExternalContinuity::None {},

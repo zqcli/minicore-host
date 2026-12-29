@@ -38,6 +38,7 @@ fn labels(agent_id: AgentId, session_id: SessionId, ephemeral: bool) -> SessionU
         preview: Some("hello".into()),
         is_delegated: false,
         ephemeral,
+        created_by_session_id: None,
         delegated_by: None,
         delegation_root: None,
         member_name: None,
@@ -523,6 +524,111 @@ fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v7() {
     assert_eq!(tree.top_sessions[0].title, None);
     assert!(tree.top_sessions[0].ephemeral);
     assert_eq!(tree.top_sessions[0].delegation_root, Some(main_ref));
+}
+
+#[test]
+fn creation_tree_survives_memory_retirement_and_excludes_independent_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = AgentId::new().unwrap();
+    let root = labels(agent.clone(), SessionId::new().unwrap(), false);
+    let mut child = labels(agent.clone(), SessionId::new().unwrap(), true);
+    let mut grandchild = labels(agent.clone(), SessionId::new().unwrap(), true);
+    let independent = labels(agent, SessionId::new().unwrap(), false);
+    let now = root.last_activity_ms;
+    let mut tracker = UsageTracker::default();
+    tracker.sync_labels(&child);
+    child.created_by_session_id = Some(root.session_id.clone());
+    child.is_delegated = true;
+    grandchild.created_by_session_id = Some(child.session_id.clone());
+    grandchild.is_delegated = true;
+    for (session, total) in [
+        (&root, 10),
+        (&child, 20),
+        (&grandchild, 40),
+        (&independent, 80),
+    ] {
+        tracker.record_records(
+            session,
+            &[assistant_record(
+                session.session_id.clone(),
+                0,
+                now,
+                "test/model".parse().unwrap(),
+                None,
+                Usage::new(total, 0, 0).with_provider_total_tokens(Some(total)),
+                None,
+            )],
+        );
+    }
+    tracker.retire_ephemeral(&child.session_id);
+    tracker.retire_ephemeral(&grandchild.session_id);
+    tracker.flush(Some(dir.path())).unwrap();
+    let mut reloaded = UsageTracker::default();
+    assert!(reloaded.load_if_needed(Some(dir.path())).unwrap());
+    let mut request = UsageQueryRequest {
+        root_session: Some(root.session_id.clone()),
+        ..Default::default()
+    };
+    let tree = reloaded.query(&request, now, &[]);
+    assert_eq!(tree.sessions_total, 3);
+    assert_eq!(tree.delegated_sessions, 2);
+    assert_eq!(tree.tokens.total, Some(70));
+    assert!(
+        tree.top_sessions
+            .iter()
+            .all(|row| row.session_id != independent.session_id)
+    );
+    request.include_delegated = false;
+    let root_only = reloaded.query(&request, now, &[]);
+    assert_eq!(root_only.sessions_total, 1);
+    assert_eq!(root_only.tokens.total, Some(10));
+    request.root_session = None;
+    let fixed = reloaded.query(&request, now, &[]);
+    assert_eq!(fixed.sessions_total, 2);
+    assert_eq!(fixed.tokens.total, Some(90));
+    assert!(fixed.top_sessions.iter().all(|row| !row.is_delegated));
+}
+
+#[test]
+fn recovery_faults_follow_the_same_descendants_as_usage_even_without_ledger_rows() {
+    use minicore_host_protocol::{Fault, FaultKind};
+    let agent = AgentId::new().unwrap();
+    let root = labels(agent.clone(), SessionId::new().unwrap(), false);
+    let mut middle = labels(agent.clone(), SessionId::new().unwrap(), true);
+    middle.created_by_session_id = Some(root.session_id.clone());
+    middle.is_delegated = true;
+    let mut leaf = labels(agent.clone(), SessionId::new().unwrap(), false);
+    leaf.created_by_session_id = Some(middle.session_id.clone());
+    leaf.is_delegated = true;
+    let unrelated = labels(agent, SessionId::new().unwrap(), false);
+    let now = root.last_activity_ms;
+    let mut ledger = UsageTracker::new_ready();
+    ledger.record_records(&middle, &[input_record(middle.session_id.clone(), 0, now)]);
+    ledger.retire_ephemeral(&middle.session_id);
+    let failure = Fault::new(FaultKind::SessionHistoryLoadFailed, "grandchild recovery");
+    let mut faults = BTreeMap::from([
+        (leaf.session_id.clone(), failure.clone()),
+        (
+            unrelated.session_id.clone(),
+            Fault::new(FaultKind::SessionHistoryLoadFailed, "unrelated"),
+        ),
+    ]);
+    let mut request = UsageQueryRequest {
+        root_session: Some(root.session_id.clone()),
+        ..Default::default()
+    };
+    let live = [root, leaf, unrelated];
+    let query = |request: &UsageQueryRequest, faults: &BTreeMap<SessionId, Fault>| {
+        ledger.query_checked(request, now, &live, faults)
+    };
+    let fault = query(&request, &faults).unwrap_err();
+    assert_eq!(fault.message(), failure.message());
+    request.include_delegated = false;
+    assert!(query(&request, &faults).is_ok());
+    request.include_delegated = true;
+    faults.remove(&live[1].session_id);
+    let result = query(&request, &faults).unwrap();
+    assert_eq!(result.messages.user, 1);
 }
 
 #[test]

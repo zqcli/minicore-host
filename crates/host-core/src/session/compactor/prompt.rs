@@ -20,7 +20,6 @@ pub(in crate::session) struct RequestHistory {
     usage_from: usize,
     preserve_from: usize,
     active_turn_start: Option<usize>,
-    delegated_by: Option<SessionRef>,
     pub(in crate::session) previous_coverage: u64,
 }
 
@@ -47,6 +46,13 @@ impl RequestHistory {
             covered_index..state.transcript.runtime_items.len(),
             prefix,
         );
+        if let Some(active) = state.runner.active.as_ref()
+            && let Some(context) = active.delegation.as_ref()
+            && active.start_history >= covered_index
+        {
+            input_provenance
+                .bind_delegation(prefix + active.start_history - covered_index, context);
+        }
         let mut preserve = state
             .runner
             .active
@@ -88,7 +94,6 @@ impl RequestHistory {
             usage_from,
             preserve_from: prefix + preserve.saturating_sub(covered_index),
             active_turn_start,
-            delegated_by: None,
             previous_coverage: covered,
         })
     }
@@ -108,11 +113,8 @@ impl RequestHistory {
             .filter_map(|(index, item)| {
                 matches!(item, HistoryItem::User(_))
                     .then(|| {
-                        is_authoritative_directive(
-                            self.input_provenance.source(index),
-                            self.delegated_by.as_ref(),
-                        )
-                        .then_some(index)
+                        is_authoritative_directive(self.input_provenance.source(index))
+                            .then_some(index)
                     })
                     .flatten()
             })
@@ -296,28 +298,18 @@ impl RequestHistory {
     }
 }
 
-pub(in crate::session) fn is_authoritative_directive(
-    source: Option<&MessageSource>,
-    delegated_by: Option<&SessionRef>,
-) -> bool {
-    match source {
-        None | Some(MessageSource::User {}) => true,
-        Some(MessageSource::Automation { .. }) => false,
-        Some(MessageSource::Agent {
-            source: sender,
-            relation,
-            message_kind,
-            ..
-        }) => {
-            let Some(parent) = delegated_by else {
-                return false;
-            };
-            if *message_kind == Some(AgentMessageKind::Result) {
-                return false;
-            }
-            sender == parent && matches!(relation, None | Some(AgentMessageRelation::Parent))
-        }
-    }
+pub(in crate::session) fn is_authoritative_directive(source: Option<&MessageSource>) -> bool {
+    matches!(
+        source,
+        None | Some(
+            MessageSource::User {}
+                | MessageSource::Agent {
+                    relation: Some(AgentMessageRelation::Parent),
+                    message_kind: Some(AgentMessageKind::Task),
+                    ..
+                }
+        )
+    )
 }
 
 fn incomplete_tail(raw: &[HistoryItem]) -> Option<usize> {
@@ -395,7 +387,7 @@ impl SessionController {
         prompt_deadline: &mut tokio::time::Instant,
         options: &minicore_host_runtime::ExecutionOptions,
     ) -> Result<ModelRequest, Fault> {
-        let (mut history, target, loop_id, load_id, settings) = {
+        let (history, target, loop_id, load_id, settings) = {
             let state = self.lock();
             let active = state
                 .runner
@@ -448,11 +440,6 @@ impl SessionController {
         else {
             return Ok(request);
         };
-        history.delegated_by = self
-            .resources_owned()?
-            .current()?
-            .team_manager()
-            .and_then(|team| team.live_parent(&self.id));
         let plan = plan.with_continuation(history.continuation_hint());
         if plan.covered().end <= usize::from(history.previous_coverage > 0) {
             return Ok(request);
@@ -488,7 +475,19 @@ impl SessionController {
             (
                 RequestHistory::new(&state)?,
                 NativeProjection::capture(&state)?,
-                state.info.config.clone(),
+                {
+                    let active = state
+                        .runner
+                        .active
+                        .as_ref()
+                        .filter(|a| &a.info.id == turn_id)
+                        .ok_or_else(stale)?;
+                    let mut config = state.info.config.clone();
+                    config.model.clone_from(&active.info.config.model);
+                    config.reasoning = active.info.config.reasoning;
+                    config.web_search = active.info.config.web_search;
+                    config
+                },
             )
         };
         if let Ok(resolver) = self.resources_owned()

@@ -215,7 +215,8 @@ impl SessionController {
                 } else {
                     cursor.range.start + offset
                 };
-                let item = row(i)?;
+                let mut item = row(i)?;
+                item.delegations.clear();
                 // The empty snapshot includes [] and a null cursor. A v3 cursor
                 // is ASCII without escapes, replacing null with a quoted string.
                 let cursor_bytes = cursor.after(offset + 1)?.map_or(0, |s| s.len() - 2);

@@ -1,6 +1,7 @@
 {
   "name": "Local Host",
-  "max_active_team_members": 12,
+  "max_active_delegations": 12,
+  "max_delegation_depth": 4,
   "model_retries": 1,
   "prompts": {
     "host": "prompts/host.md",

@@ -78,6 +78,7 @@ fn failed_initial_history_sync_keeps_reserved_id_without_publishing_or_recreatin
         agent.id().clone(),
         SessionData {
             origin: SessionOrigin::User {},
+            created_by_session_id: None,
             tree_parent: None,
             forked_from: None,
             inherited_history_len: 0,
@@ -148,6 +149,7 @@ fn partial_explicit_delete_can_continue_while_closed_ownership_record_remains() 
             agent.id().clone(),
             SessionData {
                 origin: SessionOrigin::User {},
+                created_by_session_id: None,
                 tree_parent: None,
                 forked_from: None,
                 inherited_history_len: 0,
