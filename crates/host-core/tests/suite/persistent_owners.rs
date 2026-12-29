@@ -76,7 +76,6 @@ fn seed(path: &Path) -> (HostId, AgentId, Vec<SessionId>) {
                     )
                     .unwrap(),
                     parent: None,
-                    delegation_root: None,
                     created_by_session_id: None,
                     closed: None,
                     binding_revision: 0,
@@ -508,6 +507,15 @@ struct GatedValidationFixture {
     released: (Mutex<bool>, std::sync::Condvar),
 }
 impl GatedValidationFixture {
+    fn new(inner: Arc<dyn ResourceResolver>, initial_count: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            count: std::sync::atomic::AtomicUsize::new(initial_count),
+            entered: tokio::sync::Notify::new(),
+            released: (Mutex::new(false), std::sync::Condvar::new()),
+        })
+    }
+
     fn release(&self) {
         *self.released.0.lock().unwrap() = true;
         self.released.1.notify_all();
@@ -532,12 +540,7 @@ impl ResourceResolver for GatedValidationFixture {
 async fn accepted_creation_survives_waiter_abort_and_connection_revocation() {
     let directory = tempfile::tempdir().unwrap();
     let (inner, _) = resources();
-    let gate = Arc::new(GatedValidationFixture {
-        inner,
-        count: std::sync::atomic::AtomicUsize::new(0),
-        entered: tokio::sync::Notify::new(),
-        released: (Mutex::new(false), std::sync::Condvar::new()),
-    });
+    let gate = GatedValidationFixture::new(inner, 0);
     let host = Host::open_persistent(directory.path(), settings("test"), gate.clone())
         .await
         .unwrap();
@@ -595,12 +598,7 @@ async fn accepted_creation_survives_waiter_abort_and_connection_revocation() {
 async fn initial_session_real_file_failure_keeps_published_agent_receipt() {
     let directory = tempfile::tempdir().unwrap();
     let (inner, _) = resources();
-    let gate = Arc::new(GatedValidationFixture {
-        inner,
-        count: std::sync::atomic::AtomicUsize::new(0),
-        entered: tokio::sync::Notify::new(),
-        released: (Mutex::new(false), std::sync::Condvar::new()),
-    });
+    let gate = GatedValidationFixture::new(inner, 0);
     let host = Host::open_persistent(directory.path(), settings("test"), gate.clone())
         .await
         .unwrap();
@@ -1532,12 +1530,7 @@ fn later_pause_wins_over_accepted_resume_history_load() {
 async fn review_create_reused_operation_does_not_mix_owner_or_message() {
     let directory = tempfile::tempdir().unwrap();
     let (inner, _) = resources();
-    let gate = Arc::new(GatedValidationFixture {
-        inner,
-        count: std::sync::atomic::AtomicUsize::new(0),
-        entered: tokio::sync::Notify::new(),
-        released: (Mutex::new(false), std::sync::Condvar::new()),
-    });
+    let gate = GatedValidationFixture::new(inner, 0);
     let host = Host::open_persistent(directory.path(), settings("test"), gate.clone())
         .await
         .unwrap();
@@ -1596,12 +1589,7 @@ async fn review_create_check_direct_session_survives_abandoned_waiter() {
     let directory = tempfile::tempdir().unwrap();
     let (host_id, agent_id, seeded) = seed(directory.path());
     let (inner, _) = resources();
-    let gate = Arc::new(GatedValidationFixture {
-        inner,
-        count: std::sync::atomic::AtomicUsize::new(1),
-        entered: tokio::sync::Notify::new(),
-        released: (Mutex::new(false), std::sync::Condvar::new()),
-    });
+    let gate = GatedValidationFixture::new(inner, 1);
     let host = Host::open_persistent(directory.path(), settings("test"), gate.clone())
         .await
         .unwrap();
@@ -1655,12 +1643,7 @@ async fn review_create_check_direct_session_survives_abandoned_waiter() {
 async fn review_create_check_stop_waits_for_accepted_creation() {
     let directory = tempfile::tempdir().unwrap();
     let (inner, seen) = resources();
-    let gate = Arc::new(GatedValidationFixture {
-        inner,
-        count: std::sync::atomic::AtomicUsize::new(0),
-        entered: tokio::sync::Notify::new(),
-        released: (Mutex::new(false), std::sync::Condvar::new()),
-    });
+    let gate = GatedValidationFixture::new(inner, 0);
     let host = Host::open_persistent(directory.path(), settings("test"), gate.clone())
         .await
         .unwrap();
@@ -1737,12 +1720,7 @@ async fn review_create_check_selected_config_version_is_not_reread() {
     let directory = tempfile::tempdir().unwrap();
     let (host_id, agent_id, _) = seed(directory.path());
     let (inner, _) = resources();
-    let gate = Arc::new(GatedValidationFixture {
-        inner,
-        count: std::sync::atomic::AtomicUsize::new(1),
-        entered: tokio::sync::Notify::new(),
-        released: (Mutex::new(false), std::sync::Condvar::new()),
-    });
+    let gate = GatedValidationFixture::new(inner, 1);
     let host = Host::open_persistent(directory.path(), settings("test"), gate.clone())
         .await
         .unwrap();
@@ -1882,12 +1860,7 @@ async fn review_create_reused_session_operation_keeps_actual_message() {
     let directory = tempfile::tempdir().unwrap();
     let (host_id, agent_id, _) = seed(directory.path());
     let (inner, _) = resources();
-    let gate = Arc::new(GatedValidationFixture {
-        inner,
-        count: std::sync::atomic::AtomicUsize::new(1),
-        entered: tokio::sync::Notify::new(),
-        released: (Mutex::new(false), std::sync::Condvar::new()),
-    });
+    let gate = GatedValidationFixture::new(inner, 1);
     let host = Host::open_persistent(directory.path(), settings("test"), gate.clone())
         .await
         .unwrap();
@@ -2057,6 +2030,10 @@ async fn awaited_creation_retires_its_owner_before_immediate_root_reopen() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn committed_metadata_survives_restart_after_owner_retirement() {
+    assert_metadata_after_restart().await;
+}
+
+async fn assert_metadata_after_restart() {
     for _ in 0..24 {
         let directory = tempfile::tempdir().unwrap();
         let (host_id, agent_id, ids) = seed(directory.path());
@@ -2143,12 +2120,7 @@ async fn wait_for_root_release(path: &Path) {
 async fn review_meta_start_does_not_activate_unfinished_creation() {
     let directory = tempfile::tempdir().unwrap();
     let (inner, _) = resources();
-    let gate = Arc::new(GatedValidationFixture {
-        inner,
-        count: std::sync::atomic::AtomicUsize::new(0),
-        entered: tokio::sync::Notify::new(),
-        released: (Mutex::new(false), std::sync::Condvar::new()),
-    });
+    let gate = GatedValidationFixture::new(inner, 0);
     let host = Host::open_persistent(directory.path(), settings("creating fence"), gate.clone())
         .await
         .unwrap();
@@ -2481,68 +2453,8 @@ async fn review_lifecycle_check_child_notify_leaves_no_owner_cycle() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_parent_child_metadata_updates_keep_confirmed_records() {
-    for _ in 0..24 {
-        let directory = tempfile::tempdir().unwrap();
-        let (host_id, agent_id, ids) = seed(directory.path());
-        let (resources, _) = resources();
-        let host = Host::open_persistent(directory.path(), settings("first"), resources.clone())
-            .await
-            .unwrap();
-        let connection = host.connect().unwrap();
-        let caller = connection.caller();
-        let agent = AgentRef {
-            host_id,
-            agent_id: agent_id.clone(),
-        };
-        let target = SessionRef {
-            agent_id,
-            session_id: ids[0].clone(),
-        };
-        let patch_agent = AgentConfigPatch {
-            role: Some(Role {
-                name: "confirmed Agent".into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let patch_session = SessionConfigPatch {
-            role: Some(Role {
-                name: "confirmed Session".into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let (agent_result, session_result) = tokio::join!(
-            commit_agent_config(&host, &caller, &agent, 7, &patch_agent),
-            commit_session_config(&host, &caller, &target, 4, &patch_session)
-        );
-        assert_eq!(agent_result.unwrap().config_revision, 8);
-        assert_eq!(session_result.unwrap().config_revision, 5);
-        drop(connection);
-        drop(host);
-        // Public metadata state reports the committed record, not task retirement.
-        wait_for_root_release(directory.path()).await;
-        let reopened = Host::open_persistent(directory.path(), settings("second"), resources)
-            .await
-            .unwrap();
-        let connection = reopened.connect().unwrap();
-        assert_eq!(
-            reopened
-                .agent_info(&connection.caller(), &agent)
-                .unwrap()
-                .config_revision,
-            8
-        );
-        assert_eq!(
-            reopened
-                .session_info(&connection.caller(), &SessionTarget::from(&target))
-                .unwrap()
-                .config_revision,
-            5
-        );
-    }
+    assert_metadata_after_restart().await;
 }
-
 #[test]
 fn canonical_loading_receipts_survive_connection_end_and_later_pause() {
     let runtime = tokio::runtime::Builder::new_multi_thread()

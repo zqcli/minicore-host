@@ -1,5 +1,5 @@
 //! Native lifecycle hooks with the production Host, provider and tools.
-use crate::support::{all_history, resources::*};
+use crate::support::{all_history, pending, resources::*};
 use minicore_host_core::{runtime_resources::HostResourceBuilder, *};
 use minicore_host_protocol::*;
 use minicore_host_runtime::tools::ToolResultOutcome;
@@ -9,25 +9,6 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{Notify, mpsc};
-
-async fn pending(host: &Host, caller: &CallerContext, target: &SessionRef) -> SessionSnapshot {
-    let mut changes = host
-        .session_states(caller, &SessionTarget::from(target))
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let snapshot = host
-                .session_state(caller, &SessionTarget::from(target))
-                .unwrap();
-            if !snapshot.data.pending_interactions.is_empty() {
-                return snapshot;
-            }
-            changes.changed().await.unwrap();
-        }
-    })
-    .await
-    .expect("actual Runtime approval waiting point")
-}
 
 fn meta(hook_id: &str) -> HookMeta<'_> {
     HookMeta {

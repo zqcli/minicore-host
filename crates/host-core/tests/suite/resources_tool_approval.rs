@@ -2,33 +2,14 @@
 //! Runtime with built-in tools (`bash`, `write`, `agent`).
 use crate::support::resources as support;
 
+use crate::support::pending;
 use minicore_host_core::runtime_resources::HostResourceBuilder;
 use minicore_host_core::workspace::{ChangeScope, ChangesListRequest, EditOutcome, FileSnapshot};
 use minicore_host_core::*;
 use minicore_host_protocol::*;
 use minicore_host_runtime::tools::ToolResultOutcome;
 use serde_json::json;
-use std::time::Duration;
 use support::*;
-
-async fn pending(host: &Host, caller: &CallerContext, target: &SessionRef) -> SessionSnapshot {
-    let mut changes = host
-        .session_states(caller, &SessionTarget::from(target))
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let snapshot = host
-                .session_state(caller, &SessionTarget::from(target))
-                .unwrap();
-            if !snapshot.data.pending_interactions.is_empty() {
-                return snapshot;
-            }
-            changes.changed().await.unwrap();
-        }
-    })
-    .await
-    .expect("actual Runtime approval waiting point")
-}
 
 async fn bash_approval_scenario(mode: ApprovalMode, decision: ApprovalDecision) {
     let directory = tempfile::tempdir().unwrap();

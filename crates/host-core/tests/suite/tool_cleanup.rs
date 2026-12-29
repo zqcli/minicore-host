@@ -1,5 +1,6 @@
 //! Real Host/Runtime and child-process ownership with explicitly gated fixtures.
 //! No public event subscription, remote provider, or TUI is required by these tests.
+use crate::support::owners;
 use futures_util::{StreamExt, stream};
 use minicore_host_core::*;
 use minicore_host_protocol::*;
@@ -824,15 +825,7 @@ async fn failed_history_does_not_skip_child_cleanup_or_repeat_it_on_original_sav
     assert_eq!(result.outcome, Some(TurnOutcome::Cancelled));
     std::fs::remove_file(&path).unwrap();
     std::fs::rename(&original, &path).unwrap();
-    host.session_resume(
-        &caller,
-        SessionControlRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
+    owners::resume_session(&host, &caller, &target).unwrap();
     until(|| {
         host.session_state(&caller, &SessionTarget::from(&target))
             .ok()

@@ -1,34 +1,12 @@
 //! Independent acceptance checks: production Host/Journal/Runtime with a
 //! deterministic in-process model fixture; no live provider or TUI coverage.
+use crate::support::owners::{close_session, pause_session};
 use crate::support::retirement as fixture;
 use fixture::{create, input, request, resources, settings, until};
 use minicore_host_core::*;
 use minicore_host_protocol::*;
 use std::sync::{Arc, atomic::Ordering};
 use tokio::sync::Semaphore;
-
-fn pause_session(host: &Host, caller: &CallerContext, target: &SessionRef) -> Result<(), Fault> {
-    host.session_pause(
-        caller,
-        SessionControlRequest {
-            binding: BindingExpectation::Current {},
-            target: target.session_id.clone().into(),
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .map(|_| ())
-}
-fn close_session(host: &Host, caller: &CallerContext, target: &SessionRef) -> Result<(), Fault> {
-    host.session_close(
-        caller,
-        SessionCloseRequest {
-            binding: BindingExpectation::Current {},
-            target: target.session_id.clone().into(),
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .map(|_| ())
-}
 
 #[tokio::test]
 async fn closed_memory_sources_disappear_without_observer_retention() {

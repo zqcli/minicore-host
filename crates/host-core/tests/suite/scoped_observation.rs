@@ -1,4 +1,5 @@
 //! Real Session owners and internal model/tool primitives, with scripted/gated fixtures.
+use crate::support::owners;
 use futures_util::stream;
 use minicore_host_core::*;
 use minicore_host_protocol::*;
@@ -1555,16 +1556,7 @@ async fn session_pause_halts_active_turn_between_tool_and_next_model_step_and_re
     arrivals.recv().await.unwrap();
 
     // Pause while step 1's tool is actively running.
-    let paused = host
-        .session_pause(
-            &caller,
-            SessionControlRequest {
-                target: target.session_id.clone().into(),
-                binding: BindingExpectation::Current {},
-                operation_id: OperationId::new().unwrap(),
-            },
-        )
-        .unwrap();
+    let paused = owners::pause_session(&host, &caller, &target).unwrap();
     assert_eq!(paused.result.scheduling, Scheduling::Paused);
     assert_eq!(paused.result.pause_reasons, [PauseReason::Explicit]);
 
@@ -1594,16 +1586,7 @@ async fn session_pause_halts_active_turn_between_tool_and_next_model_step_and_re
     );
 
     // Resume and verify step 2 runs immediately and completes the Turn.
-    let resumed = host
-        .session_resume(
-            &caller,
-            SessionControlRequest {
-                target: target.session_id.clone().into(),
-                binding: BindingExpectation::Current {},
-                operation_id: OperationId::new().unwrap(),
-            },
-        )
-        .unwrap();
+    let resumed = owners::resume_session(&host, &caller, &target).unwrap();
     assert_eq!(resumed.result.scheduling, Scheduling::Auto);
     tokio::time::timeout(std::time::Duration::from_secs(5), starts.recv())
         .await
@@ -1657,15 +1640,7 @@ async fn session_pause_during_model_halts_before_tool_batch_and_cancel_cleans_up
     starts.recv().await.unwrap();
 
     // Pause while model response is in flight, then finish model with a tool call.
-    host.session_pause(
-        &caller,
-        SessionControlRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
+    owners::pause_session(&host, &caller, &target).unwrap();
     call_file(&events[0], &path);
 
     // Wait until the Turn pauses before executing tools (phase clears to None).

@@ -1258,18 +1258,7 @@ async fn canonical_turn_cancellation_never_retargets_or_clears_later_input() {
         MessageMode::FollowUp,
         "remove at claim",
     );
-    let cancel = host
-        .turn_cancel(
-            &caller,
-            TurnCancelRequest {
-                target: target.session_id.clone().into(),
-                binding: BindingExpectation::Current {},
-                operation_id: OperationId::new().unwrap(),
-                turn_id: first_id.clone(),
-                keep_inbox: false,
-            },
-        )
-        .unwrap();
+    let cancel = cancel_turn(&host, &caller, &target, &first_id, false).unwrap();
     assert!(cancel.result.cancel_claimed);
     assert_eq!(cancel.result.turn_state, TurnState::Cancelling);
     assert!(!is_queued(&host, &caller, &target, &removed.message_id));
@@ -1280,18 +1269,7 @@ async fn canonical_turn_cancellation_never_retargets_or_clears_later_input() {
         MessageMode::Steer,
         "keep after claim",
     );
-    let repeated = host
-        .turn_cancel(
-            &caller,
-            TurnCancelRequest {
-                target: target.session_id.clone().into(),
-                binding: BindingExpectation::Current {},
-                operation_id: OperationId::new().unwrap(),
-                turn_id: first_id.clone(),
-                keep_inbox: false,
-            },
-        )
-        .unwrap();
+    let repeated = cancel_turn(&host, &caller, &target, &first_id, false).unwrap();
     assert!(!repeated.result.cancel_claimed);
     assert_eq!(repeated.result.turn_state, TurnState::Cancelling);
     assert!(is_queued(&host, &caller, &target, &later.message_id));
@@ -1310,18 +1288,7 @@ async fn canonical_turn_cancellation_never_retargets_or_clears_later_input() {
         MessageMode::FollowUp,
         "do not clear for stale T1",
     );
-    let stale = host
-        .turn_cancel(
-            &caller,
-            TurnCancelRequest {
-                target: target.session_id.clone().into(),
-                binding: BindingExpectation::Current {},
-                operation_id: OperationId::new().unwrap(),
-                turn_id: first_id,
-                keep_inbox: false,
-            },
-        )
-        .unwrap();
+    let stale = cancel_turn(&host, &caller, &target, &first_id, false).unwrap();
     assert_eq!(stale.result.turn_state, TurnState::Finished);
     assert!(!stale.result.cancel_claimed);
     assert_eq!(
@@ -1332,18 +1299,7 @@ async fn canonical_turn_cancellation_never_retargets_or_clears_later_input() {
         Some(second_id)
     );
     assert!(is_queued(&host, &caller, &target, &next.message_id));
-    let missing = host
-        .turn_cancel(
-            &caller,
-            TurnCancelRequest {
-                target: target.session_id.clone().into(),
-                binding: BindingExpectation::Current {},
-                operation_id: OperationId::new().unwrap(),
-                turn_id: TurnId::new().unwrap(),
-                keep_inbox: false,
-            },
-        )
-        .unwrap_err();
+    let missing = cancel_turn(&host, &caller, &target, &TurnId::new().unwrap(), false).unwrap_err();
     assert_eq!(missing.kind(), Some(FaultKind::SessionTurnNotFound));
     host.session_cancel(
         &caller,

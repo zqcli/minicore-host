@@ -214,7 +214,7 @@ async fn fixed_sessions_keep_identity_across_restart_and_close_authority_follows
     assert_eq!(
         a_call
             .capability
-            .session_snapshot(&owned)
+            .session_info_by_id(&owned.session_id)
             .unwrap()
             .created_by_session_id
             .as_ref(),
@@ -294,7 +294,10 @@ async fn fixed_sessions_keep_identity_across_restart_and_close_authority_follows
         .close_session_for_collaboration(owned.session_id)
         .unwrap();
     for target in [&b, &c] {
-        let before = parent.capability.session_snapshot(target).unwrap();
+        let before = parent
+            .capability
+            .session_info_by_id(&target.session_id)
+            .unwrap();
         assert_eq!(
             matches!(before.origin, SessionOrigin::Automation { .. }),
             target == &c
@@ -321,7 +324,10 @@ async fn fixed_sessions_keep_identity_across_restart_and_close_authority_follows
         );
         task.complete("task done");
         f.finished(&task.source).await;
-        let after = next.capability.session_snapshot(target).unwrap();
+        let after = next
+            .capability
+            .session_info_by_id(&target.session_id)
+            .unwrap();
         assert_eq!(after.origin, before.origin);
         assert!(after.delegated_by.is_none() && after.created_by_session_id.is_none());
         assert_eq!(
@@ -491,7 +497,7 @@ async fn human_input_during_preparation_does_not_inherit_or_consume_an_agent_ove
     assert_eq!(
         second
             .capability
-            .session_snapshot(&b)
+            .session_info_by_id(&b.session_id)
             .unwrap()
             .config
             .model
@@ -938,7 +944,10 @@ async fn idle_memory_caller_with_an_outgoing_task_survives_lru_pressure() {
         idle(index).await;
     }
     timeout(LIMIT, async {
-        while creator.capability.session_snapshot(&oldest).is_ok()
+        while creator
+            .capability
+            .session_info_by_id(&oldest.session_id)
+            .is_ok()
             || creator.collaboration.inflight_work() != 0
         {
             tokio::task::yield_now().await;
@@ -946,7 +955,12 @@ async fn idle_memory_caller_with_an_outgoing_task_survives_lru_pressure() {
     })
     .await
     .expect("idle overflow reclaimed");
-    assert!(creator.capability.session_snapshot(&caller).is_ok());
+    assert!(
+        creator
+            .capability
+            .session_info_by_id(&caller.session_id)
+            .is_ok()
+    );
     running.complete("still deliverable");
     let handoff = f.next(&caller).await;
     assert_eq!(input(&handoff).0.in_reply_to.as_ref(), Some(&id));

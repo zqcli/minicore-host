@@ -1,6 +1,7 @@
 //! Supported native records retain explicit empty instruction fields. These
 //! reads use the real strict storage decoder and never rewrite the source files.
 use minicore_host_core::HostConfig;
+use minicore_host_core::storage::testing::JournalTestExt as _;
 use minicore_host_core::storage::{
     AgentData, AgentRecord, DataRoot, HistoryEntry, HostRecord, SessionData, SessionRecord,
 };
@@ -65,7 +66,6 @@ fn explicit_empty_and_omitted_native_instructions_remain_readable() {
                 effective_config: SessionConfig::default(),
                 prompt_inheritance: Default::default(),
                 parent: None,
-                delegation_root: None,
                 created_by_session_id: None,
                 closed: None,
                 binding_revision: 0,
@@ -143,9 +143,10 @@ fn explicit_empty_and_omitted_native_instructions_remain_readable() {
             .is_empty()
     );
     assert!(loaded_session.data.effective_config.instructions.is_empty());
-    let journal = session.open_journal().unwrap();
-    assert_eq!(journal.loaded_records().len(), 1);
-    assert_eq!(journal.loaded_records()[0].entry, entry);
+    let mut journal = session.open_journal().unwrap();
+    let loaded = journal.take_loaded_history();
+    assert_eq!(loaded.records.len(), 1);
+    assert_eq!(loaded.records[0].entry, entry);
     drop(journal);
     assert_eq!(session.read_history().unwrap().records.len(), 1);
     for (path, original) in paths.iter().zip(before) {

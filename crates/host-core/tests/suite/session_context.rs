@@ -1,5 +1,7 @@
 //! Public Host reads with real owners/Runtime/storage. Model replies and gates
 //! are explicitly scripted fixtures, not live-provider or TUI validation.
+use crate::support::owners;
+use minicore_host_core::storage::testing::JournalTestExt as _;
 use minicore_host_core::storage::testing::read_history_bytes;
 use minicore_host_core::storage::*;
 use minicore_host_core::*;
@@ -211,15 +213,7 @@ async fn turn_finished(host: &Host, caller: &CallerContext, target: &SessionRef,
     crate::support::settled_turn_infos(host, caller, target, count).await;
 }
 async fn loaded(host: &Host, caller: &CallerContext, target: &SessionRef) {
-    host.session_load(
-        caller,
-        SessionControlRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
+    owners::load_session(host, caller, target).unwrap();
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let context = host
@@ -275,15 +269,7 @@ async fn empty_and_queued_context_is_meaningful_read_only_and_does_not_prepare_r
     let observer = host.connect().unwrap();
     assert!(!observer.initial_info().can_operate);
     let caller = operator.caller();
-    host.session_pause(
-        &caller,
-        SessionControlRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
+    owners::pause_session(&host, &caller, &target).unwrap();
     for mode in [MessageMode::Steer, MessageMode::FollowUp] {
         host.send(
             &caller,
@@ -591,7 +577,6 @@ fn seed(path: &Path, pairs: usize, automatic: bool) -> (SessionRef, PathBuf) {
                 )
                 .unwrap(),
                 parent: None,
-                delegation_root: None,
                 created_by_session_id: None,
                 closed: None,
                 binding_revision: 0,
@@ -751,15 +736,7 @@ async fn cold_history_is_unknown_until_explicit_load_and_retained_across_unload(
         Some(201)
     );
     let old_load = warm.data.load_id.unwrap();
-    host.session_unload(
-        &caller,
-        SessionControlRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
+    owners::unload_session(&host, &caller, &target).unwrap();
     let unloaded = host
         .session_context(&caller, &SessionTarget::from(&target))
         .await
@@ -845,15 +822,7 @@ async fn cold_corruption_remains_uninspected_until_load_and_then_returns_actual_
         .unwrap(),
         state
     );
-    host.session_load(
-        &caller,
-        SessionControlRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
+    owners::load_session(&host, &caller, &target).unwrap();
     let failed = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let context = host
@@ -887,28 +856,12 @@ async fn failed_reload_retains_old_context_but_never_claims_it_is_valid_for_exec
     let (host, connection) = persistent(dir.path(), resources.clone()).await;
     let caller = connection.caller();
     loaded(&host, &caller, &target).await;
-    host.session_unload(
-        &caller,
-        SessionControlRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
+    owners::unload_session(&host, &caller, &target).unwrap();
     // Unload retains the original journal owner. Replace the filename instead
     // of opening a second writer through its Windows no-write-sharing lease.
     std::fs::rename(&path, path.with_extension("original")).unwrap();
     std::fs::write(&path, b"{corrupt replacement").unwrap();
-    host.session_load(
-        &caller,
-        SessionControlRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
+    owners::load_session(&host, &caller, &target).unwrap();
     let failed = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let context = host
@@ -945,15 +898,7 @@ async fn manual_compaction_queries_keep_original_history_until_commit_and_do_not
     let (host, connection) = persistent(dir.path(), resources.clone()).await;
     let caller = connection.caller();
     loaded(&host, &caller, &target).await;
-    host.session_pause(
-        &caller,
-        SessionControlRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
+    owners::pause_session(&host, &caller, &target).unwrap();
     let operation_id = OperationId::new().unwrap();
     host.session_compact(
         &caller,
@@ -1044,15 +989,7 @@ async fn manual_compaction_queries_keep_original_history_until_commit_and_do_not
     assert_eq!(result.data.history.as_ref().unwrap().raw_items, 6);
     let summary = projection.summary.clone();
     let coverage = projection.covered_items;
-    host.session_unload(
-        &caller,
-        SessionControlRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
+    owners::unload_session(&host, &caller, &target).unwrap();
     assert!(
         host.session_context(&caller, &SessionTarget::from(&target))
             .await
@@ -1135,15 +1072,7 @@ async fn automatic_compaction_context_is_owned_by_active_turn_and_query_never_la
     let resources = Resources::new(model.clone());
     let (host, connection) = persistent(dir.path(), resources.clone()).await;
     let caller = connection.caller();
-    host.session_resume(
-        &caller,
-        SessionControlRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
+    owners::resume_session(&host, &caller, &target).unwrap();
     host.send(
         &caller,
         SendMessage::new(

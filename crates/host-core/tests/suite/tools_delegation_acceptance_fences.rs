@@ -1,6 +1,7 @@
 //! Production Host, Runtime, agent tool, owner ports and sink; gated model only.
 use crate::support::gated_host;
 use crate::support::input_context;
+use crate::support::owners;
 use gated_host::{Fixture, ModelCall};
 use minicore_host_core::{AgentTool, HostConfig, PreparedHostConfiguration};
 use minicore_host_protocol::*;
@@ -11,6 +12,10 @@ use minicore_host_runtime::tools::{
 use serde_json::json;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+fn create(alias: &str, text: &str) -> serde_json::Value {
+    json!({"action":"create","alias":alias,"text":text})
+}
 
 impl Fixture {
     pub(super) async fn agent(&self) -> SessionRef {
@@ -45,10 +50,7 @@ async fn shorthand_create_and_inspect_use_the_calling_session_defaults() {
     let root = f.agent().await;
     f.send(&root, "coordinate review");
     let started = f.next(&root).await;
-    started.tool(
-        "start-review",
-        json!({"action":"create","text":"review changes","alias":"review"}),
-    );
+    started.tool("start-review", create("review", "review changes"));
     let (accepted, child_call) = f.delegated_calls(&root).await;
     let child = child_call.source.session.clone();
     assert_eq!(child.agent_id, root.agent_id);
@@ -97,10 +99,9 @@ async fn ungranted_task_cannot_start_new_delegations_but_can_send() {
     let mut f = Fixture::new();
     let root = f.agent().await;
     f.send(&root, "coordinate review");
-    f.next(&root).await.tool(
-        "launch",
-        json!({"action":"create","alias":"review","text":"review changes"}),
-    );
+    f.next(&root)
+        .await
+        .tool("launch", create("review", "review changes"));
     let (accepted, mut child) = f.delegated_calls(&root).await;
     let child_ref = child.source.session.clone();
     accepted.complete("waiting for review");
@@ -115,10 +116,7 @@ async fn ungranted_task_cannot_start_new_delegations_but_can_send() {
         .sessions(&f.connection.caller(), &agent)
         .unwrap()
         .len();
-    child.tool(
-        "blocked-create",
-        json!({"action":"create","alias":"sub","text":"new task"}),
-    );
+    child.tool("blocked-create", create("sub", "new task"));
     child = f.next(&child_ref).await;
     assert_eq!(
         child.last_tool_result()["error"]["message"],
@@ -165,16 +163,12 @@ async fn retained_peer_send_keeps_the_exact_session_and_sender_without_new_deleg
     let caller = f.connection.caller();
     let root = f.agent().await;
     f.send(&root, "coordinate");
-    f.next(&root).await.tool(
-        "create-a",
-        json!({"action":"create","alias":"a","text":"coordinate with b"}),
-    );
+    f.next(&root)
+        .await
+        .tool("create-a", create("a", "coordinate with b"));
     let (root_call, a_call) = f.delegated_calls(&root).await;
     let a = a_call.source.session.clone();
-    root_call.tool(
-        "create-b",
-        json!({"action":"create","alias":"b","text":"first owned task"}),
-    );
+    root_call.tool("create-b", create("b", "first owned task"));
     let (root_call, b_call) = f.delegated_calls(&root).await;
     let b = b_call.source.session.clone();
     root_call.complete("waiting for results");
@@ -269,16 +263,12 @@ async fn draining_fences_new_work_but_delivers_active_replies_and_handoff() {
     let caller = f.connection.caller();
     let root = f.agent().await;
     f.send(&root, "coordinate");
-    f.next(&root).await.tool(
-        "create-live",
-        json!({"action":"create","alias":"live","text":"review"}),
-    );
+    f.next(&root)
+        .await
+        .tool("create-live", create("live", "review"));
     let (root_call, live_call) = f.delegated_calls(&root).await;
     let live = live_call.source.session.clone();
-    root_call.tool(
-        "create-peer",
-        json!({"action":"create","alias":"peer","text":"check"}),
-    );
+    root_call.tool("create-peer", create("peer", "check"));
     let (root_call, peer_call) = f.delegated_calls(&root).await;
     let peer = peer_call.source.session.clone();
     let peer_task = root_call.last_tool_result()["task_message_id"].clone();
@@ -301,10 +291,7 @@ async fn draining_fences_new_work_but_delivers_active_replies_and_handoff() {
         HostLifecycle::Draining
     );
 
-    notified.tool(
-        "new",
-        json!({"action":"create","alias":"extra","text":"more work"}),
-    );
+    notified.tool("new", create("extra", "more work"));
     let rejected = f.next(&root).await;
     assert_eq!(
         rejected.last_tool_result()["error"]["code"],
@@ -439,16 +426,7 @@ async fn rejected_continuation_can_be_retried_and_closed_while_paused() {
         .data;
     assert!(state.delegation.is_none() && state.agent_next_step.is_empty());
 
-    f.host
-        .session_pause(
-            &caller,
-            SessionControlRequest {
-                target: child.session_id.clone().into(),
-                binding: BindingExpectation::Current {},
-                operation_id: OperationId::new().unwrap(),
-            },
-        )
-        .unwrap();
+    owners::pause_session(&f.host, &caller, &child).unwrap();
     rejected.tool("retry", follow_up);
     let accepted = f.next(&parent).await;
     assert_eq!(
@@ -494,10 +472,7 @@ async fn failed_last_turn_does_not_notify_with_earlier_complete_or_partial_text(
     let mut f = Fixture::new();
     let root = f.agent().await;
     f.send(&root, "coordinate");
-    f.next(&root).await.tool(
-        "launch",
-        json!({"action":"create","alias":"worker","text":"test"}),
-    );
+    f.next(&root).await.tool("launch", create("worker", "test"));
     let (started, first) = f.delegated_calls(&root).await;
     let child = &first.source.session;
     started.complete("waiting");
@@ -595,10 +570,7 @@ async fn root_and_lead_share_the_live_host_limit_without_a_direct_child_limit() 
     );
     let (coordinating, worker_call) = f.delegated_calls(&lead).await;
     let worker = worker_call.source.session.clone();
-    coordinating.tool(
-        "create-worker",
-        json!({"action":"create","alias":"worker-2","text":"independent work"}),
-    );
+    coordinating.tool("create-worker", create("worker-2", "independent work"));
     let (coordinating, created_worker) = f.delegated_calls(&lead).await;
     assert_eq!(created_worker.source.session.agent_id, lead.agent_id);
     assert_eq!(
@@ -608,7 +580,7 @@ async fn root_and_lead_share_the_live_host_limit_without_a_direct_child_limit() 
 
     coordinating.tool(
         "create-third-worker",
-        json!({"action":"create","alias":"worker-3","text":"third direct worker"}),
+        create("worker-3", "third direct worker"),
     );
     let (coordinating, third_worker) = f.delegated_calls(&lead).await;
     assert_eq!(
@@ -647,7 +619,7 @@ async fn root_and_lead_share_the_live_host_limit_without_a_direct_child_limit() 
     let root_call = f.next(&root).await;
     coordinating.tool(
         "over-capacity-send",
-        json!({"action":"create","alias":"reserve-early","text":"another task"}),
+        create("reserve-early", "another task"),
     );
     let coordinating = f.next(&lead).await;
     for call in [&root_call, &coordinating] {
@@ -697,10 +669,7 @@ async fn root_and_lead_share_the_live_host_limit_without_a_direct_child_limit() 
         .reload_configuration(&caller, 1, prepared(4))
         .await
         .unwrap();
-    coordinating.tool(
-        "fill-released-slot",
-        json!({"action":"create","alias":"reserve","text":"now admitted"}),
-    );
+    coordinating.tool("fill-released-slot", create("reserve", "now admitted"));
     let (coordinating, reserve_call) = f.delegated_calls(&lead).await;
     assert_eq!(
         coordinating.last_tool_result()["result"]["accepted"]["delivery"],
@@ -750,10 +719,7 @@ async fn nested_task_preserves_original_recipient_after_memory_caller_is_reclaim
     let created = root_call.last_tool_result();
     assert_eq!(created["session_id"], json!(intermediate.session_id));
     assert_eq!(created["result"]["accepted"]["delivery"], "accepted");
-    intermediate_call.tool(
-        "nested-start",
-        json!({"action":"create", "alias":"leaf", "text":"independent child task"}),
-    );
+    intermediate_call.tool("nested-start", create("leaf", "independent child task"));
     let (intermediate_call, child_call) = f.delegated_calls(&intermediate).await;
     let child = child_call.source.session.clone();
     let first: MessageId =
@@ -1018,10 +984,7 @@ async fn child_send_defaults_to_steer_while_explicit_follow_up_waits_for_next_tu
     let parent = f.agent().await;
     f.send(&parent, "coordinate child");
     let root = f.next(&parent).await;
-    root.tool(
-        "delegate-child",
-        json!({"action":"create", "alias":"worker", "text":"do work"}),
-    );
+    root.tool("delegate-child", create("worker", "do work"));
     let (parent_waiting, child_turn) = f.delegated_calls(&parent).await;
     let child = child_turn.source.session.clone();
     // Parent calls agent(wait) while child is running.
@@ -1624,17 +1587,11 @@ async fn wait_stays_wakeable_by_agent_steer_and_settles_all_when_parent_resumes_
 
     f.send(&parent, "run two workers in parallel");
     let root = f.next(&parent).await;
-    root.tool(
-        "spawn-a",
-        json!({"action":"create", "alias":"worker-a", "text":"task A"}),
-    );
+    root.tool("spawn-a", create("worker-a", "task A"));
     let (parent_call, worker_a) = f.delegated_calls(&parent).await;
     let worker_a_ref = worker_a.source.session.clone();
 
-    parent_call.tool(
-        "spawn-b",
-        json!({"action":"create", "alias":"worker-b", "text":"task B"}),
-    );
+    parent_call.tool("spawn-b", create("worker-b", "task B"));
     let (parent_call, worker_b) = f.delegated_calls(&parent).await;
 
     // Parent waits for all children; wait stays wakeable immediately on any steer

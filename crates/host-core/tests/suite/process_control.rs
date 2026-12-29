@@ -1,4 +1,5 @@
 //! Trusted process supervision, using real Host owners and real root leases.
+use crate::support::owners;
 use minicore_host_core::storage::DataRoot;
 use minicore_host_core::*;
 use minicore_host_protocol::*;
@@ -117,15 +118,7 @@ async fn cancelled_wait_and_repeated_graceful_preserve_paused_backlog_until_expl
         agent_id: receipt.agent_id.unwrap(),
         session_id: receipt.session_id.unwrap(),
     };
-    host.session_pause(
-        &client.caller(),
-        SessionControlRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
+    owners::pause_session(&host, &client.caller(), &target).unwrap();
     host.send(
         &client.caller(),
         SendMessage::new(

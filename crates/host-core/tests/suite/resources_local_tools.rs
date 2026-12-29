@@ -40,10 +40,12 @@ fn changes(
     assert!(result.next_cursor.is_none());
     result.records
 }
-fn native_result<'a>(history: &'a [HistoryRecordData], id: &str) -> &'a ToolResultData {
+fn unique_native_result<'a>(
+    history: impl Iterator<Item = &'a HistoryItemData>,
+    id: &str,
+) -> &'a ToolResultData {
     let results: Vec<_> = history
-        .iter()
-        .filter_map(|row| match &row.item {
+        .filter_map(|item| match item {
             HistoryItemData::ToolResult {
                 tool_call_id,
                 result,
@@ -58,6 +60,9 @@ fn native_result<'a>(history: &'a [HistoryRecordData], id: &str) -> &'a ToolResu
         "exactly one authoritative native ToolResult per invocation"
     );
     results[0]
+}
+fn native_result<'a>(history: &'a [HistoryRecordData], id: &str) -> &'a ToolResultData {
+    unique_native_result(history.iter().map(|row| &row.item), id)
 }
 fn result_json(history: &[HistoryRecordData], id: &str) -> Value {
     let result = native_result(history, id);
@@ -69,23 +74,7 @@ fn result_json(history: &[HistoryRecordData], id: &str) -> Value {
     serde_json::from_str(result.output.content().as_str()).unwrap()
 }
 fn turn_native_result<'a>(history: &[&'a TurnHistoryItemData], id: &str) -> &'a ToolResultData {
-    let results: Vec<_> = history
-        .iter()
-        .filter_map(|row| match &row.item {
-            HistoryItemData::ToolResult {
-                tool_call_id,
-                result,
-                ..
-            } if tool_call_id.as_str() == id => Some(result),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        results.len(),
-        1,
-        "exactly one authoritative native ToolResult per invocation"
-    );
-    results[0]
+    unique_native_result(history.iter().map(|row| &row.item), id)
 }
 fn call(turn: &TurnId, id: &str) -> ToolCallRef {
     ToolCallRef {

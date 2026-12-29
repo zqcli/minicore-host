@@ -1,6 +1,8 @@
 //! Task 024: real Host storage/Runtime and production HTTP/SSE against loopback.
 //! Resource and tool fixtures are explicit; no live provider or TUI is claimed.
+use crate::support::owners;
 use crate::support::provider as support;
+use minicore_host_core::storage::testing::{JournalTestExt as _, LoadedHistoryTestExt as _};
 use minicore_host_core::storage::testing::{read_history_bytes, read_history_text};
 
 use minicore_host_core::storage::*;
@@ -444,7 +446,6 @@ fn seed(path: &Path, entries: Vec<HistoryEntry>) -> (SessionRef, PathBuf, Vec<Hi
                 effective_config: SessionConfig::from_agent(&config, &SessionOverrides::default())
                     .unwrap(),
                 parent: None,
-                delegation_root: None,
                 created_by_session_id: None,
                 closed: None,
                 binding_revision: 0,
@@ -613,15 +614,7 @@ async fn persistent_case(missing: bool, complete: bool) {
         .unwrap();
     let connection = host.connect().unwrap();
     let caller = connection.caller();
-    host.session_load(
-        &caller,
-        SessionControlRequest {
-            target: target.session_id.clone().into(),
-            binding: BindingExpectation::Current {},
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
+    owners::load_session(&host, &caller, &target).unwrap();
     until(|| {
         (host
             .session_state(&caller, &SessionTarget::from(&target))

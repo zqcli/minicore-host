@@ -1,5 +1,6 @@
 //! Acceptance checks: production Host/Journal/Runtime with a
 //! deterministic in-process model fixture; no live provider or TUI coverage.
+use crate::support::owners::{close_session, load_session, pause_session, resume_session};
 use crate::support::retirement as fixture;
 use fixture::{create, input, request, resources, resources_with_partial, settings, until};
 use futures_util::stream;
@@ -25,50 +26,6 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
-fn pause_session(host: &Host, caller: &CallerContext, target: &SessionRef) -> Result<(), Fault> {
-    host.session_pause(
-        caller,
-        SessionControlRequest {
-            binding: BindingExpectation::Current {},
-            target: target.session_id.clone().into(),
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .map(|_| ())
-}
-fn resume_session(host: &Host, caller: &CallerContext, target: &SessionRef) -> Result<(), Fault> {
-    host.session_resume(
-        caller,
-        SessionControlRequest {
-            binding: BindingExpectation::Current {},
-            target: target.session_id.clone().into(),
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .map(|_| ())
-}
-fn load_session(host: &Host, caller: &CallerContext, target: &SessionRef) -> Result<(), Fault> {
-    host.session_load(
-        caller,
-        SessionControlRequest {
-            binding: BindingExpectation::Current {},
-            target: target.session_id.clone().into(),
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .map(|_| ())
-}
-fn close_session(host: &Host, caller: &CallerContext, target: &SessionRef) -> Result<(), Fault> {
-    host.session_close(
-        caller,
-        SessionCloseRequest {
-            binding: BindingExpectation::Current {},
-            target: target.session_id.clone().into(),
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .map(|_| ())
-}
 fn shutdown(
     host: &Arc<Host>,
     caller: &CallerContext,
