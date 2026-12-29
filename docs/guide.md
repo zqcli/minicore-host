@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.27.0` · **Updated**: `2026-12-29`
+> - **Baseline**: `0.27.1` · **Updated**: `2026-12-29`
 > - **Update when**: Changing `host.json`/`extensions.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -364,9 +364,11 @@ Set the Agent's `source` and the provider's `api` to the same external driver
 ID. Use `external_agent` for driver-specific settings. Host retains Session
 ownership, history and controls; the driver manages the backend conversation.
 If the driver is missing, saved history remains readable, but new Sessions,
-message submission and manual compaction require the driver. Ordinary durable
-process drivers require a matching `resume_domain`. Strict drivers also verify
-the recovery scope and may omit the domain to reuse only unscoped references.
+message submission and manual compaction require the driver. Protocol v4
+process drivers must declare `strict_recovery: true` and `resume_capability: "durable"`
+at initialization. Host rejects a missing or false `strict_recovery` flag.
+Recovery requires a matching scope and, if declared, a matching `resume_domain`.
+Omitting the domain allows reuse only of unscoped references.
 
 In `persistent` mode Host saves metadata and observed content in `session.json`
 and `history.jsonl`, including the external conversation reference needed for
@@ -641,11 +643,20 @@ caller disconnect and participates in the Host shutdown barrier.
 | `agents/<AgentId>.json` | Agent ID, Host ID, configuration source, mode and revision |
 | `sessions/<SessionId>/session.json` | Stable Session ID, Agent binding and revision, effective config, optional title and first-user preview |
 | `sessions/<SessionId>/history.jsonl` | Canonical native history records |
-| `usage/index.json` | Single-ledger incremental usage index (schema v7, compact hourly rollups incl. delegation attribution & tool/message counts; in-place label anonymization on deletion/retirement) |
+| `usage/index.json` | Single-ledger incremental usage index (schema v8, hourly rollups, creation and delegation attribution, tool and message counts; titles and previews cleared on deletion/retirement) |
 | `tui/history.jsonl` | Confirmed TUI prompt recall (owned by TUI) |
 
-**Manually migrate v3 Sessions before use.** Host has no compatibility reader
-or automatic migration. Stop Host and back up the data root. In each v3
+**Before upgrading, stop Host and back up the entire data root.** Migrate
+offline on a copy. Host has no compatibility reader or automatic migration.
+
+**Check existing v4 Sessions.** Delegated Sessions saved by 0.26.13 or 0.27.0
+may still contain `data.delegation_root` in `session.json`. The v4 decoder
+rejects unknown fields (`deny_unknown_fields`), even when their value is `null`.
+Remove that key from `data` if present. Keep `schema_version: 4`, `data.parent`,
+`data.created_by_session_id` and any top-level `external_recovery` or
+`external_creation` records intact. Leave every `history.jsonl` unchanged.
+
+**Manually migrate v3 Sessions before use.** In each v3
 `session.json`, set `schema_version` to `4` (`SESSION_SCHEMA_VERSION`) and add
 the immutable `SessionOrigin` at `data.origin`: `{"kind":"agent"}` for delegated
 Sessions with a `parent`, `{"kind":"user"}` for user-created Sessions. Preserve
@@ -669,10 +680,16 @@ For a bound AGY Session, preserve the original remote ID and matching profile
 in the top-level `external_recovery` (`reference`, `scope`). Host never derives
 that binding from a delivery confirmation or an old `data.external_session`.
 
-Host reads and writes only the current v7 format of `usage/index.json`.
-Migrate v6 indexes and earlier v7 entries with `agent_name` or missing
-`binding_revision`, `metadata_revision` or `inherited_history_len` before use.
-Host rejects invalid indexes without changing the file.
+**Migrate the usage ledger offline.** Host reads and writes only v8 of
+`usage/index.json`. It rejects v7 as a schema version mismatch and leaves the
+original file unchanged. For a 0.27.0 index, remove `delegation_root` and
+`member_name` from each entry in `sessions`, then set `schema_version` to `8`.
+Preserve `created_by_session_id`, `delegated_by`, all Session keys, counters,
+ingestion positions and the complete `model_rollups` and `tool_rollups` arrays.
+Do not delete or regenerate the ledger: it can contain usage for deleted or
+reclaimed Sessions. Older indexes with `agent_name` or missing `binding_revision`,
+`metadata_revision` or `inherited_history_len` need those schema differences
+resolved before use. Verify the migrated copy against the backup before restarting.
 
 ---
 

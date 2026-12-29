@@ -1,11 +1,11 @@
 # minicore-host
 
 > - **Purpose**: Human landing page, quickstart, and top-level documentation index for `minicore-host`.
-> - **Baseline**: `0.27.0` · **Updated**: `2026-12-29`
+> - **Baseline**: `0.27.1` · **Updated**: `2026-12-29`
 > - **Update when**: Quickstart commands, core capabilities, or top-level doc links change. Keep detailed config/approval rules in `docs/guide.md`.
 
 Multi-agent, multi-session Host backend workspace for MiniCore (5 crates). The
-workspace implements the [0.27.0 specification](SPEC.md) with strict owner
+workspace implements the [0.27.1 specification](SPEC.md) with strict owner
 boundaries, native durable storage, Session-owned Turn execution,
 OpenAI-compatible providers (Chat Completions and Responses SSE/WSS), scoped
 workspace/diff queries, native `usage.query` telemetry indexing, and
@@ -22,8 +22,8 @@ The CLI and embedders share `minicore_host::default_host_builder()`. It provides
 native resources with no pre-registered extension packages. Embedders can add
 an `ExtensionPackage` with `with_extension()`. For Antigravity, [install the
 standalone adapter](docs/guide.md#extension-features) from `minicore-extension`.
-`minicore-ext-agy serve` negotiates [strict recovery](docs/guide.md#external-agent-sessions)
-over protocol v4 with Host 0.26.12 or later.
+Protocol v4 process drivers, including `minicore-ext-agy serve`, must declare
+[strict recovery](SPEC.md#本机进程协议与权限) and durable resume at initialization.
 Use [extensions.json](example-config/extensions.json) to toggle packages,
 declare `depends_on` or launch trusted protocol v4 processes without rebuilding Host.
 Discover tools, hooks, commands, drivers and model providers with `host.extensions`; invoke a

@@ -1,8 +1,8 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.27.0` · **Updated**: `2026-12-29`
+> - **Baseline**: `0.27.1` · **Updated**: `2026-12-29`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
-**设计基线：0.27.0｜2026-12-29。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。Host 原生支持跨 Session 通讯与单 Turn 委派，委派受理、执行和结果投递分别表达。所有 Session 遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
+**设计基线：0.27.1｜2026-12-29。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。Host 原生支持跨 Session 通讯与单 Turn 委派，委派受理、执行和结果投递分别表达。所有 Session 遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
 
 阅读主线：先确定对象和直接所有者，再看创建、输入、执行、工具结果交接与关闭，最后核对接口、观察、错误和验收。每类规则在对应章节集中定义，接口目录只维护一份；验收章节保留用于验证这些规则的场景。
 
@@ -158,7 +158,7 @@ Agent 和 Session 的可选 `external_agent` 配置仅适用于外部源；更�
 
 AGY 独立通过 ACP 传递工作目录；支持 `systemPrompt.append` 时追加非空的 Host、Role、Agent 指令及适用的协作上下文，不拼入原生 `<workspace_context>`。Host 直接向外部驱动传递工具声明 `tool_specs`，不再把会话上下文拼入 MCP `agent` 工具描述。
 
-`mode` 只规定数据是否持久化。`SessionRecord.created_by_session_id` 独立记录创建方，即使创建时未派发任务也保留；持久会话随元数据落盘。历史 `parent`、`delegation_root` 供用量等查询使用，不可据此推断创建权或恢复运行期委派。
+`mode` 只规定数据是否持久化。`SessionRecord.data.created_by_session_id` 独立记录创建方，即使创建时未派发任务也保留；持久会话随元数据落盘。`data.parent` 记录首次受理委派的来源，供用量等查询使用，不可据此推断创建权或恢复运行期委派。
 
 当前 Turn、队列、暂停、取消令牌和连接句柄属于运行状态，不放入可复制的 AgentConfig。日志输出、目录、级别和轮转属于应用运行配置；访问密钥属于 Host 私有接入配置，均不进入 Agent／Session 默认值。
 
@@ -394,7 +394,7 @@ persistent SessionId 在同一 data-root 内唯一。创建时以实际存储准
 
 消息和工具协作关联使用稳定 ID 与实体引用。目录用于定位，记录中的 host_id、agent_id 用于校验归属；两者冲突时明确失败，不自动覆盖。索引仅用于可重建的查找，不能成为另一份可独立修改的所有权清单。显示名称变化只更新元数据；委派关系不改变目标 Session 的目录，也不创建额外父子文件夹层次。
 
-`usage/index.json` 只读写当前 v7 格式，按稳定 `SessionId` 统计，切换 Agent 不拆分会话。读取时校验会话身份、重复键和汇总引用；不支持的版本或无效索引明确报错并保留原文件，旧数据由用户自行迁移。
+`usage/index.json` 只读写 `schema_version: 8`，拒绝版本不匹配的 v7 索引。按稳定 `SessionId` 统计，切换 Agent 不拆分会话。根会话查询在包含委派时沿 `created_by_session_id` 和 `delegated_by` 递归汇总后代，每个会话只计一次。账本与 `SessionUsageRow` 均移除 `delegation_root`、`member_name`；会话元数据也不再接受 `data.delegation_root`。读取时校验会话身份、重复键和汇总引用；不支持的版本或无效索引明确报错并保留原文件，旧数据由用户自行迁移。
 
 重绑仅原子替换 `sessions/<session_id>/session.json`。`Confirmed` 确认发布后递增绑定版本并通知 `SessionMembershipChanged`；`NotPublished` 保留原绑定；`UncertainSync` 表示发布后的同步未确认，须经 `session.reconcile` 对账，不能直接重试。操作权限按当前任务与创建权分别校验，历史委派记录不授予权限。
 
@@ -604,6 +604,8 @@ Provider 在协议结束条件成立后，先交出实际结束原因和用量�
 Responses 适配使用显式完整输入、`store=false` 与必要的原生推理重放数据，不依赖 `previous_response_id` 或提供方持有的隐式会话。普通 Turn 通过 `ModelCallContext.session_id` 传递所属 Session ID（截断至 64 字符，一次性摘要压缩省略），在 Responses（SSE 与 WSS）请求体发送 `prompt_cache_key`，并在 SSE 请求与 WSS 握手附带 `session-id` 和 `x-client-request-id` 请求头（`openrouter.ai` 使用 `x-session-id`；用户自定义请求头优先级更高；Chat Completions SSE 同步附带会话亲和请求头，且仅在 `api.openai.com` 发送 `prompt_cache_key`）。Responses 的传输选择依次取 `models[].stream`、`providers.<key>.stream`、默认 `sse`。模型省略该字段或设为 `null` 时继承渠道配置；显式指定 `sse` 或 `wss` 时覆盖渠道配置。Chat Completions、扩展模型提供商和外部驱动拒绝显式的模型传输配置。生效值为 `sse` 时直接使用 HTTP/SSE（`stream=true`）；`"stream":"wss"` 在同 Session 内复用长连接 WebSocket 池（5 分钟空闲过期、45 分钟最大连接寿命、并发占用时退化为临时连接、发送前非阻塞探活、出错/取消/中断即驱逐关闭，无 `session_id` 时使用临时连接）并发送 `response.create`。失败不切换传输；如果普通模型请求符合重试条件，在同一配置的传输上重试。明文只允许字面回环地址。两种传输共享 Responses 解码、终态和错误规则，不影响 Host 接入层的 JSON-RPC WSS。
 
 `web_search` 是 Responses 模型的可选设置：省略关闭，`live` 允许上游实时联网，`cached` 禁止上游外部访问。Session 配置可以用 `off`、`live` 或 `cached` 覆盖选定模型的默认值；省略时继承模型默认值，已绑定的 Turn 不受后续配置变更影响。内部摘要压缩不启用搜索。上游在原模型请求内执行搜索，Provider 保留其返回的搜索项、来源及 URL 引用，并通过 `model.web_search` 活动事件实时上报搜索阶段与动作变化、在 `AssistantPart::WebSearch` 中持久留存最终记录，不生成本地 ToolCall 或增加 `tool_rounds`。
+
+Runtime 的 `ModelMessage::Assistant` 使用 `role: "assistant"`，`content` 固定为对象，包含 `parts` 和可选的 `provider_replay`。无重放数据时省略 `provider_replay`，不再接受直接以部件数组表示的 `content`。提供方适配器负责转换为各自的请求格式。
 
 保留文字、思考摘要、原工具调用 ID、真实 usage、消息 phase 与完成推理项中的必要原生元数据，包括提供方实际返回的加密推理内容；构造后续请求时复用原生身份与顺序，不把展示文本伪装成加密推理记录。凭证与 endpoint 仍只在 Host 私有装配中使用。
 
@@ -1168,13 +1170,13 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 
 ### 本机进程协议与权限
 
-进程通过 stdin/stdout 交换逐行 JSON-RPC 2.0，常规帧上限 4 MiB。协议 v4（`EXT_PROTOCOL_VERSION = 4`）的 `ext.initialize` 请求包含 `ext_protocol_version`、`extension_id`、进程实例 `instance_id`、`logging` 模式、`host_capabilities`、`settings` 和授权名称数组 `grants`。Host 能力声明不授予权限；Hook 授权使用点分名称，`driver_approval` 和 `model_provider` 分别映射为 `driver.approval` 和 `model.provider`。Host 先核对回复版本，再解码 `tools`、`hooks`、`commands` 和三个独立可选对象 `driver?: DriverCaps`、`model_provider?: ModelProviderCaps`、`automation?: AutomationCaps`。`driver` 下声明 `system_prompt_append`、`dynamic_prompt_fragments`、`compaction`、`approval`、`resume_capability`、`separate_session_prepare`、`structured_history_replay`、`chunked_history_import` 和可选 `resume_domain`；`model_provider` 当前使用 `{}`。Host 发出的请求按数字 ID 对应唯一 `result` 或 `error`。取消发 `$/cancelRequest`，正常退出通知为 `ext.shutdown`。
+进程通过 stdin/stdout 交换逐行 JSON-RPC 2.0，常规帧上限 4 MiB。协议 v4（`EXT_PROTOCOL_VERSION = 4`）的 `ext.initialize` 请求包含 `ext_protocol_version`、`extension_id`、进程实例 `instance_id`、`logging` 模式、`host_capabilities`、`settings` 和授权名称数组 `grants`。Host 能力声明不授予权限；Hook 授权使用点分名称，`driver_approval` 和 `model_provider` 分别映射为 `driver.approval` 和 `model.provider`。Host 先核对回复版本，再解码 `tools`、`hooks`、`commands` 和三个独立可选对象 `driver?: DriverCaps`、`model_provider?: ModelProviderCaps`、`automation?: AutomationCaps`。`driver` 下声明 `system_prompt_append`、`dynamic_prompt_fragments`、`compaction`、`approval`、`resume_capability`、`strict_recovery`、`idle_timeout` 和可选 `resume_domain`；`model_provider` 当前使用 `{}`。Host 发出的请求按数字 ID 对应唯一 `result` 或 `error`。取消发 `$/cancelRequest`，正常退出通知为 `ext.shutdown`。
 
-`host_capabilities` 是字符串数组，新增 `driver.strict_recovery`、`driver.idle_timeout`、`driver.host_tool_cancel`。`DriverCaps` 中新增 `strict_recovery` 和 `idle_timeout`，缺省均为 `false`，旧 v4 驱动沿用原流程。严格恢复要求 `resume_capability: "durable"`，拒绝同时启用 `separate_session_prepare` 或 `structured_history_replay`。依赖新语义的扩展须先核对 Host 能力。
+`host_capabilities` 是字符串数组，包含 `driver.strict_recovery`、`driver.idle_timeout`、`driver.host_tool_cancel`。v4 进程包若提供 `driver`，握手回复必须显式声明 `strict_recovery: true` 和 `resume_capability: "durable"`。`strict_recovery` 缺失或为 `false` 均拒绝初始化；`separate_session_prepare`、`structured_history_replay`、`chunked_history_import` 任一为 `true` 也拒绝。`idle_timeout` 仍可选，默认 `false`。此约束只适用于进程驱动。
 
 常规帧按完整 JSON 编码（含信封和转义，不含行尾 LF）计量。发送方须将流式文本、推理和观察工具输出按 UTF-8 字符边界有序分片；不可拆的当前输入、工具参数、最终结果等超限须显式失败，禁止截断或发出半帧。正常关闭、异常退出和强制终止均须确认进程树回收：Unix 检查独立进程组消失，Windows 检查 Job Object 活动进程归零。仅根进程退出或管道 EOF 不足以确认，无法确认须报告清理失败。
 
-环境隔离分两层。Host 对直属扩展进程以 `env_remove` 排除候选配置及已发布历史中的凭据变量名，禁止配置 `env` 重注入；其他变量可继承。启动下游 CLI 的驱动须在每次启动前用当前准备、Turn 或压缩请求的 `callback_token` 请求 `driver.env_exclusions`，按回复 `excluded_env_vars` 动态复核，查询失败不得启动。驱动对下游进程先 `env_clear`，再仅传入白名单中通过复核的环境变量。排除列表只传名称，启动快照不能取代实时复核。
+环境隔离分两层。Host 对直属扩展进程以 `env_remove` 排除候选配置及已发布历史中的凭据变量名，禁止配置 `env` 重注入；其他变量可继承。启动下游 CLI 的驱动须在每次启动前用当前 Turn 或压缩请求的 `callback_token` 请求 `driver.env_exclusions`，按回复 `excluded_env_vars` 动态复核，查询失败不得启动。驱动对下游进程先 `env_clear`，再仅传入白名单中通过复核的环境变量。排除列表只传名称，启动快照不能取代实时复核。
 
 Automation 分两阶段激活：经授权的进程在 `ext.initialize` 结果中声明 `automation: {}`；配置发布后，须等到 `ext.host_ready` 通知才可发起控制请求。通知参数含 `host_id`、`host_incarnation` 和 `automation: {id, agents, permissions}`，其中 `permissions` 给出上述三个布尔开关。Host 为该代进程实例分配独立受限连接，不占用人工 Operator。授权按 Agent 共享，覆盖其绑定的会话，不按创建来源隔离；仅约束直接 RPC，不提供传递性的工具、委派或 OS 沙箱。越权返回 `1004 / HOST_ACCESS_FORBIDDEN`。
 
@@ -1200,17 +1202,16 @@ Host 按调用场景校验 `error.data.fault_kind`，上游详情和重试提示
 
 #### 外部 Agent 进程驱动
 
-- `remote_generation` 隔离同一 Session 的远端会话代。`ExternalContinuity` 只取 `None` 或 `Confirmed`；持久会话在派发前先持久化失效屏障，结算后才可确认连续性。非严格驱动的 `driver.session.prepare` 独立探测恢复，不投递用户输入；其独立 `callback_token` 仅允许请求 `driver.env_exclusions`，拒绝业务回调，准备结束即失效。
-- 返回 `Some(recovery_scope)` 的驱动（AGY）使用严格恢复，须支持 `Durable` 且作用域非空白。远端 ID 一经绑定即随 Host Session 终身保留。配置更新、切换 `source`、`session.rebind`、撤销连续性确认或隔离旧执行代均保留创建记录及绑定。新建、fork 或复制所得的新 Session ID 独立建立远端身份，不继承这两项记录。
+- `remote_generation` 隔离同一 Session 的远端会话代。`ExternalContinuity` 只取 `None` 或 `Confirmed`；持久会话在派发前先持久化失效屏障，结算后才可确认连续性。恢复由 `driver.turn.start` 处理，不再单独调用 `driver.session.prepare`。
+- 进程驱动须返回非空白的 `recovery_scope`。远端 ID 一经绑定即随 Host Session 终身保留。配置更新、切换 `source`、`session.rebind`、撤销连续性确认或隔离旧执行代均保留创建记录及绑定。新建、fork 或复制所得的新 Session ID 独立建立远端身份，不继承这两项记录。
 - 首次 `session/new` 前，驱动须等待 Host sink 的 `begin_remote_creation` 成功。Host 先记录 `Creating`，持久 Session 写入 `session.json` 顶层 `external_creation`（`source`、`scope`、`turn_id`）。仅明确未创建时可用 `abort_remote_creation` 撤销。超时、断线等导致结果未知时保留记录，拒绝再次创建（`3402`），持久 Session 重启后仍生效。
 - 创建成功取得 ID 后立即调用 `persist_recovery`，成功后才可投递业务输入。Host 同次保存清除 `external_creation` 并写入 `external_recovery`（`reference`、`scope`）；`memory` Session 仅在内存维护这些状态。迟到的创建结果可结算原记录，但不能授权旧执行代派发。复用或 `session/resume` 原 ID 无需再次调用 `persist_recovery`。
-- AGY 的 `scope` 由实际配置目录和应用数据子目录确定。恢复和压缩须核对来源、恢复域与作用域；身份不兼容时拒绝使用并保留原记录。恢复失败禁止改用 `session/new` 或 `TextBootstrap`。未声明严格恢复的驱动沿用各自的连续性、恢复和历史引导规则。
+- AGY 的 `scope` 由实际配置目录和应用数据子目录确定。恢复和压缩须核对来源、恢复域与作用域；身份不兼容时拒绝使用并保留原记录。恢复失败禁止改用 `session/new` 或 `TextBootstrap`。
 - 恢复身份独立于交付和历史覆盖。仅凭恢复身份续接时覆盖为 `Unknown`；首轮或后续派发中断后保留 `uncertain_or_interrupted`，仅投递新输入，禁止自动重发。
-- 结构化分批导入须支持结构化回放：`driver.history.import.begin` 和 `driver.history.import.batch` 暂存，再由 `driver.history.import.commit` 提交。
-- 不支持结构化回放的外部 Agent 首轮需要历史引导时，Host 统一生成单一格式的精简交接包。历史软预算只约束历史内容；传输硬预算按实际序列化的完整帧核算，不得为适配预算截断当前输入。`ExternalHistoryCoverage::CompactHandoff`（`kind: compact_handoff`）记录省略的 Turn 数 `omitted_turns` 和截断的条目数 `truncated_items`。已持久化的 `ExplicitTrimmed` 检查点仍可读取。
+- 进程驱动不再使用 `driver.history.import.*` 分批导入。首轮需要历史引导时，Host 统一生成单一格式的精简交接包。历史软预算只约束历史内容；传输硬预算按实际序列化的完整帧核算，不得为适配预算截断当前输入。`ExternalHistoryCoverage::CompactHandoff`（`kind: compact_handoff`）记录省略的 Turn 数 `omitted_turns` 和截断的条目数 `truncated_items`。重绑预览与持久检查点使用同一覆盖度定义，不再接受 `explicit_trimmed`。
 
-- Host 仅向严格驱动发送 `driver.config.inspect`，传入 `mode` 与可选 `external_agent`。两种模式的 `result` 顶层均须为 JSON 对象，拒绝按字段位置编码的数组。`validate` 仅作纯校验，必须显式返回 `normalized_config` 键（对象保留外层键顺序，`null` 表示清空），不得返回运行时字段、启动下游进程或解析运行环境。加载或 reload 校验失败须回收候选代并保留原发布。`runtime` 按实际运行环境和 `excluded_env_vars` 解析非空 `recovery_scope`、可选 `profile_name`（用于用量 `key_profile`）和可选 `idle_timeout_ms`（1–86,400,000 ms）。
-- `driver.turn.start` 使用当前 Turn 专属 `callback_token`，并发额度与工具及 Hook 分开；伪造或过期令牌无效。声明动态片段后可接收 `prompt_fragments`。严格驱动核对 `expected_recovery_scope`。普通驱动用 `turn.remote_session` 登记远端引用。进程驱动声明的 `resume_domain` 不得为空白、含控制字符或超过 128 字节；普通 durable 驱动必须声明域，严格驱动可省略。`ExternalAgentDriver::resume_domain_policy()` 在驱动代内保持稳定。`Unscoped` 只接受无域引用，`Required(Some(domain))` 要求完全匹配，`Required(None)` 禁止恢复。
+- Host 通过 `driver.config.inspect` 异步检查配置，传入 `mode` 与可选 `external_agent`，不回退到同步配置检查。`validate` 与 `runtime` 共享进程实例独立的 `inspect_slots`，上限为 `max_concurrency`，不占用 Turn、工具或压缩的并发额度。两种模式的 `result` 顶层均须为 JSON 对象，拒绝按字段位置编码的数组。`validate` 仅作纯校验，必须显式返回 `normalized_config` 键（对象保留外层键顺序，`null` 表示清空），不得返回运行时字段、启动下游进程或解析运行环境。加载或 reload 校验失败须回收候选代并保留原发布。`runtime` 按实际运行环境和 `excluded_env_vars` 解析非空 `recovery_scope`、可选 `profile_name`（用于用量 `key_profile`）和可选 `idle_timeout_ms`（1–86,400,000 ms）。
+- `driver.turn.start` 使用当前 Turn 专属 `callback_token`，并发额度与工具及 Hook 分开；伪造或过期令牌无效。声明动态片段后可接收 `prompt_fragments`。驱动核对 `expected_recovery_scope`，不再接受 `turn.remote_session` 回调。`resume_domain` 可省略；若声明则不得为空白、含控制字符或超过 128 字节。`ExternalAgentDriver::resume_domain_policy()` 在驱动代内保持稳定。`Unscoped` 只接受无域引用，`Required(Some(domain))` 要求完全匹配，`Required(None)` 禁止恢复。
 - 严格驱动通过 `turn.remote_creation` 请求依次确认 `action: "begin"` 和 `action: "bind"`（带 `remote_session_id`），明确未创建时用 `action: "abort"`。复用原 ID 跳过创建。业务输入派发前必须取得 `turn.dispatched` 成功回复；仅写出 start 控制帧后失败为 `NotDispatched`，获准后断线为 `UncertainOrInterrupted`。获准前禁止工具、审批、波次等业务回调。
 - `driver.turn.start` 成功回复必须显式携带 `delivery`；获准派发后禁止回退到 `not_dispatched`，`uncertain_or_interrupted` 可与 Turn 成功并存，只有 `delivered` 允许 `continuity_confirmed: true`。
 - 严格 Turn 取消进入 10 秒 Settle-Only 窗口，仅允许原创建记录的迟到 `bind` 或 `abort`，不得开始新创建或派发。迟到的 `bind` ACK 仅确认绑定已保存，业务派发须独立授权。须等终态回复或进程树回收才可跨代复用该会话。正常 `/reload` 仅停止旧代新准入，已接纳的 Turn 持原代租约自然排空，仍可正常派发和回调。
@@ -1347,8 +1348,8 @@ Host 按调用场景校验 `error.data.fault_kind`，上游详情和重试提示
 | 接口 | 类型 | 职责 |
 | --- | --- | --- |
 | session.create | C，可带 D | 创建绑定指定 Agent 的会话，可带初始文本消息 |
-| session.rebind.preview | Q | 预览模型兼容性、工具与审批差异、历史范围、容量、跨后端披露与阻塞原因 |
-| session.rebind | C | 依预览校验运行实例、配置、绑定、路线和历史位置，提交指定 Agent 与覆盖项 |
+| session.rebind.preview | Q | 预览模型兼容性、工具与审批差异、历史范围、容量、跨后端披露与阻塞原因；未加载历史时 `history_coverage` 为 `unknown` |
+| session.rebind | C | 依预览校验运行实例、配置、绑定、路线和历史位置；预览未加载历史时，提交前加载并复核容量，估算超限则要求重新预览 |
 | session.reconcile | C | 对账尚未确认的绑定变更 |
 | session.delegate | C，带 D | 指定 `target`、`binding`、`operation_id`、非空 `text`，可传 `message_id`、`model`、`reasoning`；返回 `task_message_id`、受理事实和快照 |
 | session.delegations | Q | 用 `target` 查询 `outgoing`／`incoming`，或按 `task_message_id`、`operation_id` 二选一查找，可同时指定目标。`not_retained` 只表示未保留 |
@@ -1399,7 +1400,7 @@ load／unload 管驻留，resume 管允许的后续消费；关闭后的两种 m
 | network.list | Q | 查询内置 `direct` 与用户已配置的命名出口网络配置及当前可用性（脱敏，不含凭据或宿主机绝对路径） |
 | network.select | C | 指定单个 HTTP 提供商或省略 `provider` 批量选择全部 HTTP 提供商；指定非 HTTP 提供商返回 `HostConfigInvalid`。`network: null` 清除覆盖。只影响后续资源绑定，不写入 Session 配置或切换活动 Turn |
 | tool.list | Q | 查询现有已注册工具，必要时按 Agent／Session 的配置查看启用集合 |
-| usage.query | Q | 查询跨会话及按根会话/单会话（`root_session`/`session`）筛选的 Token、消息、按工具统计、速率、模型、Key 环境变量配置与按天/按小时活跃用量统计（基于单账本事件推送的 `usage/index.json` schema v7 紧凑按小时聚合索引；`session.delete`、`agent.delete` 或临时 `memory` 子方回收后累计用量原地保留在 `usage/index.json` 并抹除标题/成员名等标签，不再单独维护 `usage/ephemeral.jsonl`，只记录实际绑定的非敏感凭证来源） |
+| usage.query | Q | 查询跨会话及按根会话/单会话（`root_session`/`session`）筛选的 Token、消息、按工具统计、速率、模型、Key 环境变量配置与按天/按小时活跃用量统计（基于单账本事件推送的 `usage/index.json` schema v8 紧凑按小时聚合索引；`session.delete`、`agent.delete` 或临时 `memory` 子方回收后累计用量原地保留在 `usage/index.json` 并清除标题和预览，不再单独维护 `usage/ephemeral.jsonl`，只记录实际绑定的非敏感凭证来源） |
 | session.history.read | Q | 按范围读取活动或已保存历史 |
 | session.tree.get | Q | 查询会话的已结束回合树和当前选中的节点 |
 | session.tree.select | C | 切换当前会话的后续上下文路线，不删除或重跑旧回合 |
@@ -1429,7 +1430,7 @@ tool.list 描述可选或已启用工具，toolcall.* 描述一次实际执行�
 - 持久化会话的树浏览使用可重建的派生索引，不以索引作为正文、续聊、Fork 或 Duplicate 的数据来源。缺失或与当前历史不匹配的索引从权威历史重建。模型上下文和普通历史查询使用当前路线；历史分页不混入切换后的路线。
 - `session.tree` 按当前日志分页投影已保存的用户、助手正文和失败/取消信息；没有 final 不截断浏览。部分输出仅供查看。消息锚点以 Session 本地日志位置表示；整回合锚点仍可表示已完成的回合边界。
 - `session.tree.select` 与 `session.fork` 以消息或已完成回合决定后续路线。选择用户消息截取该消息之前的上下文，可返回原文草稿，不自动投递；助手消息为其自身的切点。旧分支和原日志保留。已关联远端或远端创建未决的 Session 仍禁止原地换线（`3304`），仅允许读取用户草稿（选线回执 `read_only: true`，当前分支不变）；独立路线用 `/fork`。
-- `session.fork` 从选定的消息或已结束回合复制该路线到独立 Session。子级派生挂在来源会话下，同级派生保留来源会话的树形父级；来源引用和树形父级独立于委派关系。已复制历史不计入新用量，也不恢复旧工具副作用、待审批、排队输入或委派资格。没有回滚工作区或创建 Git 分支的语义。
+- `session.fork` 从选定的消息或已结束回合复制该路线到独立 Session。`SessionForkOrigin` 的可选 `anchor` 接受 TurnId 或消息位置，不再接受 `turn_id` 别名。子级派生挂在来源会话下，同级派生保留来源会话的树形父级；来源引用和树形父级独立于委派关系。已复制历史不计入新用量，也不恢复旧工具副作用、待审批、排队输入或委派资格。没有回滚工作区或创建 Git 分支的语义。
 
 ### 目录选择与文件引用
 

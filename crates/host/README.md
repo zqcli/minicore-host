@@ -1,7 +1,7 @@
 # MiniCore Host executable and transports
 
 > - **Purpose**: Standalone Host startup, built-ins and transport ownership.
-> - **Baseline**: `0.27.0` · **Updated**: `2026-12-29`
+> - **Baseline**: `0.27.1` · **Updated**: `2026-12-29`
 > - **Update when**: Changing the executable, built-ins or transport behavior.
 
 `minicore-host` assembles the existing Host owners, canonical persistent storage,
@@ -368,7 +368,7 @@ directly in the receipt's `result`.
 - Host: `host.info`, `host.config.get`, `host.reload`, `host.shutdown`, `host.extensions`.
 - Extensions: `extension.call` requires operation right and follows the command's `host` or `session` scope. Command-specific pagination or versioning belongs in `args` and returned `data`.
 - Resources & Network: `provider.list`, `model.list`, `network.list`, `network.select`, `tool.list`.
-- Usage: `usage.query`.
+- Usage: `usage.query` reads the Host's [v8 ledger](../../docs/architecture.md#usage-telemetry-index).
 - Host directory selection: `workspace.roots`, `workspace.list`, `workspace.mkdir`.
 - Session workspace: `workspace.files`, `workspace.status`.
 - Changes: `changes.list`, `changes.diff`.

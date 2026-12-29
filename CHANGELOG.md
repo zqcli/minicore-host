@@ -1,12 +1,37 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.27.0` · **Updated**: `2026-12-29`
+> - **Baseline**: `0.27.1` · **Updated**: `2026-12-29`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## [Unreleased]
+
+## [0.27.1] - 2026-12-29
+
+### Breaking changes
+
+- Protocol v4 process drivers must declare `strict_recovery: true` and durable
+  resume. Remove separate session preparation, structured and chunked history
+  import, `turn.remote_session` and synchronous configuration fallback.
+- `usage/index.json` now requires schema v8. Host rejects v7 without rewriting
+  it. Root queries follow `created_by_session_id` and `delegated_by`. Remove
+  `delegation_root` and `member_name` from the ledger and usage rows, and
+  `delegation_root` from Session metadata.
+- Use `SessionForkOrigin.anchor` instead of the `turn_id` alias and
+  `compact_handoff` instead of `explicit_trimmed`. Runtime assistant `content`
+  now requires an object with `parts` and optional `provider_replay`.
+- Remove unused public APIs including `ShutdownTracker`, `SessionCreate::resolved_mode`
+  and `SessionJournal::loaded_records`. Use `take_loaded_history` and `append_batch`
+  for production journal access; `append_entries` moves to test support.
+
+### Execution and tests
+
+- Give `driver.config.inspect` its own `max_concurrency` pool (`inspect_slots`)
+  so validation and runtime inspection do not contend with Turns, tools or compaction.
+- Share test fixtures for provider replay, retry waits, driver panic handling,
+  Session lifecycle and transport diagnostics.
 
 ## [0.27.0] - 2026-12-29
 

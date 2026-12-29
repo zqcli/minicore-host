@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.27.0` · **Updated**: `2026-12-29`
+> - **Baseline**: `0.27.1` · **Updated**: `2026-12-29`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -25,7 +25,7 @@ High-level map of the workspace crates, key internal modules, and tooling script
 | [`crates/host-protocol`](../crates/host-protocol/README.md) | `id.rs`, `rpc.rs`, `rebind.rs`, `history.rs`, `ownership.rs`, `connection.rs`, `agent_control.rs`, `session_control.rs`, `delegation.rs`, `message.rs`, `input.rs`, `descriptions.rs`, `extension_call.rs`, `usage.rs`, `reload.rs`, `receipt.rs`, `session_tree.rs`, `compaction.rs`, `config/`, `catalog.rs`, `fault.rs` | Shared JSON-RPC envelopes (`rpc.rs`), canonical IDs, snapshots, sanitized `HostConfigDescription`, package discovery & `ExtensionCall*` DTOs, `UsageQuery*` DTOs, 61 RPC request/receipt contracts, paged tree/fork, and `Fault`/`CallError` (82 registered `FaultKind` leaves; [error codes](error-codes.md)) |
 | [`crates/host-runtime`](../crates/host-runtime/README.md) | `execution.rs`, `framing.rs`, `model/`, `tools/`, `history.rs`, `prompt.rs`, `diagnostics/` | Stateless model/tool execution primitives (including `PendingInteraction` in `tools/policy.rs`), cancellable bounded line framing (`framing.rs`), and structured `diagnostics` pipeline (`diagnostic_events!`, zero Host owner deps) |
 | [`crates/host-provider`](../crates/host-provider/README.md) | `startup.rs`, `request/`, `responses/`, `outbound.rs`, `sse.rs`, `stream/`, `config.rs`, `error.rs`, `diagnostics.rs` | OpenAI-compatible Chat Completions & Responses (SSE/WSS) adapters, shared startup/timeout helper (`startup.rs`), shared stream controls, coarse HTTP-status error classification, and shared rustls root-store / proxy / header validators |
-| [`crates/host-core`](../crates/host-core/README.md) | `host/`, `agent/`, `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`), `control/`, `config/`, `storage/`, `backend.rs`, `compaction/`, `workspace/`, `local_tools/`, `collaboration/`, `hooks/`, `extensions/`, `runtime_resources/`, `usage/` | Direct owners (`Host -> {AgentOwner, SessionController, CollaborationRegistry}`), `SessionState` 9 sub-states, atomic JSON/JSONL storage & `HistoryBackend` (`JournalHistory` with tail rollback / `MemoryHistory` with true `session.unload` RAM release), compaction, workspace/Git queries, built-in `read`/`write`/`edit`/`apply_patch`/`bash` tools, cross-Session messaging and delegation via `agent`, extension contracts, `OwnerResources` assembly, and single-ledger event-push `usage/index.json` (schema v7) |
+| [`crates/host-core`](../crates/host-core/README.md) | `host/`, `agent/`, `session/` (`transcript/`, `runner/`, `live_output/`, `compactor/`, `query/`, `diagnostics/`), `control/`, `config/`, `storage/`, `backend.rs`, `compaction/`, `workspace/`, `local_tools/`, `collaboration/`, `hooks/`, `extensions/`, `runtime_resources/`, `usage/` | Direct owners (`Host -> {AgentOwner, SessionController, CollaborationRegistry}`), `SessionState` 9 sub-states, atomic JSON/JSONL storage & `HistoryBackend` (`JournalHistory` with tail rollback / `MemoryHistory` with true `session.unload` RAM release), compaction, workspace/Git queries, built-in `read`/`write`/`edit`/`apply_patch`/`bash` tools, cross-Session messaging and delegation via `agent`, extension contracts, `OwnerResources` assembly, and single-ledger event-push `usage/index.json` (schema v8) |
 | [`crates/host`](../crates/host/README.md) | `client/`, `client.rs`, `rpc/`, `rpc.rs`, `wss.rs`, `operations.rs`, `output.rs`, `main.rs`, `app/` | Typed in-process `HostClient`/`SessionClient`, stdio JSON-RPC, authenticated `serve_wss`/`serve_ws` (`MAX_PREAUTH_WIRE_BYTES = 64 KiB`), and standalone `minicore-host` CLI executable |
 | `scripts/` | `check.sh`, `check-whitespace.sh`, `package-release.py`, `windows-user-tests.ps1`, perf scripts | Local quality gates, release archive packaging and benchmark helpers |
 
@@ -125,8 +125,11 @@ admission state, leases, process instances and retirement task. A Turn pins its
 resources, gates and observers together. Commands and external compaction also
 hold leases. Reload closes old admission; each retiring generation waits for its
 own leases before shutting down its instances. Force shutdown signals cancellation
-before waiting on leases. Driver Turns have a separate concurrency pool so a callback
-can invoke a tool or gate on the same process. Host owns callback routing,
+before waiting on leases. Each process has three pools, each bounded by
+`max_concurrency`: `turn_slots` for `driver.turn.start`, `inspect_slots` for
+both modes of `driver.config.inspect`, and `slots` for other requests such as
+tools, hooks and compaction. A busy Turn can still call a tool on the same
+process, and inspection uses neither pool. Host owns callback routing,
 remote Session persistence and completion. Commands carry business `args` and
 `data`. Only `session` scope passes the Session reference, configuration revision
 and optional workspace root.
@@ -152,10 +155,13 @@ token. Cancellation leaves a narrow settlement window for a pending strict
 creation. Normal reload retains old-generation leases until in-flight work ends.
 Compaction has its own token for live environment exclusions only.
 
-`remote_generation` fences retired executions. `driver.session.prepare`
-probes resume separately from dispatch for non-strict drivers. Host withdraws `ExternalContinuity`
-confirmation before remote writes. Recovery alone grants neither delivery nor
-history coverage.
+The v4 handshake accepts process drivers only with `strict_recovery: true`
+and durable resume. Configuration validation and runtime scope resolution
+use asynchronous inspection without a synchronous fallback. Resume runs
+inside `driver.turn.start`; creation uses `turn.remote_creation` and dispatch
+requires a separate `turn.dispatched` acknowledgement. `remote_generation`
+fences retired executions. Host withdraws `ExternalContinuity` confirmation
+before remote writes. Recovery alone grants neither delivery nor history coverage.
 
 For strict drivers (`recovery_scope` set), the Host sink serializes creation
 under `metadata_lock`. `begin_remote_creation` saves `external_creation` before
@@ -171,11 +177,11 @@ Tree selection checks the Session's remote state across all drivers. A remote
 association or pending creation blocks in-place selection (`3304`); otherwise
 native selection rules apply.
 
-Only replaceable conversations may fall back to bootstrap on missing resume.
-Structured import stages `begin` and `batch` before `commit`. For drivers without
-structured replay, Host projects first-turn history into one compact handoff
-format. A soft history budget controls selection; the hard transport limit
-applies to the complete serialized frame. `ExternalHistoryCoverage::CompactHandoff`
+Process drivers cannot replace a failed resume with a fresh conversation or
+import structured history in batches. When a new conversation needs history,
+Host projects it into one compact handoff. A soft history budget controls
+selection; the hard transport limit applies to the complete serialized frame.
+`ExternalHistoryCoverage::CompactHandoff`
 records omitted Turns and truncated items separately.
 
 `find_history` uses the same portable projection. Its Turn capability snapshots
@@ -264,15 +270,16 @@ Consult each crate's `crates/<crate>/README.md` for module-level contracts and
 `Host::usage_query` (`usage.query` RPC) owns all cross-session and scoped
 delegation-tree aggregation via single-ledger event-push tracking:
 - Maintains a single incremental ledger at `<data-root>/usage/index.json`
-  (`schema_version: 7`, compact pre-aggregated hourly rollups tracking
-  per-session `last_activity_ms`, `delegated_by`, `delegation_root`,
-  `member_name`, `messages`, and per-model/per-tool rollups). There is no
+  (`schema_version: 8`, per-session `last_activity_ms`, `created_by_session_id`,
+  `delegated_by`, `messages`, and hourly model and tool rollups). There is no
   separate `usage/ephemeral.jsonl`; on `session.delete`, `agent.delete`, or
   temporary `memory` child reclamation, accumulated usage remains in
-  `usage/index.json` with session/agent/member labels anonymized in-place.
+  `usage/index.json` with titles and previews cleared in place.
 - Supports optional `root_session` and `session` filters so frontends can
   inspect individual delegated subagents (including reclaimed `memory` tasks)
   and combined root+descendant totals without scanning `<data-root>/sessions`.
+  Root queries that include descendants traverse creation and delegation edges
+  and count each Session once.
 - Bootstrapping, startup reconciliation and deletion catch up confirmed history
   by record position; display activity timestamps do not establish completeness.
   Loaded Sessions expose only their confirmed history prefix to this index.
@@ -281,7 +288,7 @@ delegation-tree aggregation via single-ledger event-push tracking:
   remain dirty for the next pass. The actual blocking write retains its I/O lock
   and data-root lease even if its caller stops waiting.
 - Peak RPM/TPM sum the selected sessions and models within each natural minute,
-  then take the maximum. The ledger accepts only the current v7 format, keyed
+  then take the maximum. The ledger accepts only the current v8 format, keyed
   by stable `SessionId`. Reads validate identities, duplicate keys and rollup
   references without rewriting the file. Unsupported or inconsistent indexes
   fail explicitly.

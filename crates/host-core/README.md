@@ -1,12 +1,12 @@
 # In-process owners
 
 > - **Purpose**: Internal architecture and contracts for `minicore-host-core` (`Host -> {AgentOwner, SessionController, CollaborationRegistry}`).
-> - **Baseline**: `0.27.0` · **Updated**: `2026-12-29`
+> - **Baseline**: `0.27.1` · **Updated**: `2026-12-29`
 > - **Update when**: Changing direct owner modules, extension/hook contracts, persistence/rollback rules, cross-Session collaboration, or usage ledger contracts.
 
 `minicore-host-core` implements Host-owned Agent and Session registries. The existing Session task drives a whole Turn and calls the internal `host-runtime` model and tool primitives directly. Memory and persistent Sessions share the same queues, configuration binding and result handling. A connection grants access; it never replaces the target's direct owner.
 
-This crate implements the in-process business owners alongside configuration loading (`config/`), control/connection gating (`control/`), durable storage (`storage/` + `HistoryBackend` unifying `JournalHistory` with tail rollback and `MemoryHistory` with true `session.unload` RAM release), compaction (`compaction/`), workspace/Git inspection (`workspace/`), built-in local (`local_tools/`: `read`, `write`, `edit`, `apply_patch`, `bash`; `ToolEnvironmentExclusions` implements `CommandEnvironment` directly), cross-Session messaging and delegation (`collaboration/` with the Host-owned `CollaborationRegistry`), lifecycle hooks (`hooks/`), extension package registry, supervisor and process-plugin runtime (`extensions/`, `extensions/process/`), single-ledger event-push telemetry (`usage/` ledger at `usage/index.json`, schema v7), and production resource assembly (`runtime_resources/`). Concrete drivers live outside this workspace. Transport servers and CLI executable assembly live in `crates/host`. Runtime (`crates/host-runtime`) is a workspace package with no separate loop lifecycle or history/input callbacks. Implemented APIs do not by themselves establish live-provider or TUI acceptance.
+This crate implements the in-process business owners alongside configuration loading (`config/`), control/connection gating (`control/`), durable storage (`storage/` + `HistoryBackend` unifying `JournalHistory` with tail rollback and `MemoryHistory` with true `session.unload` RAM release), compaction (`compaction/`), workspace/Git inspection (`workspace/`), built-in local (`local_tools/`: `read`, `write`, `edit`, `apply_patch`, `bash`; `ToolEnvironmentExclusions` implements `CommandEnvironment` directly), cross-Session messaging and delegation (`collaboration/` with the Host-owned `CollaborationRegistry`), lifecycle hooks (`hooks/`), extension package registry, supervisor and process-plugin runtime (`extensions/`, `extensions/process/`), single-ledger event-push telemetry (`usage/` ledger at `usage/index.json`, schema v8), and production resource assembly (`runtime_resources/`). Concrete drivers live outside this workspace. Transport servers and CLI executable assembly live in `crates/host`. Runtime (`crates/host-runtime`) is a workspace package with no separate loop lifecycle or history/input callbacks. Implemented APIs do not by themselves establish live-provider or TUI acceptance.
 
 External-agent drivers supplied by embedders or process plugins plug into
 `SessionController` through the extension contracts in `extensions/` and
@@ -29,7 +29,7 @@ API has no Host owner, RPC, panel configuration or rendering responsibilities.
 
 `config/extensions.rs` validates declarations from `extensions.json` and computes `depends_on` levels. `extensions/registry.rs` resolves dependencies against registered built-ins and starts processes in level and ID order. `extensions/process/adapters.rs` checks protocol v4 before decoding contributions. `extensions/mod.rs` defines the native `ModelProvider` SPI. The process adapter binds Runtime models independently of external Agent drivers; see the [wire contract](../../SPEC.md#本机进程协议与权限).
 
-AGY uses the standalone process backend; the generic `ExtensionPackage` SPI remains available to embedders. Strict process drivers validate candidate configuration before publication and resolve recovery identity at execution time. The Session owns durable creation and dispatch state; the process transport owns callback admission, per-call cancellation and process-tree cleanup.
+AGY uses the standalone process backend; the generic `ExtensionPackage` SPI remains available to embedders. Protocol v4 process drivers must declare `strict_recovery: true` and durable resume. `driver.config.inspect` validates candidate configuration before publication and resolves recovery identity at execution time. Both modes share `inspect_slots`, bounded by `max_concurrency` independently of Turns, tools and compaction. The Session owns durable creation and dispatch state; the process transport owns callback admission, per-call cancellation and process-tree cleanup.
 
 `backend.rs` defines the `HistoryBackend` trait and its `JournalHistory` / `MemoryHistory` implementations (releasing in-memory loaded buffers cleanly on `session.unload` while keeping cold reads available); `resources.rs` defines the immutable `ResourceResolver` and external-agent execution/compaction ports. `extensions/registry.rs` holds package records and a shared tool binding index for built-in and process tools. `extensions/supervisor.rs` manages admission, leases and retirement per generation. `turn_binding.rs` contains active-Turn authority, while `collaboration/` implements the `agent` tool and per-Turn result handoff. Public crate-root exports remain available. Agent shutdown uses the existing strategy type, with monotonic graceful-to-force progression, instead of a numeric phase convention.
 
@@ -137,7 +137,7 @@ Session owner. An in-flight metadata save preserves its original candidate; newe
 activity is coalesced after successful settlement before exposing quiescence.
 Failures retain the original candidate for explicit reconciliation.
 
-All disk work runs outside owner/access locks. The backend's separate disk-only mutex protects its journal and original pending range. Reload reopens and validates the actual file only when no pending/uncertain history save owns it. `loaded_records()` is an opening baseline, so same-process write -> unload -> load does not reuse it as a stale live cache. A failed reload does not replace retained memory with an unvalidated prefix, truncate files or skip bad records.
+All disk work runs outside owner/access locks. The backend's separate disk-only mutex protects its journal and original pending range. Reload reopens and validates the actual file only when no pending/uncertain history save owns it. `SessionJournal::take_loaded_history()` transfers the validated opening history to its owner once. Later writes use `append_batch`; unload and reload never reuse the opening snapshot. A failed reload does not replace retained memory with an unvalidated prefix, truncate files or skip bad records.
 
 The data-root lease lasts through accepted work, including memory execution and detached caller waits. It does not serialize unrelated Sessions. Controlled Host shutdown retains the directory through genuine joins, pending saves and cleanup, then drops the resource graph even if old observers or Host handles remain. Persistent Sessions are not implicitly closed or deleted.
 
@@ -156,7 +156,7 @@ in `../../CHANGELOG.md`, not inferred from those older counts.
 
 Current owner modules implement configuration/reload, explicit owned deletion,
 canonical controls, delegation/result handoff, output/event reads, compact
-single-ledger event-push `usage.query` (`usage/index.json` schema v7, with in-place label anonymization on deletion/retirement), and running approval interaction answers.
+single-ledger event-push `usage.query` (`usage/index.json` schema v8, with in-place label anonymization on deletion/retirement), and running approval interaction answers.
 `crates/host` provides the shared typed/stdio/WSS routes. These implementation
 boundaries do not claim actual TUI integration.
 
