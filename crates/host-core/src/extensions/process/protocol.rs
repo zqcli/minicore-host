@@ -10,8 +10,6 @@ pub const EXT_PROTOCOL_VERSION: u32 = 4;
 pub(crate) fn host_capabilities() -> Vec<String> {
     [
         "driver.steering",
-        "driver.session.prepare",
-        "driver.history.import",
         "driver.observed_tool_lifecycle",
         "driver.approval",
         "driver.dynamic_prompt_fragments",
@@ -47,12 +45,34 @@ pub struct InitializeResult {
     pub hooks: Vec<ProcessHookDecl>,
     #[serde(default)]
     pub commands: Vec<ProcessCommandDecl>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "driver_object")]
     pub driver: Option<DriverCaps>,
-    #[serde(default)]
     pub model_provider: Option<ModelProviderCaps>,
-    #[serde(default)]
     pub automation: Option<AutomationCaps>,
+}
+
+// Only named capabilities may opt a driver into strict recovery. A derived
+// struct decoder would also accept a positional array of capability values.
+fn driver_object<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<DriverCaps>, D::Error> {
+    use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+
+    struct Driver;
+    impl<'de> Visitor<'de> for Driver {
+        type Value = Option<DriverCaps>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a driver object or null")
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            DriverCaps::deserialize(MapAccessDeserializer::new(map)).map(Some)
+        }
+    }
+    deserializer.deserialize_any(Driver)
 }
 
 fn no_resume() -> minicore_host_protocol::ExternalResumeCapability {
@@ -148,11 +168,8 @@ impl<'de> Deserialize<'de> for ConfigRuntimeResult {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fields {
-            #[serde(default)]
             recovery_scope: Option<String>,
-            #[serde(default)]
             profile_name: Option<String>,
-            #[serde(default)]
             idle_timeout_ms: Option<u64>,
         }
         let fields: Fields = inspect_object(deserializer)?;
@@ -304,7 +321,6 @@ fn is_driver_callback(method: &str) -> bool {
             | "turn.remote_creation"
             | "turn.dispatched"
             | "driver.env_exclusions"
-            | "turn.remote_session"
             | "turn.observed_tool_start"
             | "turn.observed_tool_output"
             | "turn.observed_tool_finish"
@@ -403,6 +419,20 @@ fn reverse_cancellation_requires_a_notification_with_a_valid_request_id() {
     ] {
         assert!(decode(wire.as_bytes()).is_none());
     }
+}
+
+#[test]
+fn driver_declaration_is_optional_and_allows_extension_keys() {
+    for wire in [
+        r#"{"ext_protocol_version":4}"#,
+        r#"{"ext_protocol_version":4,"driver":null}"#,
+    ] {
+        let init: InitializeResult = serde_json::from_str(wire).unwrap();
+        assert!(init.driver.is_none());
+    }
+    let wire = r#"{"ext_protocol_version":4,"driver":{"strict_recovery":true,"future":[]}}"#;
+    let init: InitializeResult = serde_json::from_str(wire).unwrap();
+    assert!(init.driver.unwrap().strict_recovery);
 }
 
 #[test]

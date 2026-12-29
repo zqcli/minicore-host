@@ -45,7 +45,6 @@ impl ProcessExternalAgentRunner {
     pub(super) async fn run(
         &self,
         mut req: ExternalAgentTurnRequest,
-        import_id: Option<String>,
         on_dispatch: Option<OnDispatch>,
         attempted: Arc<AtomicBool>,
     ) -> Result<TurnReply, Fault> {
@@ -54,7 +53,7 @@ impl ProcessExternalAgentRunner {
             ExternalTurnHistoryMode::TextBootstrap { .. }
         );
         let resumed = matches!(req.history_mode, ExternalTurnHistoryMode::Resume { .. });
-        let mut frame = self.start_frame(&req, import_id)?;
+        let mut frame = self.start_frame(&req)?;
         let prompt = match req.history_mode {
             ExternalTurnHistoryMode::TextBootstrap { packed_prompt } => packed_prompt,
             _ => req.prompt_text,
@@ -72,11 +71,8 @@ impl ProcessExternalAgentRunner {
         };
         let cancel = CancellationToken::new();
         let (started_tx, mut started_rx) = oneshot::channel();
-        let sink = req.sink.clone();
-        let strict = self.strict;
         let (clock, deadline) =
             idle::Clock::new(self.ctx.model_timeout, self.idle, req.approval_active);
-        let write_clock = clock.clone();
         let mut turn = Turn::new(
             self,
             &req.sink,
@@ -86,31 +82,15 @@ impl ProcessExternalAgentRunner {
             req.loop_id,
         );
         let written = Box::new(move || {
-            if !strict {
-                sink.mark_business_input_dispatched();
-                write_clock.progress();
-            }
             let _ = started_tx.send(());
-        });
-        let write_attempt = attempted.clone();
-        let on_dispatch: OnDispatch = Box::new(move || {
-            let replaced = match on_dispatch {
-                Some(commit) => commit()?,
-                None => None,
-            };
-            // A partial write is ambiguous even if no flush acknowledgement arrives.
-            if !strict {
-                write_attempt.store(true, Ordering::Release);
-            }
-            Ok(replaced)
         });
         let request = self.transport.driver_request_with_id::<_, TurnReply>(
             reserved,
             frame::START,
             &params,
-            (cancel.clone(), grace(strict)),
+            (cancel.clone(), DRIVER_CANCEL_GRACE),
             Some((route.token.clone(), written)),
-            Some(on_dispatch),
+            on_dispatch,
         );
         let finished = CancellationToken::new();
         let start = async {
@@ -166,31 +146,12 @@ impl ProcessExternalAgentRunner {
                     let value = match result {
                         Ok(Reply::Work(work)) => {
                             turn.clock.busy(true);
-                            if strict {
-                                jobs.spawn(async move { (callback, work.await) });
-                                continue;
-                            }
-                            tokio::pin!(work);
-                            let value = tokio::select! {
-                                biased;
-                                _ = stop.cancelled() => {
-                                    route.enter_settle_only();
-                                    settling = true;
-                                    work.await
-                                }
-                                result = &mut work => result,
-                            };
-                            turn.clock.busy(false);
-                            value
+                            jobs.spawn(async move { (callback, work.await) });
+                            continue;
                         }
                         Ok(Reply::Ready(value)) => Ok(value),
                         Err(reason) => Err(reason),
                     };
-                    if settling && !strict {
-                        // Legacy peers expect only the enclosing cancellation, not
-                        // a response for the interrupted serial callback.
-                        return Err(rejected());
-                    }
                     respond(&self.transport, callback, value)?;
                     if turn.completed {
                         return Ok(());

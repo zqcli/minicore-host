@@ -25,15 +25,9 @@ async fn inspect_runtime(
     config: &SessionConfig,
     exclusions: &crate::ToolEnvironmentExclusions,
 ) -> Result<ExternalDriverRuntimeInspect, Fault> {
-    let raw = config.external_agent.as_deref();
-    if driver.supports_async_config_inspect() {
-        return driver.inspect_runtime_async(raw, exclusions).await;
-    }
-    Ok(ExternalDriverRuntimeInspect {
-        recovery_scope: driver.recovery_scope(raw, exclusions)?,
-        profile_name: None,
-        idle_timeout: None,
-    })
+    driver
+        .inspect_runtime_async(config.external_agent.as_deref(), exclusions)
+        .await
 }
 
 fn external_cwd(workspace: Option<&crate::workspace::Workspace>) -> Result<PathBuf, Fault> {
@@ -372,20 +366,13 @@ impl ProductionResources {
             tool_specs,
             model_timeout: options.model_timeout,
         };
-        // A setup RPC needs a cleanup route before admission. Combined turns
-        // defer binding until the writer commits driver.turn.start.
+        // Defer binding until the writer commits driver.turn.start.
         let runner = if let Some(process_driver) = self.extensions.process_driver(&config.source) {
             let commit_driver = driver.clone();
-            let commit_key = key.clone();
-            let commit_routes = routes.clone();
-            let on_dispatch = Box::new(move || {
-                commit_routes.commit_session(&commit_driver, commit_key, builder_id)
-            });
-            let on_abort = Box::new(move || {
-                routes.close_session_generation(&key.session_id, key.remote_generation);
-            });
+            let on_dispatch =
+                Box::new(move || routes.commit_session(&commit_driver, key, builder_id));
             process_driver
-                .resolve_turn_with_commit(resolve_req, on_dispatch, on_abort, runtime)
+                .resolve_turn_with_commit(resolve_req, Some(on_dispatch), runtime)
                 .await?
         } else {
             let recovery_scope = resolve_req.recovery_scope.clone();

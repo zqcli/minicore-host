@@ -203,24 +203,19 @@ pub(super) fn validate(result: &InitializeResult, grants: &ExtensionGrants) -> R
         return Err(invalid("ungranted extension capability"));
     }
     if let Some(driver) = &result.driver {
-        if driver.chunked_history_import && !driver.structured_history_replay {
-            return Err(invalid(
-                "chunked history import requires structured history replay",
-            ));
+        if !driver.strict_recovery {
+            return Err(invalid("v4 process drivers require strict_recovery: true"));
         }
-        let durable =
-            driver.resume_capability == minicore_host_protocol::ExternalResumeCapability::Durable;
-        if driver.strict_recovery {
-            if !durable {
-                return Err(invalid("strict recovery requires durable resume"));
-            }
-            if driver.separate_session_prepare || driver.structured_history_replay {
-                return Err(invalid(
-                    "strict recovery forbids separate session prepare and structured history replay",
-                ));
-            }
-        } else if durable && driver.resume_domain.is_none() {
-            return Err(invalid("durable resume requires a resume domain"));
+        if driver.resume_capability != minicore_host_protocol::ExternalResumeCapability::Durable {
+            return Err(invalid("strict recovery requires durable resume"));
+        }
+        if driver.separate_session_prepare
+            || driver.structured_history_replay
+            || driver.chunked_history_import
+        {
+            return Err(invalid(
+                "strict recovery forbids separate session prepare and structured history import",
+            ));
         }
         if let Some(domain) = &driver.resume_domain
             && (domain.trim().is_empty() || domain.len() > 128 || domain.contains(char::is_control))
@@ -577,7 +572,11 @@ fn strict_recovery_requires_durable_resume_without_prepare_or_replay() {
     assert!(check(json!({"strict_recovery":true})).is_err());
     let strict = json!({"resume_capability":"durable", "strict_recovery":true});
     check(strict.clone()).unwrap();
-    for field in ["separate_session_prepare", "structured_history_replay"] {
+    for field in [
+        "separate_session_prepare",
+        "structured_history_replay",
+        "chunked_history_import",
+    ] {
         let mut driver = strict.clone();
         driver[field] = json!(true);
         assert!(check(driver).is_err());

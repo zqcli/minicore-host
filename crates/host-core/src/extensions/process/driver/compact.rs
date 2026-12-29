@@ -78,7 +78,7 @@ impl ProcessExternalAgentDriver {
             let request = self.transport.driver_request::<_, CompactReply>(
                 "driver.session.compact",
                 &params,
-                (cancel.clone(), grace(self.caps.strict_recovery)),
+                (cancel.clone(), DRIVER_CANCEL_GRACE),
                 Some((route.token.clone(), Box::new(|| {}))),
                 on_dispatch,
             );

@@ -64,12 +64,10 @@ fn runner(transport: Arc<ProcessTransport>, calls: Arc<AtomicUsize>) -> ProcessE
             tool_specs: vec![],
             model_timeout: Duration::from_secs(10),
         },
-        strict: true,
         idle: Some(Duration::from_secs(4)),
         usage: source("test".into(), None),
         phase: Mutex::new(Phase::New(None)),
         bootstrap: Mutex::new(None),
-        on_abort: None,
     }
 }
 

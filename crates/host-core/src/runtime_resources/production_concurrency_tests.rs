@@ -332,24 +332,50 @@ async fn delegated_and_independent_turns_share_the_pinned_external_prefix() {
     let script = r#"
 import json, sys
 def write(**frame):
-    print(json.dumps(dict(jsonrpc='2.0', **frame)))
+    print(json.dumps(dict(jsonrpc='2.0', **frame)), flush=True)
+def call(token, method, **fields):
+    write(id=method, method=method, params=dict(callback_token=token, **fields))
+    reply = json.loads(sys.stdin.readline())
+    assert reply['id'] == method and 'result' in reply, reply
+    return reply['result']
 for line in sys.stdin:
     frame = json.loads(line)
     method = frame['method']
     if method == 'ext.shutdown': break
     if method == 'driver.session.close': continue
     if method == 'ext.initialize':
-        result = dict(ext_protocol_version=4, driver=dict(system_prompt_append=True))
+        result = dict(
+            ext_protocol_version=4,
+            driver=dict(
+                resume_capability='durable',
+                strict_recovery=True,
+                resume_domain='fixture',
+                system_prompt_append=True,
+            ),
+        )
+    elif method == 'driver.config.inspect':
+        p = frame['params']
+        result = (
+            dict(normalized_config=p.get('external_agent'))
+            if p['mode'] == 'validate'
+            else dict(recovery_scope='fixture')
+        )
     else:
         assert method == 'driver.turn.start'
         p = frame['params']
+        token = p['callback_token']
+        remote = 'remote-' + p['session_id']
+        if p['resume_remote_session_id'] is None:
+            call(token, 'turn.remote_creation', action='begin')
+            call(token, 'turn.remote_creation', action='bind', remote_session_id=remote)
+        else:
+            assert p['resume_remote_session_id'] == remote
+        call(token, 'turn.dispatched')
         with open(sys.argv[1], 'a') as f: print(json.dumps(p['system_prompt_append']), file=f)
-        write(method='turn.delta', params=dict(callback_token=p['callback_token'],channel='text',delta='ok'))
-        write(id='wave', method='turn.wave_finish', params=dict(callback_token=p['callback_token']))
-        assert 'result' in json.loads(sys.stdin.readline())
-        write(id='done', method='turn.try_complete', params=dict(callback_token=p['callback_token']))
-        assert json.loads(sys.stdin.readline())['result']['completed']
-        result = dict(delivery='delivered', continuity_confirmed=False)
+        call(token, 'turn.delta', channel='text', delta='ok')
+        call(token, 'turn.wave_finish')
+        assert call(token, 'turn.try_complete')['completed']
+        result = dict(delivery='delivered', continuity_confirmed=True, remote_session_id=remote)
     write(id=frame['id'], result=result)
 "#;
     let builder = HostResourceBuilder::builtins().unwrap();

@@ -86,17 +86,19 @@ for line in sys.stdin:
         assert {'driver.strict_recovery','driver.idle_timeout','driver.host_tool_cancel'} <= set(caps)
         driver = dict(resume_capability='durable', strict_recovery=True, idle_timeout=True,
                       compaction=True, approval=True, system_prompt_append=True)
-        if mode in ('legacy','prepare'):
-            driver = dict(resume_capability='durable', resume_domain='legacy', system_prompt_append=True)
-            if mode == 'prepare':
-                driver.update(separate_session_prepare=True, strict_recovery=False)
+        assert not {'driver.session.prepare','driver.history.import'}.intersection(caps)
+        if mode == 'non_strict':
+            driver.update(strict_recovery=False, resume_domain='legacy')
+            witness = signal()
+        if mode == 'driver_array':
+            driver = [False, False, False, False, 'durable', False, False, False, True, False, None]
+            witness = signal()
         if mode in ('separate_session_prepare','structured_history_replay'):
             driver[mode] = True
             witness = signal()
         result = dict(ext_protocol_version=4, driver=driver,
                       tools=[dict(name='strict_echo',description='echo',input_schema={'type':'object'})])
     elif method == 'driver.config.inspect':
-        assert mode not in ('legacy','prepare')
         config = p.get('external_agent')
         if p['mode'] == 'validate':
             assert not p.get('excluded_env_vars')
@@ -123,16 +125,6 @@ for line in sys.stdin:
             if mode == 'runtime_array':
                 witness = signal()
                 result = ['scope-A']
-    elif method == 'driver.session.prepare':
-        assert mode == 'prepare'
-        prepare_token = token = p['callback_token']
-        assert isinstance(token, str) and token.strip()
-        assert p['excluded_env_vars'] == ['FIXTURE_OLD']
-        gate()
-        assert call('driver.env_exclusions')['excluded_env_vars'] == ['FIXTURE_NEW','FIXTURE_OLD']
-        call('turn.delta', rejected=True, channel='text', delta='must not reach the Turn')
-        call('turn.execute_host_tool', rejected=True, name='strict_echo', arguments={'hold':False})
-        result = dict(outcome='ready')
     elif method == 'driver.session.compact':
         token = p['callback_token']
         assert token and token != turn_token and p['remote_session_id'] == 'remote-A'
@@ -144,17 +136,7 @@ for line in sys.stdin:
         result = dict(outcome='failed', reason='checkpoint rejected', usage=dict(input_tokens=17))
     else:
         assert method == 'driver.turn.start'
-        if mode == 'prepare':
-            assert prepare_token != p['callback_token']
-            call('driver.env_exclusions', rejected=True)  # The prepare token expired.
         turn_token = token = p['callback_token']
-        if mode in ('legacy','prepare'):
-            call('turn.remote_session', remote_session_id='remote-A')
-            call('turn.delta', channel='text', delta='legacy')
-            call('turn.wave_finish', usage=dict(output_tokens=3))
-            assert call('turn.try_complete')['completed']
-            write(id=frame['id'], result=dict(delivery='delivered', continuity_confirmed=True, remote_session_id='remote-A'))
-            continue
         # A decoder that accepts ['scope-A'] would apply the default timeout.
         # Let it finish normally so this fixture cannot mask the regression.
         if mode != 'runtime_array':
@@ -381,12 +363,29 @@ impl Running {
 }
 
 #[tokio::test]
-async fn old_v4_driver_needs_neither_inspection_nor_explicit_dispatch() {
-    let dir = Directory::new("legacy").await;
-    let run = dir.start().await;
-    run.send();
-    run.expect(TurnOutcome::Completed).await;
-    run.stop().await;
+async fn non_strict_v4_driver_is_rejected_at_handshake() {
+    let dir = Directory::new("non_strict").await;
+    let Err(error) = dir.open().await else {
+        panic!("accepted non-strict driver");
+    };
+    assert!(
+        error.message().contains("strict_recovery: true"),
+        "{error:?}"
+    );
+    dir.assert_candidate_exited().await;
+}
+
+#[tokio::test]
+async fn positional_driver_capabilities_are_rejected_at_handshake() {
+    let dir = Directory::new("driver_array").await;
+    let Err(error) = dir.open().await else {
+        panic!("accepted positional driver capabilities");
+    };
+    assert!(
+        error.message().contains("invalid extension protocol frame"),
+        "{error:?}"
+    );
+    dir.assert_candidate_exited().await;
 }
 
 #[tokio::test]
@@ -488,18 +487,6 @@ async fn runtime_inspection_rejects_a_positional_recovery_scope_before_dispatch(
         .await
         .unwrap();
     assert!(history.is_empty(), "{history:?}");
-    run.stop().await;
-}
-
-#[tokio::test]
-async fn separate_prepare_can_only_query_live_exclusions_until_its_reply() {
-    let dir = Directory::new("prepare").await;
-    let run = dir.start().await;
-    run.send();
-    let mut peer = dir.event().await;
-    run.host.exclude_tool_environment_variable("FIXTURE_NEW");
-    peer.write_all(b"!").await.unwrap();
-    run.expect(TurnOutcome::Completed).await;
     run.stop().await;
 }
 

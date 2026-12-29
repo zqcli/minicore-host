@@ -14,11 +14,9 @@ pub use process::{
 };
 pub use registry::*;
 pub use supervisor::*;
-mod shutdown_tracker;
 
 pub use crate::resources::ExternalAgentCapabilities;
 pub use minicore_host_protocol::OrderedJsonObject;
-pub use shutdown_tracker::ShutdownTracker;
 
 use crate::ToolId;
 use minicore_host_protocol::{Fault, HostIncarnation, SessionId};

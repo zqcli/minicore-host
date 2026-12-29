@@ -6,7 +6,7 @@ mod history;
 mod idle;
 mod inspect;
 mod run;
-use crate::resources::{ExternalPrepareOutcome, ExternalTurnHistoryMode, ExternalTurnSettlement};
+use crate::resources::{ExternalTurnHistoryMode, ExternalTurnSettlement};
 use history::{Phase, TurnReply};
 use std::sync::{
     Mutex,
@@ -16,7 +16,7 @@ use std::sync::{
 use super::{
     fault::{compaction_fault, driver_turn_fault},
     protocol::{DriverCaps, present},
-    transport::{Failure, LONG_CANCEL_GRACE, OnDispatch, ProcessTransport, fault},
+    transport::{Failure, OnDispatch, ProcessTransport, fault},
 };
 use crate::{
     ExternalAgentCompactionRequest, ExternalAgentCompactionResult, ExternalAgentRunner,
@@ -45,13 +45,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-fn grace(strict: bool) -> Duration {
-    if strict {
-        Duration::from_secs(10)
-    } else {
-        LONG_CANCEL_GRACE
-    }
-}
+const DRIVER_CANCEL_GRACE: Duration = Duration::from_secs(10);
 
 pub(crate) struct ProcessExternalAgentDriver {
     id: ExternalAgentId,
@@ -84,18 +78,7 @@ impl ProcessExternalAgentDriver {
     pub(crate) fn resolve_turn_with_commit(
         &self,
         req: ExternalDriverResolveRequest,
-        on_dispatch: OnDispatch,
-        on_abort: Box<dyn Fn() + Send + Sync>,
-        runtime: ExternalDriverRuntimeInspect,
-    ) -> BoxFuture<'_, Result<Arc<dyn ExternalAgentRunner>, Fault>> {
-        self.resolve_turn_inner(req, Some(on_dispatch), Some(on_abort), runtime)
-    }
-
-    fn resolve_turn_inner(
-        &self,
-        req: ExternalDriverResolveRequest,
         on_dispatch: Option<OnDispatch>,
-        on_abort: Option<Box<dyn Fn() + Send + Sync>>,
         runtime: ExternalDriverRuntimeInspect,
     ) -> BoxFuture<'_, Result<Arc<dyn ExternalAgentRunner>, Fault>> {
         Box::pin(async move {
@@ -113,7 +96,6 @@ impl ProcessExternalAgentDriver {
                 capabilities: self.capabilities(),
                 resume_domain: self.caps.resume_domain.clone(),
                 usage: source(req.provider.clone(), runtime.profile_name),
-                strict: self.caps.strict_recovery,
                 idle: self
                     .caps
                     .idle_timeout
@@ -121,7 +103,6 @@ impl ProcessExternalAgentDriver {
                 ctx: req,
                 phase: Mutex::new(Phase::New(on_dispatch)),
                 bootstrap: Mutex::new(None),
-                on_abort,
             }) as Arc<dyn ExternalAgentRunner>)
         })
     }
@@ -160,7 +141,7 @@ impl ExternalAgentDriver for ProcessExternalAgentDriver {
         }
     }
     fn supports_async_config_inspect(&self) -> bool {
-        self.caps.strict_recovery
+        true
     }
     fn normalize_config_async<'a>(
         &'a self,
@@ -176,15 +157,9 @@ impl ExternalAgentDriver for ProcessExternalAgentDriver {
         Box::pin(self.inspect_runtime(config, exclusions))
     }
     fn resume_domain_policy(&self) -> ExternalResumeDomain {
-        if self.caps.strict_recovery && self.caps.resume_domain.is_none() {
-            return ExternalResumeDomain::Unscoped;
-        }
-        match self.caps.resume_capability {
-            minicore_host_protocol::ExternalResumeCapability::None => {
-                ExternalResumeDomain::Required(None)
-            }
-            _ if self.caps.resume_domain.is_none() => ExternalResumeDomain::Unscoped,
-            _ => ExternalResumeDomain::Required(self.caps.resume_domain.clone()),
+        match &self.caps.resume_domain {
+            None => ExternalResumeDomain::Unscoped,
+            Some(domain) => ExternalResumeDomain::Required(Some(domain.clone())),
         }
     }
     fn normalize_config(
@@ -216,7 +191,7 @@ impl ExternalAgentDriver for ProcessExternalAgentDriver {
             if req.recovery_scope.is_none() {
                 req.recovery_scope = runtime.recovery_scope.clone();
             }
-            self.resolve_turn_inner(req, None, None, runtime).await
+            self.resolve_turn_with_commit(req, None, runtime).await
         })
     }
     fn compact_session(
@@ -257,12 +232,10 @@ struct ProcessExternalAgentRunner {
     capabilities: ExternalAgentCapabilities,
     resume_domain: Option<String>,
     ctx: ExternalDriverResolveRequest,
-    strict: bool,
     idle: Option<Duration>,
     usage: ModelUsageSource,
     phase: Mutex<Phase>,
     bootstrap: Mutex<Option<frame::TurnFrame>>,
-    on_abort: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl ExternalAgentRunner for ProcessExternalAgentRunner {
@@ -289,12 +262,6 @@ impl ExternalAgentRunner for ProcessExternalAgentRunner {
         writer: &mut dyn std::io::Write,
     ) -> serde_json::Result<()> {
         self.measure_text_bootstrap_frame(turn_id, packed_prompt, prompt_fragments, writer)
-    }
-    fn prepare_session<'a>(
-        &'a self,
-        request: &'a ExternalAgentTurnRequest,
-    ) -> BoxFuture<'a, ExternalPrepareOutcome> {
-        Box::pin(self.prepare(request))
     }
     fn run_turn(&self, request: ExternalAgentTurnRequest) -> BoxFuture<'_, ExternalTurnSettlement> {
         Box::pin(self.execute(request))

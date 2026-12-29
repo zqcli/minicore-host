@@ -1,4 +1,5 @@
 //! One independent tool package, exercised through both production Turn adapters.
+use crate::support::owners;
 use crate::support::resources::*;
 use futures_util::future::BoxFuture;
 use minicore_host_core::{extensions::*, runtime_resources::HostResourceBuilder, *};
@@ -1165,10 +1166,25 @@ def log(*parts):
     with open(sys.argv[2], 'a', newline='\n') as out: print(*parts, file=out)
 def write(**frame):
     print(json.dumps(dict(jsonrpc='2.0', **frame)))
+def business_frames():
+    # Config inspection remains available even while a Turn or compaction is gated.
+    for line in sys.stdin:
+        frame = json.loads(line)
+        if frame.get('method') != 'driver.config.inspect':
+            yield frame
+            continue
+        p = frame['params']
+        if p['mode'] == 'validate':
+            result = dict(normalized_config=p.get('external_agent'))
+        else:
+            assert p['mode'] == 'runtime'
+            result = dict(recovery_scope='fixture')
+        write(id=frame['id'],result=result)
+frames = business_frames()
 def read():
     global steer
     while True:
-        frame = json.loads(sys.stdin.readline())
+        frame = next(frames)
         if frame.get('method') != 'driver.turn.steer_available': return frame
         assert frame['params'] == {'callback_token':token}
         steer = True
@@ -1186,8 +1202,7 @@ def callback(method, token, bad=False, **params):
         assert reply['error']['code'] == -32602 and 'result' not in reply
     else:
         return reply['result']
-for line in sys.stdin:
-    frame = json.loads(line)
+for frame in frames:
     method, p = frame['method'], frame['params']
     if method == 'ext.shutdown': break
     if mode == 'queued': assert method != 'driver.turn.steer_available'
@@ -1206,7 +1221,7 @@ for line in sys.stdin:
         if plugin == 'mock':
             result['driver'] = dict(system_prompt_append=True,compaction=mode in ('compact','busy','close'),
                 approval=mode in ('approval','disconnect','steer','budget'),dynamic_prompt_fragments=mode=='prompt')
-            result['driver']['resume_capability'] = 'process_local' if mode == 'unscoped' else 'durable'
+            result['driver'].update(resume_capability='durable',strict_recovery=True)
             if mode != 'unscoped':
                 result['driver']['resume_domain'] = 'other' if mode == 'other' else 'fixture'
             if mode == 'close' and len(sys.argv) > 3:
@@ -1225,6 +1240,7 @@ for line in sys.stdin:
         result = dict(fragment='current prompt')
     elif method == 'driver.session.compact':
         assert mode != 'busy'
+        assert p['expected_recovery_scope'] == 'fixture'
         assert p['remote_session_id'] == 'remote-1'
         if mode == 'close':
             log('compact_occupying')
@@ -1256,12 +1272,25 @@ for line in sys.stdin:
     else:
         assert method == 'driver.turn.start' and plugin == 'mock'
         token = p['callback_token']
+        steer = False
+        assert p['expected_recovery_scope'] == 'fixture'
         if mode in ('other','unscoped'):
             assert p['resume_remote_session_id'] is None and 'first' in p['input_messages'][0]['content']
         assert token != previous and p['input_messages'][0]['content'] and p['session_id'] and p['turn_id']
         assert isinstance(p['system_prompt_append'],str) and p['host_tool_specs'][0]['name'] == 'extension_echo'
         assert p['approval_mode'] == ('ask' if mode == 'budget' else 'auto')
         assert p['prompt_fragments'] == (['current prompt'] if mode == 'prompt' else [])
+        resume = p['resume_remote_session_id']
+        if mode == 'close':
+            assert resume == ('remote-1' if p.get('external_agent') == {'profile':'changed'} else None)
+        elif mode not in ('queued','busy'):
+            assert resume == ('remote-1' if previous is not None or mode == 'next' else None)
+        if resume is None:
+            callback('remote_creation',token,action='begin')
+            callback('remote_creation',token,action='bind',remote_session_id='remote-1')
+        else:
+            assert resume == 'remote-1'
+        callback('dispatched',token)
         if mode == 'budget':
             assert callback('request_approval',token,call_id='a',tool_name='peer',
                 prompt='Confirm',risk='medium') == {'approved':True}
@@ -1269,7 +1298,7 @@ for line in sys.stdin:
             for step in ('first','second'):
                 callback('delta',token,channel='text',delta=step)
                 log(step)
-                signal = json.loads(sys.stdin.readline()) if step == 'first' else read()
+                signal = next(frames) if step == 'first' else read()
                 if step == 'first':
                     assert signal['method'] == 'driver.turn.steer_available'
                     assert callback('claim_steering',token)['steering'] == 'continue'
@@ -1281,25 +1310,23 @@ for line in sys.stdin:
         if mode == 'queued':
             if previous is None:
                 with open(sys.argv[2],'w') as f: print('holding',file=f)
-            signal = json.loads(sys.stdin.readline())
-            assert signal['method'] == 'driver.turn.steer_available' and signal['params'] == {'callback_token':token}
+            if not steer:
+                signal = next(frames)
+                assert signal['method'] == 'driver.turn.steer_available' and signal['params'] == {'callback_token':token}
             if previous is None:
                 callback('execute_host_tool','forged',bad=True,name='extension_echo',arguments={'block':False})
                 callback('claim_steering','forged',bad=True)
             assert callback('claim_steering',token)['steering'] == 'continue'
-        if mode == 'busy':
-            if previous is None:
-                callback('remote_session',token,remote_session_id='remote-1')
-            else:
-                write(method='turn.execute_host_tool',id='hold',params=dict(
-                    callback_token=token,name='extension_echo',arguments={'block':False}))
-                request = read()
-                assert request['method'] == 'tools.call'
-                with open(sys.argv[2],'w') as f: print('busy',file=f)
-                assert read()['method'] == '$/cancelRequest'
-                write(id=request['id'],result=dict(status='failed',output='cancelled'))
-                write(id=frame['id'],result=dict(delivery='delivered', continuity_confirmed=False))
-                continue
+        if mode == 'busy' and previous is not None:
+            write(method='turn.execute_host_tool',id='hold',params=dict(
+                callback_token=token,name='extension_echo',arguments={'block':False}))
+            request = read()
+            assert request['method'] == 'tools.call'
+            with open(sys.argv[2],'w') as f: print('busy',file=f)
+            assert read()['method'] == '$/cancelRequest'
+            write(id=request['id'],result=dict(status='failed',output='cancelled'))
+            write(id=frame['id'],result=dict(delivery='delivered', continuity_confirmed=False))
+            continue
         if mode in ('hang','next'):
             # The old process holds this lock until exit. Its successor must acquire
             # it immediately, without a POSIX-only PID probe or waiting out a race.
@@ -1333,7 +1360,7 @@ for line in sys.stdin:
                 callback('delta',token,channel='text',delta='before steer')
                 callback('wave_finish',token)
                 if not steer:
-                    signal = json.loads(sys.stdin.readline())
+                    signal = next(frames)
                     assert signal['method'] == 'driver.turn.steer_available' and signal['params'] == {'callback_token':token}
                 claimed = callback('claim_steering',token)
                 assert claimed == {'steering': 'continue'}
@@ -1341,7 +1368,6 @@ for line in sys.stdin:
             callback('execute_host_tool',previous or 'forged',bad=True,name='extension_echo',arguments={'block':False})
             callback('request_approval',token,bad=True,call_id='a',tool_name='peer',prompt='prompt',risk='medium')
         elif mode == 'close':
-            assert p['resume_remote_session_id'] is None
             if 'hold' in p['input_messages'][0]['content']:
                 # This sibling pins the retiring generation until it receives
                 # the first Session's close on this same connection.
@@ -1355,14 +1381,7 @@ for line in sys.stdin:
                 assert cancel['method'] == '$/cancelRequest'
                 write(id=frame['id'],result=dict(delivery='delivered', continuity_confirmed=False))
                 continue
-            else:
-                callback('remote_session',token,remote_session_id='remote-1')
         elif mode not in ('queued','busy'):
-            if previous is None or mode == 'compact':
-                assert p['resume_remote_session_id'] is None
-                callback('remote_session',token,remote_session_id='remote-1')
-            else:
-                assert p['resume_remote_session_id'] == 'remote-1'
             callback('observed_tool_start',token,call_id='a',name='observed',arguments={})
             if mode == 'plain':
                 callback('context_usage',token,used_tokens=100,window_tokens=200)
@@ -1393,7 +1412,7 @@ for line in sys.stdin:
             callback('wave_finish',token)
         assert callback('try_complete',token)['completed']
         if mode == 'security':
-            callback('remote_session',token,bad=True,remote_session_id='tampered')
+            callback('remote_creation',token,bad=True,action='bind',remote_session_id='tampered')
         previous = token
         result = dict(delivery='delivered', continuity_confirmed=True, remote_session_id='remote-1')
     write(id=frame['id'],result=result)
@@ -1842,15 +1861,7 @@ async fn close_pinned_session_after_reload(fresh_builder: bool) {
     }
 
     let probe = sibling(&host, &caller, &target).await;
-    host.session_close(
-        &caller,
-        SessionCloseRequest {
-            binding: BindingExpectation::Current {},
-            target: target.session_id.clone().into(),
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
+    owners::close_session(&host, &caller, &target).unwrap();
     wait_for_event(&old, &format!("closed {}", target.session_id)).await;
     assert_driver_completed(&host, &caller, &pinned, 1).await;
     // A later start on B fences any close notification queued for B.
@@ -1935,15 +1946,7 @@ async fn presend_cancelled_turn_does_not_steal_previous_process_close_route() {
     let turns = settled(&host, &caller, &target, 2).await;
     assert_eq!(turns[1].outcome, Some(TurnOutcome::Cancelled));
 
-    host.session_close(
-        &caller,
-        SessionCloseRequest {
-            binding: BindingExpectation::Current {},
-            target: target.session_id.clone().into(),
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
+    owners::close_session(&host, &caller, &target).unwrap();
     wait_for_event(&old, &format!("closed {}", target.session_id)).await;
     assert_driver_completed(&host, &caller, &pinned, 1).await;
 
@@ -2074,15 +2077,7 @@ async fn presend_cancelled_compaction_does_not_steal_previous_process_close_rout
     .unwrap();
     assert!(matches!(target_result, CompactionOutcome::Cancelled {}));
 
-    host.session_close(
-        &caller,
-        SessionCloseRequest {
-            binding: BindingExpectation::Current {},
-            target: target.session_id.clone().into(),
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
+    owners::close_session(&host, &caller, &target).unwrap();
     wait_for_event(&old, &format!("closed {}", target.session_id)).await;
     assert_driver_completed(&host, &caller, &pinned, 1).await;
 
@@ -2295,15 +2290,7 @@ async fn exercise_independent_builder_close(run_second_turn_on_new_builder: bool
     let mut states = host
         .session_states(&caller, &SessionTarget::from(&target))
         .unwrap();
-    host.session_close(
-        &caller,
-        SessionCloseRequest {
-            binding: BindingExpectation::Current {},
-            target: target.session_id.clone().into(),
-            operation_id: OperationId::new().unwrap(),
-        },
-    )
-    .unwrap();
+    owners::close_session(&host, &caller, &target).unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match host.session_state(&caller, &SessionTarget::from(&target)) {
@@ -2670,7 +2657,15 @@ async fn cancelled_process_turn_blocks_next_generation_until_reaped() {
     )
     .unwrap();
     wait_for_event(&signal, "cancelled").await;
-    let turns = settled(&host, &caller, &target, 2).await;
+    // Strict v4 drivers hold `DRIVER_CANCEL_GRACE` (10s) before reaping a hung process.
+    let turns = crate::support::settled_turn_infos_within(
+        &host,
+        &caller,
+        &target,
+        2,
+        Duration::from_secs(20),
+    )
+    .await;
     assert_eq!(turns[0].outcome, Some(TurnOutcome::Cancelled));
     assert_eq!(turns[1].outcome, Some(TurnOutcome::Completed));
     let history = crate::support::all_history(&host, &caller, &target)
@@ -2690,21 +2685,46 @@ async fn process_resume_domain_and_required_prompt_are_generation_bound() {
     let caller = connection.caller();
     let target = only_target(&host, &caller);
     send(&host, &caller, &target, "first");
-    assert_driver_completed(&host, &caller, &target, 1).await;
+    let first = &settled(&host, &caller, &target, 1).await[0];
+    assert_eq!(
+        first.outcome,
+        Some(TurnOutcome::Completed),
+        "{:?}",
+        first.fault
+    );
     for (index, mode) in ["required", "other", "unscoped"].into_iter().enumerate() {
         dir.extensions["mock"]["backend"]["process"]["args"][3] = json!(mode);
         dir.apply(&host, &caller).await;
         send(&host, &caller, &target, mode);
         let turns = settled(&host, &caller, &target, index + 2).await;
         let turn = turns.last().unwrap();
+        assert_eq!(turn.outcome, Some(TurnOutcome::Failed));
+        let fault = turn.fault.as_ref().unwrap();
+        assert_eq!(fault.kind(), Some(FaultKind::SessionConfigInvalid));
         if mode == "required" {
-            assert_eq!(turn.outcome, Some(TurnOutcome::Failed));
-            let fault = turn.fault.as_ref().unwrap();
-            assert_eq!(fault.kind(), Some(FaultKind::SessionConfigInvalid));
             assert!(fault.message().contains("prompt.before"), "{fault:?}");
         } else {
-            // A different resume domain must receive history instead of the previous remote ID.
-            assert_eq!(turn.outcome, Some(TurnOutcome::Completed), "{turn:?}");
+            assert!(fault.message().contains("resume domain"), "{fault:?}");
+            // A strict binding cannot cross domains. A fork must bootstrap from history.
+            let fork = host
+                .session_fork(
+                    &caller,
+                    &SessionTarget::from(&target),
+                    SessionForkRequest {
+                        binding: BindingExpectation::Current {},
+                        operation_id: OperationId::new().unwrap(),
+                        anchor: Some(minicore_host_protocol::SessionTreeAnchor::Turn(
+                            first.id.clone(),
+                        )),
+                        placement: SessionForkPlacement::Child,
+                    },
+                )
+                .await
+                .unwrap()
+                .data
+                .session;
+            send(&host, &caller, &fork, mode);
+            assert_driver_completed(&host, &caller, &fork, 1).await;
         }
     }
     stop_fixture(&host, &caller).await;
@@ -2720,8 +2740,7 @@ async fn process_compaction_validates_outcomes_and_waits_for_cancel_usage() {
     send(&host, &caller, &target, "go");
     assert_driver_completed(&host, &caller, &target, 1).await;
     for case in ["compacted", "unchanged", "failed", "cancelled", "invalid"] {
-        // Failed and cancelled compactions discard the unconfirmed remote.
-        // Establish a fresh one before exercising the next driver outcome.
+        // A failed or cancelled compaction drops coverage but retains strict identity.
         if matches!(case, "cancelled" | "invalid") {
             assert!(matches!(
                 host.session_info(&caller, &SessionTarget::from(&target))

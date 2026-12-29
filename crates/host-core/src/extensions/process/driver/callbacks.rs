@@ -138,9 +138,7 @@ impl<'a> Turn<'a> {
                     json!({"excluded_env_vars":self.runner.ctx.environment_exclusions.names()}),
                 ));
             }
-            "turn.remote_creation"
-                if request && self.runner.strict && !self.attempted.load(Ordering::Acquire) =>
-            {
+            "turn.remote_creation" if request && !self.attempted.load(Ordering::Acquire) => {
                 #[derive(Deserialize)]
                 struct Creation {
                     action: String,
@@ -166,20 +164,17 @@ impl<'a> Turn<'a> {
                 }
             }
             "turn.dispatched" if request => {
-                if self.runner.strict {
-                    if self.creation != CreationState::Bound
-                        || self.attempted.load(Ordering::Acquire)
-                        || cancel.is_cancelled()
-                    {
-                        return Err(Invalid);
-                    }
-                    sink.authorize_business_input()?;
-                    self.attempted.store(true, Ordering::Release);
-                    self.clock.progress();
+                if self.creation != CreationState::Bound
+                    || self.attempted.load(Ordering::Acquire)
+                    || cancel.is_cancelled()
+                {
+                    return Err(Invalid);
                 }
+                sink.authorize_business_input()?;
+                self.attempted.store(true, Ordering::Release);
+                self.clock.progress();
             }
-            _ if self.runner.strict
-                && !self.attempted.load(Ordering::Acquire)
+            _ if !self.attempted.load(Ordering::Acquire)
                 && !matches!(
                     callback.method.as_str(),
                     "turn.context_usage" | "turn.title" | "turn.external_compaction"
@@ -196,9 +191,7 @@ impl<'a> Turn<'a> {
                     #[serde(rename = "callback_token")]
                     _token: String,
                     kind: ProgressKind,
-                    #[serde(default)]
                     call_id: Option<String>,
-                    #[serde(default)]
                     awaiting_older: Option<bool>,
                 }
                 #[derive(Deserialize, PartialEq, Eq)]
@@ -240,18 +233,6 @@ impl<'a> Turn<'a> {
                     self.clock.progress();
                 }
                 sink.emit_model_delta(self.index().into(), &channel, &delta);
-            }
-            "turn.remote_session" if request && !self.runner.strict => {
-                #[derive(Deserialize)]
-                struct Remote {
-                    remote_session_id: String,
-                }
-                let remote: Remote = decode(raw)?;
-                sink.register_provisional_remote(
-                    self.runner
-                        .reference(remote.remote_session_id)
-                        .map_err(|_| Invalid)?,
-                );
             }
             "turn.observed_tool_start" => {
                 #[derive(Deserialize)]

@@ -36,9 +36,6 @@ impl ProcessExternalAgentDriver {
         &self,
         raw: Option<&ExternalAgentConfig>,
     ) -> Result<Option<ExternalAgentConfig>, Fault> {
-        if !self.caps.strict_recovery {
-            return self.normalize_config(raw);
-        }
         let result: ConfigValidateResult = self
             .inspect(ConfigInspectParams {
                 mode: ConfigInspectMode::Validate,
@@ -54,13 +51,6 @@ impl ProcessExternalAgentDriver {
         config: Option<&ExternalAgentConfig>,
         exclusions: &crate::ToolEnvironmentExclusions,
     ) -> Result<ExternalDriverRuntimeInspect, Fault> {
-        if !self.caps.strict_recovery {
-            return Ok(ExternalDriverRuntimeInspect {
-                recovery_scope: None,
-                profile_name: None,
-                idle_timeout: None,
-            });
-        }
         let result: ConfigRuntimeResult = self
             .inspect(ConfigInspectParams {
                 mode: ConfigInspectMode::Runtime,

@@ -123,6 +123,7 @@ struct Shared {
     state: Mutex<State>,
     slots: Arc<Semaphore>,
     turn_slots: Arc<Semaphore>,
+    inspect_slots: Arc<Semaphore>,
     cancellation: Notify,
     shutdown: CancellationToken,
     failed: CancellationToken,
@@ -139,6 +140,7 @@ impl Shared {
         };
         self.slots.close();
         self.turn_slots.close();
+        self.inspect_slots.close();
         let deadline = pending
             .values()
             .filter_map(|entry| entry.cancel_deadline)
@@ -300,13 +302,19 @@ impl ProcessTransport {
         self.shared.state.lock().unwrap().failure.clone()
     }
 
+    fn slots_for(&self, method: &str) -> &Arc<Semaphore> {
+        // Turns can await tools on this connection. Inspection must also make
+        // progress while a tool or compaction holds the last ordinary permit.
+        match method {
+            "driver.turn.start" => &self.shared.turn_slots,
+            "driver.config.inspect" => &self.shared.inspect_slots,
+            _ => &self.shared.slots,
+        }
+    }
+
     #[cfg(test)]
-    pub(super) fn take_all_slots(&self, is_turn: bool) -> Vec<OwnedSemaphorePermit> {
-        let slots = if is_turn {
-            &self.shared.turn_slots
-        } else {
-            &self.shared.slots
-        };
+    pub(super) fn take_all_slots(&self, method: &str) -> Vec<OwnedSemaphorePermit> {
+        let slots = self.slots_for(method);
         let mut permits = Vec::new();
         while let Ok(permit) = slots.clone().try_acquire_owned() {
             permits.push(permit);
@@ -479,12 +487,7 @@ impl ProcessTransport {
         cancel: Option<&CancellationToken>,
     ) -> Result<(CancelOnDrop<T>, oneshot::Receiver<Reply>), Failure> {
         let reap_on_failure = cancel.is_some();
-        // A Turn can await a tool and its gate on this very connection.
-        let slots = if method == "driver.turn.start" {
-            &transport.shared.turn_slots
-        } else {
-            &transport.shared.slots
-        };
+        let slots = transport.slots_for(method);
         let permit = match cancel {
             Some(token) => tokio::select! {
                 biased;

@@ -36,9 +36,15 @@ impl ProcessExternalAgentRunner {
         turn_id: &TurnId,
         fragments: &[String],
         resume: Option<&str>,
-        import_id: Option<String>,
     ) -> Result<TurnFrame, Fault> {
-        let mut params = self.session_params(resume)?;
+        let mut params = json!({
+            "session_id": self.ctx.key.session_id,
+            "remote_generation": self.ctx.key.remote_generation,
+            "model": self.ctx.provider_model,
+            "workspace": self.ctx.workspace_cwd.to_str().ok_or_else(rejected)?,
+            "external_agent": self.ctx.external_agent,
+            "resume_remote_session_id": resume,
+        });
         let token = ProcessTransport::turn_token()?;
         params["callback_token"] = json!(token);
         params["turn_id"] = json!(turn_id);
@@ -49,9 +55,6 @@ impl ProcessExternalAgentRunner {
         params["excluded_env_vars"] = json!(self.ctx.environment_exclusions.names());
         params["reasoning"] = json!(self.ctx.reasoning);
         params["input_messages"] = json!([{"role":"user","content":null}]);
-        if let Some(id) = import_id {
-            params["import_id"] = Value::String(id);
-        }
         params["host_tool_specs"] = json!(self.ctx.tool_specs);
         params["system_prompt_append"] = json!(
             self.capabilities
@@ -80,21 +83,14 @@ impl ProcessExternalAgentRunner {
         let mut slot = self.bootstrap.lock().unwrap();
         let frame = match slot.as_mut() {
             Some(frame) => frame,
-            None => slot.insert(
-                self.freeze_frame(turn_id, prompt_fragments, None, None)
-                    .map_err(|fault| {
-                        serde_json::Error::io(std::io::Error::other(fault.message().to_owned()))
-                    })?,
-            ),
+            None => slot.insert(self.freeze_frame(turn_id, prompt_fragments, None).map_err(
+                |fault| serde_json::Error::io(std::io::Error::other(fault.message().to_owned())),
+            )?),
         };
         frame.measure(packed_prompt, writer)
     }
 
-    pub(super) fn start_frame(
-        &self,
-        req: &ExternalAgentTurnRequest,
-        import_id: Option<String>,
-    ) -> Result<TurnFrame, Fault> {
+    pub(super) fn start_frame(&self, req: &ExternalAgentTurnRequest) -> Result<TurnFrame, Fault> {
         let resume = self.resume_id(req)?;
         if let Some(frame) = self.bootstrap.lock().unwrap().take() {
             if !matches!(
@@ -107,6 +103,6 @@ impl ProcessExternalAgentRunner {
             }
             return Ok(frame);
         }
-        self.freeze_frame(&req.turn_id, &req.prompt_fragments, resume, import_id)
+        self.freeze_frame(&req.turn_id, &req.prompt_fragments, resume)
     }
 }

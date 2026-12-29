@@ -78,16 +78,17 @@ impl ProcessTransport {
             state: Mutex::default(),
             slots: Arc::new(Semaphore::new(config.max_concurrency)),
             turn_slots: Arc::new(Semaphore::new(config.max_concurrency)),
+            inspect_slots: Arc::new(Semaphore::new(config.max_concurrency)),
             cancellation: Notify::new(),
             shutdown: CancellationToken::new(),
             failed: CancellationToken::new(),
         });
         let (requests, rx) = mpsc::channel(config.max_concurrency);
-        // Both pools can cancel all outstanding requests at once.
+        // All three pools can cancel their outstanding requests at once.
         let (cancel, controls) = mpsc::channel(
             config
                 .max_concurrency
-                .saturating_mul(2)
+                .saturating_mul(3)
                 .min(Semaphore::MAX_PERMITS),
         );
         let (finished, reaped) = watch::channel(None);

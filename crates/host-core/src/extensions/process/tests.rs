@@ -68,6 +68,10 @@ while True:
         assert 'id' not in req and req['params']['session_id'] and req['params']['remote_generation'] == 7
         closes += 1
         continue
+    if method == 'driver.config.inspect':
+        assert req['params']['mode'] == 'runtime'
+        reply(req, recovery_scope='fixture')
+        continue
     if method == 'driver.turn.start':
         if 'input_messages' in req['params']:
             reply(req, frame_bytes=frame_bytes, request_id=req['id'], token=req['params']['callback_token'])
@@ -672,30 +676,30 @@ async fn cancellation_bypasses_the_only_business_slot() {
 }
 
 #[test]
-fn invalid_history_capabilities_are_rejected_before_registration() {
+fn non_strict_v4_drivers_are_rejected_before_registration() {
     let grants = crate::config::ExtensionGrants {
         driver: true,
         ..Default::default()
     };
     for driver in [
-        json!({"chunked_history_import":true}),
-        json!({"resume_capability":"durable"}),
-        json!({"resume_capability":"durable","resume_domain":" "}),
+        json!({"resume_capability":"durable","resume_domain":"fixture"}),
+        json!({"resume_capability":"durable","resume_domain":"fixture","strict_recovery":false}),
     ] {
         let result: InitializeResult =
             serde_json::from_value(json!({"ext_protocol_version":4,"driver":driver})).unwrap();
-        assert!(adapters::validate(&result, &grants).is_err());
+        let error = adapters::validate(&result, &grants).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            Some(minicore_host_protocol::FaultKind::HostConfigInvalid)
+        );
+        assert!(error.message().contains("strict_recovery: true"));
     }
-    let result:InitializeResult=serde_json::from_value(json!({"ext_protocol_version":4,"driver":{
-        "resume_capability":"durable","resume_domain":"fixture","structured_history_replay":true,"chunked_history_import":true,"separate_session_prepare":true
-    }})).unwrap();
-    adapters::validate(&result, &grants).unwrap();
 }
 
 #[test]
 fn driver_approval_and_model_provider_require_independent_grants() {
     let mut decl: InitializeResult = serde_json::from_value(json!({
-        "ext_protocol_version":4,"driver":{"approval":true},"model_provider":{}
+        "ext_protocol_version":4,"driver":{"approval":true,"strict_recovery":true,"resume_capability":"durable"},"model_provider":{}
     }))
     .unwrap();
     let grants = crate::config::ExtensionGrants {
@@ -1061,15 +1065,34 @@ async fn on_dispatch_is_skipped_for_oversized_and_presend_cancelled_turns() {
 }
 
 #[tokio::test]
+async fn config_inspection_has_its_own_bounded_slots() {
+    let transport = transport(ProcessLogMode::None).await;
+    let _ordinary = transport.take_all_slots("tools.call");
+    let _turns = transport.take_all_slots("driver.turn.start");
+    let method = "driver.config.inspect";
+    let mut permits = transport.take_all_slots(method);
+    assert_eq!(permits.len(), 2);
+    let params = json!({"mode":"runtime"});
+    let mut inspect = Box::pin(transport.short_request::<_, Value>(method, &params, None));
+    assert!(futures_util::poll!(&mut inspect).is_pending());
+    drop(permits.pop().unwrap());
+    // The queued request owns the released permit even before its next poll.
+    assert!(transport.take_all_slots(method).is_empty());
+    assert_eq!(inspect.await.unwrap()["recovery_scope"], "fixture");
+    assert_eq!(transport.take_all_slots(method).len(), 1);
+    transport.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn on_dispatch_runs_without_route_and_skips_saturated_slot_cancellations() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let transport = transport(ProcessLogMode::None).await;
 
-    for (is_turn, method, with_route) in [
-        (true, "driver.turn.start", true),
-        (false, "driver.session.compact", false),
+    for (method, with_route) in [
+        ("driver.turn.start", true),
+        ("driver.session.compact", false),
     ] {
-        let permits = transport.take_all_slots(is_turn);
+        let permits = transport.take_all_slots(method);
         let commits = Arc::new(AtomicUsize::new(0));
         let counter = commits.clone();
         let route = with_route.then(|| transport.turn_route().unwrap());

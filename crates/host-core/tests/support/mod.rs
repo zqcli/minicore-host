@@ -12,10 +12,30 @@ pub mod retirement;
 pub mod session_update;
 
 use minicore_host_core::{
-    CallerContext, HistoryItemData, HistoryRecordData, Host, TurnInfo, TurnResultSnapshot,
+    CallerContext, HistoryItemData, HistoryRecordData, Host, SessionSnapshot, TurnInfo,
+    TurnResultSnapshot,
 };
 use minicore_host_protocol::*;
 use std::time::Duration;
+
+pub async fn pending(host: &Host, caller: &CallerContext, target: &SessionRef) -> SessionSnapshot {
+    let mut changes = host
+        .session_states(caller, &SessionTarget::from(target))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = host
+                .session_state(caller, &SessionTarget::from(target))
+                .unwrap();
+            if !snapshot.data.pending_interactions.is_empty() {
+                return snapshot;
+            }
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("actual Runtime approval waiting point")
+}
 
 /// Wait until `turn_id` is no longer active and its result snapshot is readable.
 pub async fn wait_turn(
@@ -79,10 +99,21 @@ pub async fn settled_turn_infos(
     target: &SessionRef,
     count: usize,
 ) -> Vec<TurnInfo> {
+    settled_turn_infos_within(host, caller, target, count, Duration::from_secs(10)).await
+}
+
+/// Wait up to `limit` for `count` live retained finished turns to settle.
+pub async fn settled_turn_infos_within(
+    host: &Host,
+    caller: &CallerContext,
+    target: &SessionRef,
+    count: usize,
+    limit: Duration,
+) -> Vec<TurnInfo> {
     let mut states = host
         .session_states(caller, &SessionTarget::from(target))
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(limit, async {
         loop {
             let history = all_history(host, caller, target).await.unwrap();
             let state = states.snapshot().unwrap().data;

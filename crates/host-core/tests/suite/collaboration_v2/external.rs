@@ -24,12 +24,24 @@ for line in sys.stdin:
     p=frame['params']
     if method=='ext.initialize':
         assert p['ext_protocol_version']==4
-        result=dict(ext_protocol_version=4,driver=dict(resume_capability='durable',resume_domain='fixture',system_prompt_append=True))
+        result=dict(ext_protocol_version=4,driver=dict(resume_capability='durable',strict_recovery=True,resume_domain='fixture',system_prompt_append=True))
+    elif method=='driver.config.inspect':
+        if p['mode']=='validate':
+            result=dict(normalized_config=p.get('external_agent'))
+        else:
+            assert p['mode']=='runtime'
+            result=dict(recovery_scope='fixture')
     else:
         assert method=='driver.turn.start', method
         sid=p['session_id']
         remote='remote-'+sid
-        call('turn.remote_session',remote_session_id=remote)
+        assert p['expected_recovery_scope']=='fixture'
+        if p['resume_remote_session_id'] is None:
+            call('turn.remote_creation',action='begin')
+            call('turn.remote_creation',action='bind',remote_session_id=remote)
+        else:
+            assert p['resume_remote_session_id']==remote
+        call('turn.dispatched')
         text=p['input_messages'][0]['content']
         if text.startswith('dispatch '):
             _,target,label=text.split()
