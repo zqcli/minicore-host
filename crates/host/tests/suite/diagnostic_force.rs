@@ -2,9 +2,9 @@
 use crate::diagnostic_support::*;
 use minicore_host::HostClient;
 use minicore_host_protocol::*;
-use minicore_host_runtime::diagnostics::{Options, Output, ShutdownOutcome};
+use minicore_host_runtime::diagnostics::{Options, Output};
 use serde_json::Value;
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tracing::instrument::WithSubscriber;
 
@@ -82,16 +82,7 @@ async fn force_upgrade_records_one_actual_claim_without_guessing_a_missing_opera
             .count(),
         1
     );
-    drop(default_guard);
-    assert_eq!(
-        guard.shutdown(Duration::from_secs(2)),
-        ShutdownOutcome::Flushed
-    );
-    let text = std::fs::read_to_string(log).unwrap();
-    let rows: Vec<Value> = text
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let (text, rows) = finish_diagnostics(default_guard, guard, &log);
     let claims: Vec<_> = rows
         .iter()
         .filter(|row| row["event"] == "turn.cancel_claimed" && row["turn_id"] == turn.as_str())

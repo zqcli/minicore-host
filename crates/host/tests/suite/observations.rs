@@ -278,14 +278,7 @@ async fn typed_pipes_and_tls_share_real_scoped_push_snapshots_and_history() {
             .await
             .unwrap();
         assert!(selected.result().initial_states.is_empty());
-        session
-            .send(
-                BindingExpectation::Current {},
-                input("真实输入"),
-                options(2000),
-            )
-            .await
-            .unwrap();
+        send_current(&session, "真实输入", 2000).await;
         started.recv().await.unwrap();
         events[0].send(ModelEvent::text_delta("你a🙂tail")).unwrap();
         finish(&events[0]);
@@ -463,14 +456,7 @@ async fn typed_pipes_and_tls_share_real_scoped_push_snapshots_and_history() {
             .await
             .unwrap();
         let newer = client.session(new_session.session_id.unwrap());
-        newer
-            .send(
-                BindingExpectation::Current {},
-                input("next turn"),
-                options(2000),
-            )
-            .await
-            .unwrap();
+        send_current(&newer, "next turn", 2000).await;
         started.recv().await.unwrap();
         events[1].send(ModelEvent::text_delta("second")).unwrap();
         finish(&events[1]);
@@ -551,14 +537,7 @@ async fn readonly_observers_only_cancel_their_own_stream_and_source_can_be_recla
                 .ended
         );
         drop(first);
-        session
-            .send(
-                BindingExpectation::Current {},
-                input("survive observer"),
-                options(2000),
-            )
-            .await
-            .unwrap();
+        send_current(&session, "survive observer", 2000).await;
         started.recv().await.unwrap();
         events[0].send(ModelEvent::text_delta("kept")).unwrap();
         finish(&events[0]);
@@ -625,14 +604,7 @@ async fn established_stream_has_no_thirty_second_deadline() {
         .unwrap();
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(31)).await;
-    session
-        .send(
-            BindingExpectation::Current {},
-            input("after thirty seconds"),
-            options(2000),
-        )
-        .await
-        .unwrap();
+    send_current(&session, "after thirty seconds", 2000).await;
     started.recv().await.unwrap();
     events[0]
         .send(ModelEvent::text_delta("still live"))
@@ -681,14 +653,7 @@ async fn actual_disconnect_and_key_rotation_publish_control_without_promoting_re
         .await
         .unwrap();
     let session = create(&operator).await;
-    session
-        .send(
-            BindingExpectation::Current {},
-            input("survive rotation"),
-            options(2000),
-        )
-        .await
-        .unwrap();
+    send_current(&session, "survive rotation", 2000).await;
     started.recv().await.unwrap();
     let turn = running(&session).await;
     let old_revision = operator.initial_info().control.revision;
@@ -765,14 +730,7 @@ async fn invalid_wait_option_does_not_locally_end_a_live_rpc_subscription() {
         .await
         .unwrap_err();
     assert!(matches!(error, CallError::Protocol { .. }));
-    session
-        .send(
-            BindingExpectation::Current {},
-            input("normal execution after invalid call"),
-            options(3000),
-        )
-        .await
-        .unwrap();
+    send_current(&session, "normal execution after invalid call", 3000).await;
     starts.recv().await.unwrap();
     events[0]
         .send(ModelEvent::text_delta("still subscribed"))

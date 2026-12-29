@@ -113,14 +113,7 @@ async fn request_eof_before_reader_close_is_clean_and_broken_reader_does_not_can
             serde_json::from_str::<Value>(&line).unwrap()["result"]["subscription_id"].clone();
         assert!(subscription_id.is_string());
 
-        session
-            .send(
-                BindingExpectation::Current {},
-                input("before disconnect"),
-                options(2000),
-            )
-            .await
-            .unwrap();
+        send_current(&session, "before disconnect", 2000).await;
         wait_for("first model start", started.recv()).await.unwrap();
         events[0]
             .send(ModelEvent::text_delta("saved before close"))
@@ -137,14 +130,7 @@ async fn request_eof_before_reader_close_is_clean_and_broken_reader_does_not_can
             }
         })
         .await;
-        session
-            .send(
-                BindingExpectation::Current {},
-                input("accepted before disconnect"),
-                options(2000),
-            )
-            .await
-            .unwrap();
+        send_current(&session, "accepted before disconnect", 2000).await;
         wait_for("second model start", started.recv())
             .await
             .unwrap();

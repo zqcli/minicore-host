@@ -202,14 +202,7 @@ async fn actual_os_pipes_multiplex_cancel_and_queries() {
     let (host, resources) = fixture();
     let (client, server) = stdio_pipes(host.clone()).await;
     let session = create(&client).await;
-    session
-        .send(
-            BindingExpectation::Current {},
-            input("gated Runtime"),
-            options(2_000),
-        )
-        .await
-        .unwrap();
+    send_current(&session, "gated Runtime", 2_000).await;
     resources.model.started.acquire().await.unwrap().forget();
     let turn = running(&session).await;
     assert_eq!(
@@ -469,10 +462,7 @@ async fn os_pipe_frames_have_no_added_application_size_quota_and_shutdown_is_rec
         .await
         .unwrap();
     let text = "x\n".repeat(128_000);
-    let accepted = session
-        .send(BindingExpectation::Current {}, input(&text), options(5_000))
-        .await
-        .unwrap();
+    let accepted = send_current(&session, &text, 5_000).await;
     let inputs = session.inputs(options(5_000)).await.unwrap();
     assert_eq!(inputs.next_turn.len(), 1);
     assert_eq!(inputs.next_turn[0].input.message_id, accepted.message_id);
@@ -657,14 +647,7 @@ async fn dropping_last_client_handle_releases_only_the_connection() {
     let (client, server) = stdio(host.clone()).await;
     let session = create(&client).await;
     let target = session.target();
-    session
-        .send(
-            BindingExpectation::Current {},
-            input("outlive transport"),
-            options(500),
-        )
-        .await
-        .unwrap();
+    send_current(&session, "outlive transport", 500).await;
     resources.model.started.acquire().await.unwrap().forget();
     let turn = running(&session).await;
     drop(client);

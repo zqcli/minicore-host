@@ -4,21 +4,19 @@ use minicore_host::HostClient;
 use minicore_host_core::{BoundResources, Host, ResourceFuture, ResourceResolver};
 use minicore_host_protocol::*;
 use minicore_host_provider::{OpenAiChatConfig, OpenAiChatModel, SecretApiKey};
-use minicore_host_runtime::diagnostics::{Options, Output, ShutdownOutcome};
+use minicore_host_runtime::diagnostics::{Options, Output};
 use minicore_host_runtime::{
     ExecutionConfig, ExecutionOptions,
     model::{Model, ModelDescriptor, ReasoningPreference as RuntimeReasoning},
     prompt::DefaultPromptProvider,
     tools::ToolSet,
 };
-use serde_json::Value;
 use std::{
     collections::BTreeSet,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 use tracing::instrument::WithSubscriber;
 
@@ -169,16 +167,7 @@ async fn preparation_refusal_preserves_original_queued_input_without_invented_tu
     .with_subscriber(dispatch.clone())
     .await;
 
-    drop(default_guard);
-    assert_eq!(
-        guard.shutdown(Duration::from_secs(2)),
-        ShutdownOutcome::Flushed
-    );
-    let text = std::fs::read_to_string(log).unwrap();
-    let rows: Vec<Value> = text
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let (text, rows) = finish_diagnostics(default_guard, guard, &log);
     for (target, fault) in expected {
         let records: Vec<_> = rows
             .iter()

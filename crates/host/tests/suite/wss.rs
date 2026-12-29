@@ -314,14 +314,7 @@ async fn wss_results_and_business_faults_match_typed_and_stdio_reads() {
         .pause(BindingExpectation::Current {}, op_id(), options(500))
         .await
         .unwrap();
-    let accepted = session
-        .send(
-            BindingExpectation::Current {},
-            input("same owner receipt"),
-            options(500),
-        )
-        .await
-        .unwrap();
+    let accepted = send_current(&session, "same owner receipt", 500).await;
     for other in [&typed, &stdio] {
         let other_session = other.session(session.target());
         assert_eq!(
@@ -355,14 +348,7 @@ async fn wss_results_and_business_faults_match_typed_and_stdio_reads() {
     })
     .await
     .unwrap();
-    let accepted = session
-        .send(
-            BindingExpectation::Current {},
-            input("accepted with start error"),
-            options(500),
-        )
-        .await
-        .unwrap();
+    let accepted = send_current(&session, "accepted with start error", 500).await;
     assert_eq!(accepted.result.delivery, Delivery::Accepted);
     assert!(accepted.result.start_error.is_some());
     stdio.close();

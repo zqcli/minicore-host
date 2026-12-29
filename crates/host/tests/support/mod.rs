@@ -191,6 +191,53 @@ pub fn options(ms: u64) -> CallOptions {
         wait_timeout_ms: Some(ms),
     }
 }
+pub async fn send_current(session: &SessionClient, text: &str, ms: u64) -> MessageAccepted {
+    session
+        .send(BindingExpectation::Current {}, input(text), options(ms))
+        .await
+        .unwrap()
+}
+
+pub async fn read_http_request(socket: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+    use tokio::io::AsyncReadExt;
+    let mut reader = BufReader::new(socket);
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut head).await.unwrap(), 0);
+    }
+    let length: usize = head
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().unwrap())
+        })
+        .unwrap();
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).await.unwrap();
+    (head, body)
+}
+
+pub async fn graceful_shutdown(client: &HostClient) {
+    client
+        .shutdown(
+            HostShutdownRequest {
+                operation_id: OperationId::new().unwrap(),
+                strategy: HostShutdownStrategy::Graceful,
+            },
+            options(3000),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.info(options(3000)).await.unwrap().lifecycle != HostLifecycle::Stopped {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 pub fn op_id() -> OperationId {
     OperationId::new().unwrap()
 }

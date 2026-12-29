@@ -2,9 +2,8 @@
 use crate::diagnostic_support::*;
 use minicore_host::HostClient;
 use minicore_host_protocol::*;
-use minicore_host_runtime::diagnostics::{Options, Output, ShutdownOutcome};
-use serde_json::{Value, json};
-use std::time::Duration;
+use minicore_host_runtime::diagnostics::{Options, Output};
+use serde_json::json;
 use tracing::instrument::WithSubscriber;
 
 fn limited() -> Reply {
@@ -84,16 +83,7 @@ async fn actual_model_attempts_usage_and_source_measured_wait_are_turn_bound() {
     .with_subscriber(dispatch.clone())
     .await;
 
-    drop(default_guard);
-    assert_eq!(
-        guard.shutdown(Duration::from_secs(2)),
-        ShutdownOutcome::Flushed
-    );
-    let text = std::fs::read_to_string(&log).unwrap();
-    let rows: Vec<Value> = text
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let (text, rows) = finish_diagnostics(default_guard, guard, &log);
     for (mode, target, turn) in completed {
         let calls: Vec<_> = rows
             .iter()

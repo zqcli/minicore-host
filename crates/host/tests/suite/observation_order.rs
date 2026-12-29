@@ -105,14 +105,7 @@ async fn real_host_notification_before_subscribe_response_is_buffered_without_cl
         })
     };
     let baseline = relay.setup.recv().await.unwrap();
-    session
-        .send(
-            BindingExpectation::Current {},
-            input("before response"),
-            options(2000),
-        )
-        .await
-        .unwrap();
+    send_current(&session, "before response", 2000).await;
     started.recv().await.unwrap();
     events[0].send(ModelEvent::text_delta("先到🙂")).unwrap();
     let event = relay.notification.recv().await.unwrap();
@@ -167,14 +160,7 @@ async fn timed_out_setup_is_cleaned_by_its_late_result_without_closing_shared_co
         )
         .await
         .unwrap();
-    session
-        .send(
-            BindingExpectation::Current {},
-            input("new stream"),
-            options(2000),
-        )
-        .await
-        .unwrap();
+    send_current(&session, "new stream", 2000).await;
     started.recv().await.unwrap();
     events[0].send(ModelEvent::text_delta("fresh")).unwrap();
     assert!(
@@ -242,10 +228,7 @@ async fn actual_utf8_gap_reads_merge_late_overlaps_and_completion_before_tail() 
         )
         .await
         .unwrap();
-    session
-        .send(BindingExpectation::Current {}, input("gaps"), options(2000))
-        .await
-        .unwrap();
+    send_current(&session, "gaps", 2000).await;
     started.recv().await.unwrap();
     let mut deltas = Vec::new();
     for text in ["你", "好🙂", "尾"] {

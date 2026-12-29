@@ -63,14 +63,7 @@ async fn turn_result_carries_original_bound_config_and_current_host_after_update
     let client = HostClient::in_process(host.clone()).unwrap();
     let session = create(&client).await;
     let original = session.info(options(2000)).await.unwrap().config;
-    session
-        .send(
-            BindingExpectation::Current {},
-            input("hold the first turn"),
-            options(2000),
-        )
-        .await
-        .unwrap();
+    send_current(&session, "hold the first turn", 2000).await;
     resources.model.started.acquire().await.unwrap().forget();
     let turn = running(&session).await;
     session
@@ -286,14 +279,7 @@ async fn raw_result_keeps_complete_and_partial_indexes_within_one_turn() {
         )
         .await
         .unwrap();
-    session
-        .send(
-            BindingExpectation::Current {},
-            input("first complete request"),
-            options(2000),
-        )
-        .await
-        .unwrap();
+    send_current(&session, "first complete request", 2000).await;
     resources.model.started.acquire().await.unwrap().forget();
     let turn = running(&session).await;
     let mut identity = None;
@@ -416,14 +402,7 @@ async fn sdk_drop_cleanup_reply_proves_both_pipe_close_orders() {
         let (host, resources) = fixture();
         let owner = HostClient::in_process(host.clone()).unwrap();
         let session = create(&owner).await;
-        session
-            .send(
-                BindingExpectation::Current {},
-                input("real work survives observer cleanup"),
-                options(2000),
-            )
-            .await
-            .unwrap();
+        send_current(&session, "real work survives observer cleanup", 2000).await;
         resources.model.started.acquire().await.unwrap().forget();
         let turn = running(&session).await;
         let (to_server, input) = crate::os_pipe::pipe().await.unwrap();

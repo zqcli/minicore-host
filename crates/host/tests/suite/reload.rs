@@ -8,7 +8,7 @@ use minicore_host_protocol::*;
 use serde_json::{Value, json};
 use std::{io, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     sync::{Semaphore, mpsc},
     task::JoinHandle,
@@ -225,33 +225,8 @@ impl HttpFixture {
         let (send, requests) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            let boundary = loop {
-                if let Some(index) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-                    break index + 4;
-                }
-                let mut chunk = [0; 4096];
-                let count = socket.read(&mut chunk).await.unwrap();
-                assert_ne!(count, 0);
-                bytes.extend_from_slice(&chunk[..count]);
-            };
-            let head = String::from_utf8(bytes[..boundary].to_vec()).unwrap();
-            let length: usize = head
-                .lines()
-                .find_map(|line| {
-                    let (key, value) = line.split_once(':')?;
-                    key.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse().unwrap())
-                })
-                .unwrap();
-            while bytes.len() < boundary + length {
-                let mut chunk = [0; 4096];
-                let count = socket.read(&mut chunk).await.unwrap();
-                assert_ne!(count, 0);
-                bytes.extend_from_slice(&chunk[..count]);
-            }
-            send.send(serde_json::from_slice(&bytes[boundary..boundary + length]).unwrap())
-                .unwrap();
+            let (_, body) = crate::common::read_http_request(&mut socket).await;
+            send.send(serde_json::from_slice(&body).unwrap()).unwrap();
             if let Some(gate) = gate {
                 gate.acquire().await.unwrap().forget();
             }

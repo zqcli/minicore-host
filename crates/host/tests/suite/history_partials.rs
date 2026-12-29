@@ -86,25 +86,6 @@ async fn loaded(session: &SessionClient) {
     .await
     .unwrap();
 }
-async fn stop(client: &HostClient) {
-    client
-        .shutdown(
-            HostShutdownRequest {
-                operation_id: OperationId::new().unwrap(),
-                strategy: HostShutdownStrategy::Graceful,
-            },
-            options(3000),
-        )
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while client.info(options(3000)).await.unwrap().lifecycle != HostLifecycle::Stopped {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-}
 fn assert_context(model: &CaptureModel, index: usize) {
     let requests = model.requests.lock().unwrap();
     let context = serde_json::to_string(requests[index].messages()).unwrap();
@@ -179,14 +160,7 @@ async fn cancelled_partial_keeps_order_through_paging_unload_reload_and_restart(
             .await
             .unwrap();
         drop(observer);
-        session
-            .send(
-                BindingExpectation::Current {},
-                input("first input"),
-                options(3000),
-            )
-            .await
-            .unwrap();
+        send_current(&session, "first input", 3000).await;
         starts.recv().await.unwrap();
         let original = running(&session).await;
         events[0]
@@ -330,14 +304,7 @@ async fn cancelled_partial_keeps_order_through_paging_unload_reload_and_restart(
             .unwrap();
         loaded(&session).await;
         assert_eq!(pages(&session, 100).await, accepted);
-        session
-            .send(
-                BindingExpectation::Current {},
-                input("second input"),
-                options(3000),
-            )
-            .await
-            .unwrap();
+        send_current(&session, "second input", 3000).await;
         starts.recv().await.unwrap();
         let second = running(&session).await;
         assert_context(&model, 1);
@@ -367,7 +334,7 @@ async fn cancelled_partial_keeps_order_through_paging_unload_reload_and_restart(
         for limit in [1, 2, 3] {
             assert_eq!(pages(&session, limit).await, expected);
         }
-        stop(&client).await;
+        graceful_shutdown(&client).await;
         client.close();
         server.await.unwrap().unwrap();
         drop(session);
@@ -442,14 +409,7 @@ async fn cancelled_partial_keeps_order_through_paging_unload_reload_and_restart(
             bytes,
             "reads never rewrite JSONL"
         );
-        session
-            .send(
-                BindingExpectation::Current {},
-                input("after restart"),
-                options(3000),
-            )
-            .await
-            .unwrap();
+        send_current(&session, "after restart", 3000).await;
         starts.recv().await.unwrap();
         let third = running(&session).await;
         assert_context(&model, 2);
@@ -463,7 +423,7 @@ async fn cancelled_partial_keeps_order_through_paging_unload_reload_and_restart(
             &after.as_array().unwrap()[..expected.as_array().unwrap().len()],
             expected.as_array().unwrap()
         );
-        stop(&client).await;
+        graceful_shutdown(&client).await;
         client.close();
         server.await.unwrap().unwrap();
     }

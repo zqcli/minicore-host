@@ -8,26 +8,6 @@ use minicore_host_core::{Host, HostSettings};
 use minicore_host_protocol::*;
 use std::{sync::atomic::Ordering, time::Duration};
 
-async fn stopped(client: &HostClient) {
-    client
-        .shutdown(
-            HostShutdownRequest {
-                operation_id: OperationId::new().unwrap(),
-                strategy: HostShutdownStrategy::Graceful,
-            },
-            options(3000),
-        )
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while client.info(options(3000)).await.unwrap().lifecycle != HostLifecycle::Stopped {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn saved_result_shares_exact_contract_on_typed_stdio_and_wss() {
     let directory = tempfile::tempdir().unwrap();
@@ -54,14 +34,7 @@ async fn saved_result_shares_exact_contract_on_typed_stdio_and_wss() {
         session_id: created.session_id.unwrap(),
     };
     let original = original_client.session(target.clone());
-    original
-        .send(
-            BindingExpectation::Current {},
-            input("actual saved adapter result"),
-            options(3000),
-        )
-        .await
-        .unwrap();
+    send_current(&original, "actual saved adapter result", 3000).await;
     resources.model.started.acquire().await.unwrap().forget();
     let turn = running(&original).await;
     resources.model.finish.add_permits(1);
@@ -70,7 +43,7 @@ async fn saved_result_shares_exact_contract_on_typed_stdio_and_wss() {
     let old_identity = live.identity();
     assert!(live.info().is_some() && live.config().is_some());
     assert!(live.saved_terminal().is_none());
-    stopped(&original_client).await;
+    graceful_shutdown(&original_client).await;
     original_client.close();
     drop(original);
     drop(original_client);
@@ -182,6 +155,6 @@ async fn saved_result_shares_exact_contract_on_typed_stdio_and_wss() {
         .unwrap();
     network.close();
     drop(server);
-    stopped(&local).await;
+    graceful_shutdown(&local).await;
     local.close();
 }

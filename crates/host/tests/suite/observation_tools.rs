@@ -108,14 +108,7 @@ async fn real_file_tool_arguments_output_and_result_cross_os_pipes_and_tls() {
             )
             .await
             .unwrap();
-        session
-            .send(
-                BindingExpectation::Current {},
-                input("read file"),
-                options(2000),
-            )
-            .await
-            .unwrap();
+        send_current(&session, "read file", 2000).await;
         started.recv().await.unwrap();
         call_file(&events[0], &path);
         arrivals.recv().await.unwrap();

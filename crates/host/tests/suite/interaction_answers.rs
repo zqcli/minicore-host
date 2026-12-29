@@ -148,14 +148,7 @@ async fn approval_answers_allow_or_deny_and_survive_operator_replacement_and_pau
             };
             let session = create(&operator).await;
             let mut sub = observed(&operator, &session).await;
-            session
-                .send(
-                    BindingExpectation::Current {},
-                    input("approval"),
-                    options(2000),
-                )
-                .await
-                .unwrap();
+            send_current(&session, "approval", 2000).await;
             started.recv().await.unwrap();
             call(&events[0]);
             let (source, id) = pending(&mut sub).await;
@@ -327,14 +320,7 @@ async fn cancel_before_answer_rejects_it_and_answer_before_cancel_keeps_the_answ
         let (client, server) = stdio_pipes(host).await;
         let session = create(&client).await;
         let mut sub = observed(&client, &session).await;
-        session
-            .send(
-                BindingExpectation::Current {},
-                input("order"),
-                options(2000),
-            )
-            .await
-            .unwrap();
+        send_current(&session, "order", 2000).await;
         started.recv().await.unwrap();
         call(&events[0]);
         let (source, id) = pending(&mut sub).await;
@@ -423,25 +409,11 @@ async fn concurrent_session_interactions_with_reused_tool_ids_answer_only_the_na
     let second = create(&client).await;
     let mut a = observed(&client, &first).await;
     let mut b = observed(&client, &second).await;
-    first
-        .send(
-            BindingExpectation::Current {},
-            input("first"),
-            options(2000),
-        )
-        .await
-        .unwrap();
+    send_current(&first, "first", 2000).await;
     started.recv().await.unwrap();
     call(&events[0]);
     let (source_a, id_a) = pending(&mut a).await;
-    second
-        .send(
-            BindingExpectation::Current {},
-            input("second"),
-            options(2000),
-        )
-        .await
-        .unwrap();
+    send_current(&second, "second", 2000).await;
     started.recv().await.unwrap();
     call(&events[1]);
     let (source_b, id_b) = pending(&mut b).await;
@@ -551,14 +523,7 @@ async fn settle_at_original_deadline(before: BeforeDeadline) {
     let (client, server) = stdio_pipes(host).await;
     let session = create(&client).await;
     let mut sub = observed(&client, &session).await;
-    session
-        .send(
-            BindingExpectation::Current {},
-            input("original deadline"),
-            options(2000),
-        )
-        .await
-        .unwrap();
+    send_current(&session, "original deadline", 2000).await;
     started.recv().await.unwrap();
     call(&events[0]);
     let (source, id) = pending(&mut sub).await;

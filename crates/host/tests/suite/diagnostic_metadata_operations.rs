@@ -2,9 +2,7 @@
 use crate::diagnostic_support::*;
 use minicore_host::HostClient;
 use minicore_host_protocol::*;
-use minicore_host_runtime::diagnostics::{Options, Output, ShutdownOutcome};
-use serde_json::Value;
-use std::time::Duration;
+use minicore_host_runtime::diagnostics::{Options, Output};
 use tracing::instrument::WithSubscriber;
 
 #[tokio::test(flavor = "current_thread")]
@@ -137,16 +135,7 @@ async fn update_and_close_save_errors_preserve_prior_state_and_log_close_failure
     .with_subscriber(dispatch.clone())
     .await;
 
-    drop(default_guard);
-    assert_eq!(
-        guard.shutdown(Duration::from_secs(2)),
-        ShutdownOutcome::Flushed
-    );
-    let text = std::fs::read_to_string(&log).unwrap();
-    let rows: Vec<Value> = text
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let (text, rows) = finish_diagnostics(default_guard, guard, &log);
     for (target, operation, closing) in expected {
         if closing {
             let failures: Vec<_> = rows

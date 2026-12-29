@@ -244,15 +244,7 @@ async fn internal_continuation_repeated_id_settles_persistent_turn_and_shutdown(
 
 async fn reject_duplicate(mode: StorageMode, continuation: bool) {
     let mut fixture = Fixture::new(mode, if continuation { 4 } else { 3 }).await;
-    fixture
-        .session
-        .send(
-            BindingExpectation::Current {},
-            input("identity check"),
-            options(3000),
-        )
-        .await
-        .unwrap();
+    send_current(&fixture.session, "identity check", 3000).await;
     fixture.started().await;
     let turn_id = running(&fixture.session).await;
     call(&fixture.events[0], "first");
@@ -438,11 +430,7 @@ async fn different_public_turns_allow_same_raw_tool_id() {
     let mut fixture = Fixture::new(StorageMode::Persistent, 4).await;
     let mut turns = Vec::new();
     for (index, text) in ["first", "second"].into_iter().enumerate() {
-        fixture
-            .session
-            .send(BindingExpectation::Current {}, input(text), options(3000))
-            .await
-            .unwrap();
+        send_current(&fixture.session, text, 3000).await;
         fixture.started().await;
         let turn = running(&fixture.session).await;
         call(&fixture.events[index * 2], text);
@@ -470,15 +458,7 @@ async fn different_public_turns_allow_same_raw_tool_id() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn partial_id_and_pre_delivery_retry_do_not_reserve_a_tool_identity() {
     let mut fixture = Fixture::new(StorageMode::Persistent, 3).await;
-    fixture
-        .session
-        .send(
-            BindingExpectation::Current {},
-            input("incomplete response"),
-            options(3000),
-        )
-        .await
-        .unwrap();
+    send_current(&fixture.session, "incomplete response", 3000).await;
     fixture.started().await;
     let partial_turn = running(&fixture.session).await;
     invocation(&fixture.events[0], RAW_ID, "never executed");
@@ -503,15 +483,7 @@ async fn partial_id_and_pre_delivery_retry_do_not_reserve_a_tool_identity() {
         .model
         .reject_next_start
         .store(true, Ordering::SeqCst);
-    fixture
-        .session
-        .send(
-            BindingExpectation::Current {},
-            input("explicit next Turn"),
-            options(3000),
-        )
-        .await
-        .unwrap();
+    send_current(&fixture.session, "explicit next Turn", 3000).await;
     fixture.started().await;
     let next_turn = running(&fixture.session).await;
     call(&fixture.events[0], "first");

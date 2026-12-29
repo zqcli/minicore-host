@@ -8,7 +8,7 @@ use minicore_host_core::{
     CallerContext, CompactionActivity, CompactionSource, Host, SessionSnapshot,
 };
 use minicore_host_protocol::*;
-use minicore_host_runtime::diagnostics::{Options, Output, ShutdownOutcome};
+use minicore_host_runtime::diagnostics::{Options, Output};
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex, Weak, mpsc},
@@ -608,16 +608,7 @@ async fn real_compaction_boundaries_preserve_original_saves_identities_and_lock_
             "missing reentry hook {hook}"
         );
     }
-    drop(default_guard);
-    assert_eq!(
-        guard.shutdown(Duration::from_secs(2)),
-        ShutdownOutcome::Flushed
-    );
-    let text = std::fs::read_to_string(&log).unwrap();
-    let rows: Vec<Value> = text
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let (text, rows) = finish_diagnostics(default_guard, guard, &log);
     let automatic_errors: Vec<_> = rows
         .iter()
         .filter(|row| {

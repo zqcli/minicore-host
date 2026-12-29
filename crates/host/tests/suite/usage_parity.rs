@@ -14,14 +14,7 @@ async fn recorded_usage_is_identical_over_embedded_stdio_and_wss() {
     );
     let local = HostClient::in_process(host.clone()).unwrap();
     let session = create(&local).await;
-    session
-        .send(
-            minicore_host_protocol::BindingExpectation::Current {},
-            input("record usage via the actual Runtime"),
-            options(5_000),
-        )
-        .await
-        .unwrap();
+    send_current(&session, "record usage via the actual Runtime", 5_000).await;
     let turn = running(&session).await;
     resources.model.finish.add_permits(1);
     wait_turn(&session, &turn, options(5_000)).await.unwrap();

@@ -3,9 +3,7 @@ use crate::diagnostic_support::*;
 use minicore_host::{HostClient, SessionClient};
 use minicore_host_core::SessionSnapshot;
 use minicore_host_protocol::*;
-use minicore_host_runtime::diagnostics::{LoggingState, Options, Output, ShutdownOutcome};
-use serde_json::Value;
-use std::time::Duration;
+use minicore_host_runtime::diagnostics::{LoggingState, Options, Output};
 use tracing::instrument::WithSubscriber;
 
 async fn blocked(session: &SessionClient) -> SessionSnapshot {
@@ -218,16 +216,7 @@ async fn real_cold_load_and_metadata_failures_keep_business_state_and_record_onl
         .with_subscriber(dispatch.clone())
         .await;
 
-    drop(default_guard);
-    assert_eq!(
-        guard.shutdown(Duration::from_secs(2)),
-        ShutdownOutcome::Flushed
-    );
-    let text = std::fs::read_to_string(&log).unwrap();
-    let rows: Vec<Value> = text
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let (text, rows) = finish_diagnostics(default_guard, guard, &log);
     let read: Vec<_> = rows
         .iter()
         .filter(|row| row["event"] == "session.history_read_failed")

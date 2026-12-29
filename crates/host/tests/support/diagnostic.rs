@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     net::TcpListener,
     sync::{Semaphore, watch},
     task::JoinHandle,
@@ -177,6 +177,24 @@ impl Subscriber for DiagnosticEmission {
     fn current_span(&self) -> tracing_core::span::Current {
         self.inner.current_span()
     }
+}
+
+pub fn finish_diagnostics(
+    default_guard: tracing::dispatcher::DefaultGuard,
+    guard: minicore_host_runtime::diagnostics::Guard,
+    log: &std::path::Path,
+) -> (String, Vec<Value>) {
+    drop(default_guard);
+    assert_eq!(
+        guard.shutdown(Duration::from_secs(2)),
+        minicore_host_runtime::diagnostics::ShutdownOutcome::Flushed
+    );
+    let text = std::fs::read_to_string(log).unwrap();
+    let rows = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    (text, rows)
 }
 
 pub fn options() -> CallOptions {
@@ -431,36 +449,12 @@ impl Http {
         let task = tokio::spawn(async move {
             for reply in replies {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut bytes = Vec::new();
-                let boundary = loop {
-                    if let Some(at) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-                        break at + 4;
-                    }
-                    let mut chunk = [0; 4096];
-                    let read = socket.read(&mut chunk).await.unwrap();
-                    assert_ne!(read, 0);
-                    bytes.extend_from_slice(&chunk[..read]);
-                };
-                let head = std::str::from_utf8(&bytes[..boundary]).unwrap();
+                let (head, body) = crate::common::read_http_request(&mut socket).await;
                 assert!(head.contains(&format!("Bearer {KEY}")));
-                let length: usize = head
-                    .lines()
-                    .find_map(|line| {
-                        let (key, value) = line.split_once(':')?;
-                        key.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse().unwrap())
-                    })
-                    .unwrap();
-                while bytes.len() < boundary + length {
-                    let mut chunk = [0; 4096];
-                    let read = socket.read(&mut chunk).await.unwrap();
-                    assert_ne!(read, 0);
-                    bytes.extend_from_slice(&chunk[..read]);
-                }
                 captured
                     .lock()
                     .unwrap()
-                    .push(serde_json::from_slice(&bytes[boundary..boundary + length]).unwrap());
+                    .push(serde_json::from_slice(&body).unwrap());
                 accepted.add_permits(1);
                 if let Some(gate) = reply.gate {
                     gate.acquire().await.unwrap().forget();

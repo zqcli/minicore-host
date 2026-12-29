@@ -3,9 +3,8 @@ use crate::diagnostic_support::*;
 use minicore_host::HostClient;
 use minicore_host_core::Host;
 use minicore_host_protocol::*;
-use minicore_host_runtime::diagnostics::{Options, Output, ShutdownOutcome};
+use minicore_host_runtime::diagnostics::{Options, Output};
 use serde_json::{Value, json};
-use std::time::Duration;
 use tracing::instrument::WithSubscriber;
 
 const SCRIPT: &str = "printf 'PRIVATE_TOOL_STDOUT'; printf 'PRIVATE_TOOL_STDERR' >&2; exit 7";
@@ -81,16 +80,7 @@ async fn actual_tool_completion_and_process_exit_keep_original_ids_and_exclude_p
     assert_eq!(command["exit_code"], 7);
     assert_eq!(command["process_waited"], true);
     assert_eq!(command["cleanup_confirmed"], true);
-    drop(default_guard);
-    assert_eq!(
-        guard.shutdown(Duration::from_secs(2)),
-        ShutdownOutcome::Flushed
-    );
-    let text = std::fs::read_to_string(&log).unwrap();
-    let rows: Vec<Value> = text
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let (text, rows) = finish_diagnostics(default_guard, guard, &log);
     let process: Vec<_> = rows
         .iter()
         .filter(|row| row["event"] == "tool.process_observed")

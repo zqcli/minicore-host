@@ -2,9 +2,8 @@
 use crate::diagnostic_support::*;
 use minicore_host::HostClient;
 use minicore_host_protocol::*;
-use minicore_host_runtime::diagnostics::{Options, Output, ShutdownOutcome};
-use serde_json::Value;
-use std::{sync::Arc, time::Duration};
+use minicore_host_runtime::diagnostics::{Options, Output};
+use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tracing::instrument::WithSubscriber;
 
@@ -107,16 +106,7 @@ async fn close_and_delete_records_cross_all_admission_layers_once_with_the_origi
     .with_subscriber(dispatch.clone())
     .await;
 
-    drop(default_guard);
-    assert_eq!(
-        guard.shutdown(Duration::from_secs(2)),
-        ShutdownOutcome::Flushed
-    );
-    let text = std::fs::read_to_string(&log).unwrap();
-    let rows: Vec<Value> = text
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let (text, rows) = finish_diagnostics(default_guard, guard, &log);
     for (target, turn, operation) in closed {
         for name in ["session.close_accepted", "turn.cancel_claimed"] {
             let events: Vec<_> = rows

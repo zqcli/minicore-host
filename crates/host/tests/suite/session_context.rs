@@ -31,14 +31,7 @@ async fn exercise(client: HostClient, reader: HostClient, resources: Arc<Fixture
             .map(|u| u.raw_item_index),
         None
     );
-    session
-        .send(
-            BindingExpectation::Current {},
-            input("queued, not context history"),
-            options(2000),
-        )
-        .await
-        .unwrap();
+    send_current(&session, "queued, not context history", 2000).await;
     let queued = session.context(options(2000)).await.unwrap();
     assert_eq!(queued.data.queued_inputs.next_turn, 1);
     assert_eq!(queued.data.queued_inputs.next_step, 0);

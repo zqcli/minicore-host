@@ -1,11 +1,11 @@
 //! Real Host setup over OS pipes and authenticated loopback TLS/WebSocket.
-use crate::diagnostic_support::{WAIT, host, lock, stop};
+use crate::diagnostic_support::{WAIT, finish_diagnostics, host, lock, stop};
 use crate::wss_common;
 use futures_util::{SinkExt, StreamExt};
 use minicore_host::{HostClient, serve_stdio};
 use minicore_host_core::Host;
 use minicore_host_protocol::{CallError, CallOptions};
-use minicore_host_runtime::diagnostics::{Options, Output, ShutdownOutcome};
+use minicore_host_runtime::diagnostics::{Options, Output};
 use serde_json::Value;
 use std::{
     future::Future,
@@ -13,7 +13,6 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
-    time::Duration,
 };
 use tokio::{io::AsyncWrite, net::TcpListener, sync::oneshot, task::JoinHandle};
 use tracing::instrument::WithSubscriber;
@@ -152,17 +151,8 @@ async fn initialization_deadline_reports_timeout_and_real_drop_separately_on_std
     .with_subscriber(dispatch.clone())
     .await;
 
-    drop(default_guard);
-    assert_eq!(
-        guard.shutdown(Duration::from_secs(2)),
-        ShutdownOutcome::Flushed
-    );
-    let text = std::fs::read_to_string(path).unwrap();
+    let (text, records) = finish_diagnostics(default_guard, guard, &path);
     assert!(!text.contains(wss_common::FIRST));
-    let records: Vec<Value> = text
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
     let client: Vec<_> = records
         .iter()
         .filter(|row| {

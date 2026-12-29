@@ -477,14 +477,7 @@ async fn message_revision_does_not_conflict_but_real_config_revision_does_for_bo
             .await
     });
     entered(&gate.entered).await;
-    session
-        .send(
-            BindingExpectation::Current {},
-            input("ordinary revision"),
-            options(2000),
-        )
-        .await
-        .unwrap();
+    send_current(&session, "ordinary revision", 2000).await;
     gate.release();
     assert_eq!(
         task.await.unwrap().unwrap().result,
@@ -778,14 +771,7 @@ async fn active_turn_and_continuation_keep_actual_old_resources_next_turn_uses_c
     let host = Host::memory(resources.clone()).unwrap();
     let client = HostClient::in_process(host).unwrap();
     let session = create(&client).await;
-    session
-        .send(
-            BindingExpectation::Current {},
-            input("first"),
-            options(2000),
-        )
-        .await
-        .unwrap();
+    send_current(&session, "first", 2000).await;
     entered(&old.model.started).await;
     let turn = running(&session).await;
     session
@@ -805,14 +791,7 @@ async fn active_turn_and_continuation_keep_actual_old_resources_next_turn_uses_c
         .send(BindingExpectation::Current {}, steer, options(2000))
         .await
         .unwrap();
-    session
-        .send(
-            BindingExpectation::Current {},
-            input("next public Turn"),
-            options(2000),
-        )
-        .await
-        .unwrap();
+    send_current(&session, "next public Turn", 2000).await;
     old.model.finish.add_permits(1);
     entered(&old.model.started).await;
     assert_eq!(running(&session).await, turn);

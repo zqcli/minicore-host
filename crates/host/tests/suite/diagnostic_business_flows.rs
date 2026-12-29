@@ -14,11 +14,11 @@ use minicore_host_core::{
 };
 use minicore_host_protocol::*;
 use minicore_host_provider::SecretApiKey;
-use minicore_host_runtime::diagnostics::{Options, Output, ShutdownOutcome};
+use minicore_host_runtime::diagnostics::{Options, Output};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     sync::Semaphore,
     task::JoinHandle,
@@ -88,31 +88,7 @@ impl HeaderHttp {
         let task = tokio::spawn(async move {
             for reply in replies {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut bytes = Vec::new();
-                let boundary = loop {
-                    if let Some(at) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-                        break at + 4;
-                    }
-                    let mut chunk = [0; 4096];
-                    let read = socket.read(&mut chunk).await.unwrap();
-                    assert_ne!(read, 0);
-                    bytes.extend_from_slice(&chunk[..read]);
-                };
-                let head = std::str::from_utf8(&bytes[..boundary]).unwrap();
-                let length: usize = head
-                    .lines()
-                    .find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        k.eq_ignore_ascii_case("content-length")
-                            .then(|| v.trim().parse().unwrap())
-                    })
-                    .unwrap();
-                while bytes.len() < boundary + length {
-                    let mut chunk = [0; 4096];
-                    let read = socket.read(&mut chunk).await.unwrap();
-                    assert_ne!(read, 0);
-                    bytes.extend_from_slice(&chunk[..read]);
-                }
+                crate::common::read_http_request(&mut socket).await;
                 accepted.add_permits(1);
                 if let Some(gate) = reply.gate {
                     gate.acquire().await.unwrap().forget();
@@ -698,17 +674,7 @@ async fn phase1_diagnostics_cover_core_business_flows_without_leaking_private_co
     .await;
 
     let _ = (&data_dir, &config_dir);
-    drop(default_guard);
-    assert_eq!(
-        guard.shutdown(Duration::from_secs(2)),
-        ShutdownOutcome::Flushed
-    );
-
-    let text = std::fs::read_to_string(&log_path).unwrap();
-    let rows: Vec<Value> = text
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let (text, rows) = finish_diagnostics(default_guard, guard, &log_path);
 
     let by_event =
         |name: &str| -> Vec<&Value> { rows.iter().filter(|row| row["event"] == name).collect() };

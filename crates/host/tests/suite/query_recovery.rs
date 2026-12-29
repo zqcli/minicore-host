@@ -34,14 +34,7 @@ async fn original_terminal(
     client: &HostClient,
     resources: &FixtureResources,
 ) -> (TurnSnapshot, u64) {
-    session
-        .send(
-            BindingExpectation::Current {},
-            input("first actual Runtime Turn"),
-            options(5000),
-        )
-        .await
-        .unwrap();
+    send_current(session, "first actual Runtime Turn", 5000).await;
     resources.model.started.acquire().await.unwrap().forget();
     let turn = running(session).await;
     let mut events = client
@@ -223,14 +216,7 @@ async fn finished_transition_owns_a_revision_and_all_queries_keep_it_during_late
         )
         .await
         .unwrap();
-    session
-        .send(
-            BindingExpectation::Current {},
-            input("second Turn"),
-            options(5000),
-        )
-        .await
-        .unwrap();
+    send_current(&session, "second Turn", 5000).await;
     resources.model.started.acquire().await.unwrap().forget();
     let second = running(&session).await;
     assert_ne!(second, finished.source.turn_id);
@@ -292,14 +278,7 @@ async fn persistent_unload_reload_preserves_original_terminal_revision_and_load(
     assert_ne!(loaded.data.load_id, finished.source.load_id);
     assert_saved(&owner, &session, &finished).await;
     assert_saved(&reader, &observed, &finished).await;
-    session
-        .send(
-            BindingExpectation::Current {},
-            input("new residency Turn"),
-            options(5000),
-        )
-        .await
-        .unwrap();
+    send_current(&session, "new residency Turn", 5000).await;
     resources.model.started.acquire().await.unwrap().forget();
     let next = running(&session).await;
     assert_saved(&reader, &observed, &finished).await;
@@ -418,14 +397,7 @@ async fn retained_query_cleanup_proves_both_pipe_close_orders() {
             );
         }
         assert_retained(&owner, &session, &finished, &original).await;
-        session
-            .send(
-                BindingExpectation::Current {},
-                input("work after observer teardown"),
-                options(5000),
-            )
-            .await
-            .unwrap();
+        send_current(&session, "work after observer teardown", 5000).await;
         resources.model.started.acquire().await.unwrap().forget();
         let next = running(&session).await;
         resources.model.finish.add_permits(1);
