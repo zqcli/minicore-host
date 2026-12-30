@@ -1,7 +1,7 @@
 # MiniCore Host protocol foundation
 
 > - **Purpose**: Shared wire DTOs, IDs, Fault registry (`src/fault.rs`), and canonical 61-method RPC catalog (`src/catalog.rs`).
-> - **Baseline**: `0.27.2` · **Updated**: `2026-12-30`
+> - **Baseline**: `0.28.0` · **Updated**: `2026-12-30`
 > - **Update when**: Public wire DTOs, ID grammars, Fault kinds, or RPC catalog entries change.
 
 Shared value contracts for the design in [SPEC.md](../../SPEC.md).
@@ -48,9 +48,11 @@ keep their requests, facts, and receipts together:
   `expected_session_revision`; `host` scope rejects both.
 - [`ownership.rs`](src/ownership.rs) contains `SessionOrigin` and the recorded
   `DelegationAssociation` shared across queues, history and observations. Its
-  optional `terminal` distinguishes a Turn outcome from a failure before execution.
+  optional `parent_task_message_id` links nested tasks and its single optional
+  `terminal` distinguishes a Turn outcome from a failure before execution.
 - [`delegation.rs`](src/delegation.rs) defines `session.delegate` acceptance,
-  per-Turn model and reasoning overrides, and `session.delegations` snapshots.
+  per-Turn model and reasoning overrides, and `session.delegations` snapshots
+  (with `parent_task_message_id` and `DelegationSnapshot::to_association()`).
   Execution status and result delivery to the caller are independent.
 - [`rebind.rs`](src/rebind.rs) defines binding previews, changes and reconciliation.
   Use `blocking_kinds` for control flow and `blocking_reasons` for display.
@@ -220,11 +222,13 @@ No standalone workspace, lockfile or local Runtime patch is required.
 
 ## Stable history observation
 
-`HistoryReadRequest` carries `cursor`, positive `limit`, and optional `direction`
-(`forward` by default, `backward` for tail-first reading). `HistoryPageData` returns
-`items`, `next_cursor` and the captured exclusive `upper_bound`. Each page is
-oldest-to-newest, and later appends do not enter the fixed pagination window.
-Cursors bind the actual Session, Host incarnation and requested direction.
+`HistoryReadRequest` carries `cursor`, positive `limit`, optional `direction`
+(`forward` by default, `backward` for tail-first reading), and optional
+`anchor_turn_id` (mutually exclusive with `cursor` for direct active-route Turn
+positioning). `HistoryPageData` returns `items`, `next_cursor` and the captured
+exclusive `upper_bound`. Each page is oldest-to-newest, and later appends do not
+enter the fixed pagination window. Cursors bind the actual Session, Host
+incarnation and requested direction.
 
 Core history records expose original native positions and applicable Turn/response
 identity, with UTC owner timestamps. Bound-input and completion events and saved

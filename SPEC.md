@@ -1,8 +1,8 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.27.2` · **Updated**: `2026-12-30`
+> - **Baseline**: `0.28.0` · **Updated**: `2026-12-30`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
-**设计基线：0.27.2｜2026-12-30。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。Host 原生支持跨 Session 通讯与单 Turn 委派，委派受理、执行和结果投递分别表达。所有 Session 遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
+**设计基线：0.28.0｜2026-12-30。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。Host 原生支持跨 Session 通讯与单 Turn 委派，委派受理、执行和结果投递分别表达。所有 Session 遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `agent_name`、`role`、`relation` 与 `message_kind`（不再包含已废弃的 `member` 字段），Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
 
 阅读主线：先确定对象和直接所有者，再看创建、输入、执行、工具结果交接与关闭，最后核对接口、观察、错误和验收。每类规则在对应章节集中定义，接口目录只维护一份；验收章节保留用于验证这些规则的场景。
 
@@ -158,7 +158,7 @@ Agent 和 Session 的可选 `external_agent` 配置仅适用于外部源；更�
 
 AGY 独立通过 ACP 传递工作目录；支持 `systemPrompt.append` 时追加非空的 Host、Role、Agent 指令及适用的协作上下文，不拼入原生 `<workspace_context>`。Host 直接向外部驱动传递工具声明 `tool_specs`，不再把会话上下文拼入 MCP `agent` 工具描述。
 
-`mode` 只规定数据是否持久化。`SessionRecord.data.created_by_session_id` 独立记录创建方，即使创建时未派发任务也保留；持久会话随元数据落盘。`data.parent` 记录首次受理委派的来源，供用量等查询使用，不可据此推断创建权或恢复运行期委派。
+`mode` 只规定数据是否持久化。`SessionRecord.data.created_by_session_id` 独立记录创建方，即使创建时未派发任务也保留；持久会话随 `schema_version: 5` 元数据落盘。会话元数据不再保存已废弃的 `data.parent` 字段，受理委派不改变会话的创建归属。
 
 当前 Turn、队列、暂停、取消令牌和连接句柄属于运行状态，不放入可复制的 AgentConfig。日志输出、目录、级别和轮转属于应用运行配置；访问密钥属于 Host 私有接入配置，均不进入 Agent／Session 默认值。
 
@@ -394,7 +394,7 @@ persistent SessionId 在同一 data-root 内唯一。创建时以实际存储准
 
 消息和工具协作关联使用稳定 ID 与实体引用。目录用于定位，记录中的 host_id、agent_id 用于校验归属；两者冲突时明确失败，不自动覆盖。索引仅用于可重建的查找，不能成为另一份可独立修改的所有权清单。显示名称变化只更新元数据；委派关系不改变目标 Session 的目录，也不创建额外父子文件夹层次。
 
-`usage/index.json` 只读写 `schema_version: 8`，拒绝版本不匹配的 v7 索引。按稳定 `SessionId` 统计，切换 Agent 不拆分会话。根会话查询在包含委派时沿 `created_by_session_id` 和 `delegated_by` 递归汇总后代，每个会话只计一次。账本与 `SessionUsageRow` 均移除 `delegation_root`、`member_name`；会话元数据也不再接受 `data.delegation_root`。读取时校验会话身份、重复键和汇总引用；不支持的版本或无效索引明确报错并保留原文件，旧数据由用户自行迁移。
+`usage/index.json` 只读写 `schema_version: 9`，拒绝版本不匹配的旧索引。按稳定 `SessionId` 统计，切换 Agent 不拆分会话。根会话查询在包含后代时沿 `created_by_session_id` 单一创建树闭包递归汇总，每个会话只计一次；`delegated_tasks` 仅从启动 `ToolResult` 锚点计数，不因完成回交消息重复计次。账本与 `SessionUsageRow` 均移除 `delegated_by`（及持久化的 `is_delegated`，改为由 `created_by_session_id.is_some()` 派生）；`session.json`（`schema_version: 5`）也不再接受 `data.parent` 与 `data.delegation_root`。读取时校验会话身份、重复键和汇总引用；不支持的版本或无效索引明确报错并保留原文件，旧数据由用户自行迁移。
 
 重绑仅原子替换 `sessions/<session_id>/session.json`。`Confirmed` 确认发布后递增绑定版本并通知 `SessionMembershipChanged`；`NotPublished` 保留原绑定；`UncertainSync` 表示发布后的同步未确认，须经 `session.reconcile` 对账，不能直接重试。操作权限按当前任务与创建权分别校验，历史委派记录不授予权限。
 
@@ -1182,7 +1182,7 @@ Automation 分两阶段激活：经授权的进程在 `ext.initialize` 结果中
 
 Automation 请求 ID 为非空字符串（最多 128 字节），双向帧各限 1 MiB。每连接最多 8 个在途请求和 4 个订阅，出站事件队列满时终止受影响的订阅并通知 `events.resync_required`。
 
-允许的方法仅为 `agent.get`、`session.list`、`session.get`、`session.state`、`session.context`、`session.history.read`、`session.delegations`、`turn.result`、`session.create`、`message.send`、`turn.cancel`、`session.close`、`events.subscribe`、`events.unsubscribe`。可见会话覆盖授权 Agent 下的 `user`/`agent`/`automation` 创建来源（Automation 投影省略 `created_by_session_id`，仍排除已有 `delegated_by`、发生过重绑、`forked_from`、带继承历史、待对账或已回收会话）；`agent(create)` 初始任务的消息受理事件延迟至会话注册后发布。事件允许状态（含 `StateEvent::Delegation`）与完成，支持 `SubscriptionScope::Host` 与授权 `Agent` 作用域（`Host` 作用域按授权 Agent 集合做来源过滤并纳入重同步）；消息与输出须分别授权，禁止交互事件。结构化委派 DTO（`DelegationSnapshot`、`DelegationAssociation` 与 `StateEvent::Delegation`）按整条记录冻结端点全部落在授权 Agent 内判定放行或隐藏，并按投影后内容计入出站字节预算；获授权会话自身的历史正文、消息来源（`MessageSource::Agent`）及内置 `agent` 工具输出属于会话原始内容，不因端点过滤而被重写。Host 以扩展 ID 填写 `MessageSource::Automation`，输入与 User 共用队列，受 Session 输入限额约束；`steer` 须单独授权。
+允许的方法仅为 `agent.get`、`session.list`、`session.get`、`session.state`、`session.context`、`session.history.read`、`session.delegations`、`turn.result`、`session.create`、`message.send`、`turn.cancel`、`session.close`、`events.subscribe`、`events.unsubscribe`。可见会话覆盖授权 Agent 下的 `user`/`agent`/`automation` 创建来源（Automation 投影省略 `created_by_session_id`，保留五项可见性护栏：排除发生过重绑、`forked_from`、带继承历史、待对账或已回收会话）；`agent(create)` 初始任务的消息受理事件延迟至会话注册后发布。事件允许状态（含 `StateEvent::Delegation`）与完成，支持 `SubscriptionScope::Host` 与授权 `Agent` 作用域（`Host` 作用域按授权 Agent 集合做来源过滤并纳入重同步）；消息与输出须分别授权，禁止交互事件。结构化委派 DTO（`DelegationSnapshot`、`DelegationAssociation` 与 `StateEvent::Delegation`）按整条记录冻结端点全部落在授权 Agent 内判定放行或隐藏，并按投影后内容计入出站字节预算；获授权会话自身的历史正文、消息来源（`MessageSource::Agent`）及内置 `agent` 工具输出属于会话原始内容，不因端点过滤而被重写。Host 以扩展 ID 填写 `MessageSource::Automation`，输入与 User 共用队列，受 Session 输入限额约束；`steer` 须单独授权。
 
 仅运行可信程序：进程继承宿主账号权限，Host 排除已知凭据环境变量并禁止经 `env` 重注入，不提供 OS 沙箱。`backend.process.logging` 为对象，`kind` 取 `none`（默认关闭）、`own`（插件自管）或 `host`；三者的子进程 stderr 均接 null。仅 `host` 模式接受限速的 `ext.log` 通知，参数限标准 `level`、有符号 64 位整数 `event_code` 与可选同类型 `detail_code`。Host 补齐包和实例身份后复用标准诊断管线，非法或超额日志丢弃。
 
@@ -1274,7 +1274,7 @@ Host 按调用场景校验 `error.data.fault_kind`，上游详情和重试提示
 
 `CollaborationRegistry` 按 `task_message_id` 关联调用方、目标及适用的发起 ToolCall。启动回执只表达受理。即使任务先于回执完成，结果也作为新消息排队，原工具批次结清后再按正常输入边界消费。必要数据在 `memory` 目标释放前交接，观察事件不承担业务交付。
 
-`DelegationSnapshot` 以 Host 运行编号、任务消息和 `revision` 区分状态，`StateEvent::Delegation` 发布变化，`session.delegations` 用于查询。两条状态轴分别表达：
+`DelegationSnapshot` 以 Host 运行编号、任务消息和 `revision` 区分状态，嵌套委派通过 `parent_task_message_id` 标识直接上级任务，并经 `DelegationSnapshot::to_association()` 权威投影为 `DelegationAssociation`；`StateEvent::Delegation` 发布变化，`session.delegations` 用于查询。两条状态轴分别表达：
 
 - `execution`：`queued` → `running` → `completed`／`failed`／`cancelled`，或未执行即 `not_executed`。`DelegationTerminal::Executed` 保存本次 `turn_id` 与 `outcome`；`DelegationTerminal::NotExecuted` 保存 `fault`，不补造 Turn。目标后续输入、其他 Turn 和 `last_outcome` 均不能代替该任务的终态。
 - `delivery`：无调用方通知时 `not_applicable`；需要交接时由 `pending` 到 `accepted`（新 `message_id`）或 `failed`（`fault`）。交接失败不反转执行结果；接收不代表已阅读或保存。
@@ -1400,7 +1400,7 @@ load／unload 管驻留，resume 管允许的后续消费；关闭后的两种 m
 | network.list | Q | 查询内置 `direct` 与用户已配置的命名出口网络配置及当前可用性（脱敏，不含凭据或宿主机绝对路径） |
 | network.select | C | 指定单个 HTTP 提供商或省略 `provider` 批量选择全部 HTTP 提供商；指定非 HTTP 提供商返回 `HostConfigInvalid`。`network: null` 清除覆盖。只影响后续资源绑定，不写入 Session 配置或切换活动 Turn |
 | tool.list | Q | 查询现有已注册工具，必要时按 Agent／Session 的配置查看启用集合 |
-| usage.query | Q | 查询跨会话及按根会话/单会话（`root_session`/`session`）筛选的 Token、消息、按工具统计、速率、模型、Key 环境变量配置与按天/按小时活跃用量统计（基于单账本事件推送的 `usage/index.json` schema v8 紧凑按小时聚合索引；`session.delete`、`agent.delete` 或临时 `memory` 子方回收后累计用量原地保留在 `usage/index.json` 并清除标题和预览，不再单独维护 `usage/ephemeral.jsonl`，只记录实际绑定的非敏感凭证来源） |
+| usage.query | Q | 查询跨会话及按根会话/单会话（`root_session`/`session`）筛选的 Token、消息、按工具统计、速率、模型、Key 环境变量配置与按天/按小时活跃用量统计（基于单账本事件推送的 `usage/index.json` schema v9 紧凑按小时聚合索引；`session.delete`、`agent.delete` 或临时 `memory` 子方回收后累计用量原地保留在 `usage/index.json` 并清除标题和预览，不再单独维护 `usage/ephemeral.jsonl`，只记录实际绑定的非敏感凭证来源） |
 | session.history.read | Q | 按范围读取活动或已保存历史 |
 | session.tree.get | Q | 查询会话的已结束回合树和当前选中的节点 |
 | session.tree.select | C | 切换当前会话的后续上下文路线，不删除或重跑旧回合 |
@@ -1513,6 +1513,7 @@ type HistoryReadRequest = {
   cursor?: string;
   limit: number;
   direction?: "forward" | "backward"; // 省略时为 forward
+  anchor_turn_id?: TurnId; // 与 cursor 互斥；按活动路由直接定位该 Turn，不在活动路由返回 SessionTurnNotFound
 };
 
 type HistoryPageData<T> = {
@@ -1759,10 +1760,14 @@ This is an ordinary tool failure, not a failure of the whole Turn. Partial
 creation receipts retain their typed step facts; acceptance stands even when
 the task later settles as `not_executed`.
 
-`DelegationAssociation` links `parent`, `origin`, `child` and `task_message_id`.
-The original Session and ToolCall identify the launch; a bare ToolCall ID is
-not globally unique. `terminal` records either the executed Turn and outcome
-or the fault that prevented execution. Historical optional fields are not
+`DelegationAssociation` links `parent`, `origin`, `child`, `task_message_id` and
+optional `parent_task_message_id` (derived canonically via
+`DelegationSnapshot::to_association()`). The original Session and ToolCall
+identify the launch; a bare ToolCall ID is not globally unique. A single
+`terminal` field records either the executed Turn and outcome or the fault that
+prevented execution (`outcome()`, `terminal_turn_id()` and `fault()` read this
+field; redundant top-level `root`/`outcome`/`terminal_turn_id` fields are
+removed and unknown fields are rejected). Historical optional fields are not
 scheduling authority. Never infer a missing endpoint from the latest Turn of
 a reused Session. Updating a retained association does not replace its result.
 
@@ -2307,7 +2312,7 @@ duration_ms 用单调时钟计算。attempt、retry_after_ms、next_step_len、n
 | Session | 输入接受与绑定、实际队列、暂停/恢复状态迁移与调度变化、配置更新/派生/分支切换/模型迁移、关闭、准备失败及历史读写失败，关联 message_id、turn_id 与 Controller revision |
 | Turn 与交互 | started（含规范模型名、reasoning 与工具数）、步边界暂停/恢复、交互请求与结算、取消认领、finalizing 问题、finished，关联 outcome、耗时与 Fault |
 | 模型与工具 | 传输尝试（API、流方式、规范模型、provider、网络档位、首字耗时、HTTP 响应头请求编号及 Responses WebSocket 的 `reused`/`connection_age_ms`/`idle_ms`/`error_stage`/`received_app_frame`/`close_code` 标量）、有限重试、恢复、最终失败和调用完成摘要；工具按原 turn_id、tool_call_id 记录启停、耗时及进程退出状态 |
-| 委派、观察与用量 | 委派启动/续派/结算/容量拒绝/临时会话 LRU 回收与等待（关联 delegation_name 与 delegated_by）、消息与结果移交、RPC 异常帧与订阅重同步、用量查询及保留落盘重试 |
+| 委派、观察与用量 | 委派启动/续派/结算/容量拒绝/临时会话 LRU 回收与等待（关联 delegation_name 与发起会话）、消息与结果移交、RPC 异常帧与订阅重同步、用量查询及保留落盘重试 |
 
 采用 host.started、host.ready、host.reload_applied、transport.connection_opened、agent.created、session.input_accepted、session.input_bound、session.paused、session.scheduling_changed、model.transport_finished、model.retry_scheduled、tool.started、interaction.requested、turn.finished、session.history_write_failed、delegation.started、delegation.settled、message.send_error、observation.resync_required、session.closed 等稳定名称。日志可描述与业务事件相同的事实，但不成为 events.subscribe 的新增通道，不复制完整业务事件对象。
 

@@ -1,12 +1,72 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.27.2` · **Updated**: `2026-12-30`
+> - **Baseline**: `0.28.0` · **Updated**: `2026-12-30`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## [Unreleased]
+
+## [0.28.0] - 2026-12-30
+
+### Breaking: Storage v5, Usage v9, and ownership cleanup
+
+- **Session metadata schema v5**: `SESSION_SCHEMA_VERSION` is now `5` (Host,
+  Agent, and history schemas remain `3`). Removed the obsolete `data.parent`
+  field from `SessionData` and `delegated_by` from `SessionInfo` and
+  `SessionSummary`. Unmigrated v4 `session.json` records and records containing
+  `data.parent`—as well as `history.jsonl` records containing removed
+  `DelegationAssociation` (`root`, `outcome`, `terminal_turn_id`) or
+  `MessageSource::Agent` (`member`) fields—are rejected without rewriting the
+  original file. See the
+  [migration guide](docs/guide.md#persistent-storage-format).
+- **Usage ledger schema v9**: `usage/index.json` now requires
+  `schema_version = 9` (rejecting v8 without rewriting). Removed persisted
+  `delegated_by` and `is_delegated` fields from the ledger and replaced
+  `SessionUsageRow.delegated_by` with `created_by_session_id` (deriving
+  `is_delegated` from `created_by_session_id.is_some()`). Removed
+  `UsageQueryRequest::includes_session()`, unifying root+descendant queries on a
+  single recursive creation-tree closure (`created_by_session_id`), and
+  preserved anonymized creation-tree bridge rows when deleting unmetered
+  intermediate creators so descendant usage and recovery faults remain
+  attributable. Fixed `delegated_tasks` double-counting so each delegation is
+  counted once from its launch `ToolResult` anchor rather than again on handoff
+  delivery (offline v8→v9 migration steps recompute intact histories and disclose
+  the limit for deleted/reclaimed entries).
+- **Automation visibility**: Retained the five active visibility guards
+  (`binding_revision == 0`, `forked_from.is_none()`, `inherited_len == 0`,
+  `pending_reconcile_op.is_none()`, `!reclaimed`) after removing the obsolete
+  `delegated_by` field.
+
+### Breaking: Delegation DTOs, MessageSource, and anchored history reads
+
+- **`DelegationAssociation` & `DelegationSnapshot`**: Added
+  `parent_task_message_id: Option<MessageId>` to both DTOs so nested task
+  lineage is authoritative without relying on client observation order. Removed
+  redundant `root`, `outcome`, and `terminal_turn_id` fields from
+  `DelegationAssociation`, added `#[serde(deny_unknown_fields)]`, unified
+  terminal accessors (`outcome()`, `terminal_turn_id()`, `fault()`) over
+  `terminal: Option<DelegationTerminal>`, and added authoritative
+  `DelegationSnapshot::to_association()`.
+- **`MessageSource::Agent`**: Removed the dead `member` field from
+  `AgentSenderContext` and `MessageSource::Agent`.
+- **Anchored history pagination**: Added optional `anchor_turn_id: Option<TurnId>`
+  to `HistoryReadRequest` (mutually exclusive with `cursor`) to locate a Turn on
+  the active route directly from either `forward` or `backward` direction,
+  returning `FaultKind::SessionTurnNotFound` when the Turn is absent from the
+  active route.
+
+### Internal collaboration and observation refinements
+
+- Release frozen per-tool-call agent targets immediately on
+  `ToolBatchEvent::Finished` while retaining Turn drop cleanup as a fallback.
+- Short-circuit empty `!states && !outputs` subscription baselines without
+  skipping narrow Turn validation, and consolidate bounded JSON byte counting
+  into shared `LimitedByteCounter` / `measure_json_bounded` helpers.
+- Check active cross-Session edges under a single `CollaborationRegistry` read
+  lock without allocating temporary vectors, and check fallback history records
+  before `Arc::make_mut` cloning when updating delegation associations.
 
 ## [0.27.2] - 2026-12-30
 

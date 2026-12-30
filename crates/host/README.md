@@ -1,7 +1,7 @@
 # MiniCore Host executable and transports
 
 > - **Purpose**: Standalone Host startup, built-ins and transport ownership.
-> - **Baseline**: `0.27.2` · **Updated**: `2026-12-30`
+> - **Baseline**: `0.28.0` · **Updated**: `2026-12-30`
 > - **Update when**: Changing the executable, built-ins or transport behavior.
 
 `minicore-host` assembles the existing Host owners, canonical persistent storage,
@@ -276,6 +276,10 @@ original transport ID and does not execute another request.
   `session.delegate` is unavailable to Automation; `session.delegations` is
   available read-only to Automation, filtered to records whose frozen endpoints
   all belong to the extension's authorized Agents.
+  Nested tasks carry the immediate `parent_task_message_id` on both snapshots
+  and recorded associations. Use `DelegationSnapshot::to_association()` for
+  tool-originated tasks. Association `terminal` is absent while active; the
+  `outcome()`, `terminal_turn_id()` and `fault()` accessors read that field.
 - `HostClient::wait_delegation(task_message_id, target, options)` returns
   `NotRetained` or `Found` with a terminal execution snapshot. Check `execution`
   for the outcome; `delivery` can still be `pending` when execution ends.
@@ -370,7 +374,7 @@ directly in the receipt's `result`.
 - Host: `host.info`, `host.config.get`, `host.reload`, `host.shutdown`, `host.extensions`.
 - Extensions: `extension.call` requires operation right and follows the command's `host` or `session` scope. Command-specific pagination or versioning belongs in `args` and returned `data`.
 - Resources & Network: `provider.list`, `model.list`, `network.list`, `network.select`, `tool.list`.
-- Usage: `usage.query` reads the Host's [v8 ledger](../../docs/architecture.md#usage-telemetry-index).
+- Usage: `usage.query` reads the Host's [v9 ledger](../../docs/architecture.md#usage-telemetry-index).
 - Host directory selection: `workspace.roots`, `workspace.list`, `workspace.mkdir`.
 - Session workspace: `workspace.files`, `workspace.status`.
 - Changes: `changes.list`, `changes.diff`.
@@ -416,9 +420,12 @@ IDs, request indexes or provider replay payloads. Example saved result:
 }
 ```
 
-`session.history.read` takes `{ target, request: { cursor, limit } }` and returns
-`SessionHistorySnapshot`; it reads real retained/cold persistent history without
-creating a Runner or restoring old Turns. Text reads take the original Session,
+`session.history.read` takes `{ target, request: { limit, direction, cursor, anchor_turn_id } }`
+and returns `SessionHistorySnapshot`. The optional `anchor_turn_id` starts the
+first page at the Turn's first record for `forward`, or its last record for
+`backward`, on the active route. Continue with `cursor` alone; supplying both
+is invalid. Reads of retained or cold persistent history do not create a Runner
+or restore old Turns. Text reads take the original Session,
 Turn plus response index or ToolCall, and `request: { channel, start, end,
 max_bytes }`. `end` is the fixed catch-up endpoint; all positions are UTF-8 bytes.
 Missing/reclaimed sources return the real owner's Fault, not an empty success.

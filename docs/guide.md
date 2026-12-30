@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.27.2` · **Updated**: `2026-12-30`
+> - **Baseline**: `0.28.0` · **Updated**: `2026-12-30`
 > - **Update when**: Changing `host.json`/`extensions.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -646,25 +646,46 @@ caller disconnect and participates in the Host shutdown barrier.
 | `agents/<AgentId>.json` | Agent ID, Host ID, configuration source, mode and revision |
 | `sessions/<SessionId>/session.json` | Stable Session ID, Agent binding and revision, effective config, optional title and first-user preview |
 | `sessions/<SessionId>/history.jsonl` | Canonical native history records |
-| `usage/index.json` | Single-ledger incremental usage index (schema v8, hourly rollups, creation and delegation attribution, tool and message counts; titles and previews cleared on deletion/retirement) |
+| `usage/index.json` | Single-ledger incremental usage index (schema v9, hourly rollups, creation attribution, tool and message counts; titles and previews cleared on deletion/retirement) |
 | `tui/history.jsonl` | Confirmed TUI prompt recall (owned by TUI) |
 
 **Before upgrading, stop Host and back up the entire data root.** Migrate
 offline on a copy. Host has no compatibility reader or automatic migration.
 
-**Check existing v4 Sessions.** Delegated Sessions saved by 0.26.13 or 0.27.0
-may still contain `data.delegation_root` in `session.json`. The v4 decoder
-rejects unknown fields (`deny_unknown_fields`), even when their value is `null`.
-Remove that key from `data` if present. Keep `schema_version: 4`, `data.parent`,
-`data.created_by_session_id` and any top-level `external_recovery` or
-`external_creation` records intact. Leave every `history.jsonl` unchanged.
+**Manually migrate Sessions to schema v5.** Host reads and writes only
+`schema_version: 5` (`SESSION_SCHEMA_VERSION`) for `session.json`; Host, Agent
+and the outer `history.jsonl` envelope remain at v3. Strict decoders reject
+unsupported versions and unknown keys (`deny_unknown_fields`), even when their
+value is `null`:
 
-**Manually migrate v3 Sessions before use.** In each v3
-`session.json`, set `schema_version` to `4` (`SESSION_SCHEMA_VERSION`) and add
-the immutable `SessionOrigin` at `data.origin`: `{"kind":"agent"}` for delegated
-Sessions with a `parent`, `{"kind":"user"}` for user-created Sessions. Preserve
-Host, Agent and history records at v3. Unmigrated Sessions are isolated as
-`SessionHistoryLoadFailed` without blocking Host or persistent Agent startup.
+- From v4 (0.27.x): remove `data.parent` (and `data.delegation_root` if still
+  present), then set `schema_version` to `5`. Keep `data.origin`,
+  `data.created_by_session_id` and any top-level `external_recovery` or
+  `external_creation` records intact.
+- From v3: set `schema_version` to `5`, add the immutable `SessionOrigin` at
+  `data.origin` (`{"kind":"agent"}` for delegated Sessions, `{"kind":"user"}`
+  for user-created Sessions), and remove `data.parent` and
+  `data.delegation_root`.
+
+**Migrate embedded DTOs in `history.jsonl` offline.** Although the outer
+`HistoryRecord` envelope stays at `schema_version: 3`, embedded
+`DelegationAssociation` and `MessageSource::Agent` values use strict decoding
+and reject removed 0.27.x keys:
+
+- On every record carrying `delegations[]` (startup `ToolResult` and handoff
+  `Input` records): remove deprecated `root`, `outcome`, and `terminal_turn_id`
+  keys from each association object while preserving and verifying its
+  authoritative `terminal` object. If an older pre-`terminal` record lacks
+  sufficient evidence to reconstruct a valid `DelegationTerminal` (`Executed`
+  with real `turn_id` + `outcome`, or `NotExecuted` with `fault`), omit
+  `terminal` rather than fabricating a Turn or fault (or archive the Session
+  outside the active data root).
+- On every `Input` record whose `source.kind` is `"agent"`: remove the
+  deprecated `source.member` key if present.
+- Preserve all raw Runtime payloads, record ordering, and logical positions
+  untouched. Unmigrated Sessions are isolated as `SessionHistoryLoadFailed`
+  without blocking Host or persistent Agent startup and without rewriting the
+  original file.
 
 A shared storage root or collection that cannot be trusted or leased still
 prevents Host startup (`HOST_STORAGE_UNAVAILABLE`, 1101). An individual invalid
@@ -683,12 +704,21 @@ For a bound AGY Session, preserve the original remote ID and matching profile
 in the top-level `external_recovery` (`reference`, `scope`). Host never derives
 that binding from a delivery confirmation or an old `data.external_session`.
 
-**Migrate the usage ledger offline.** Host reads and writes only v8 of
-`usage/index.json`. It rejects v7 as a schema version mismatch and leaves the
-original file unchanged. For a 0.27.0 index, remove `delegation_root` and
-`member_name` from each entry in `sessions`, then set `schema_version` to `8`.
-Preserve `created_by_session_id`, `delegated_by`, all Session keys, counters,
-ingestion positions and the complete `model_rollups` and `tool_rollups` arrays.
+**Migrate the usage ledger offline.** Host reads and writes only v9 of
+`usage/index.json`. It rejects v8 (and older) as a schema version mismatch and
+leaves the original file unchanged. For a 0.27.x v8 index, remove `delegated_by`
+and `is_delegated` (plus `delegation_root` and `member_name` if migrating from
+0.27.0) from each entry in `sessions`, then set `schema_version` to `9`.
+Preserve `created_by_session_id`, all Session keys, ingestion positions
+(`ingested_records`, `inherited_history_len`), and the complete `model_rollups`
+and `tool_rollups` arrays. Because pre-0.28.0 ledgers counted each delegation
+once at launch `ToolResult` and again on handoff `Input`, for every entry whose
+`history.jsonl` is still intact, recompute `delegated_tasks` (at the top level
+of each `sessions` entry alongside `messages`) strictly from launch `ToolResult`
+`delegations` entries within `[inherited_history_len, ingested_records)` while
+keeping the existing watermarks intact. For deleted, reclaimed, or incomplete Sessions whose history
+is no longer available, exact historical recomputation is not possible and the
+stored `delegated_tasks` counter remains as recorded.
 Do not delete or regenerate the ledger: it can contain usage for deleted or
 reclaimed Sessions. Older indexes with `agent_name` or missing `binding_revision`,
 `metadata_revision` or `inherited_history_len` need those schema differences
