@@ -90,7 +90,7 @@ async fn cold_read_v3_external_history_without_driver() {
     let path = dir.join("session.json");
     let mut metadata: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(metadata["schema_version"], 4);
+    assert_eq!(metadata["schema_version"], 5);
     assert_eq!(metadata["data"]["origin"], json!({"kind":"user"}));
     metadata["data"]["effective_config"]["source"] = json!("agy");
     metadata["external_recovery"] = json!({

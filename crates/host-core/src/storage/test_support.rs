@@ -117,7 +117,6 @@ pub(super) fn persistent_session() -> (
             config_revision: 1,
             effective_config: SessionConfig::default(),
             prompt_inheritance: Default::default(),
-            parent: None,
             binding_revision: 0,
             external_continuity: ExternalContinuity::None {},
             closed: None,

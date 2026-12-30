@@ -101,7 +101,6 @@ impl RecoveryFixture {
                     config_revision: 0,
                     effective_config: config,
                     prompt_inheritance: Default::default(),
-                    parent: None,
                     created_by_session_id: None,
                     closed: None,
                     external_continuity: ExternalContinuity::None {},

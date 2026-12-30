@@ -445,7 +445,6 @@ fn seed(path: &Path, entries: Vec<HistoryEntry>) -> (SessionRef, PathBuf, Vec<Hi
                 prompt_inheritance: Default::default(),
                 effective_config: SessionConfig::from_agent(&config, &SessionOverrides::default())
                     .unwrap(),
-                parent: None,
                 created_by_session_id: None,
                 closed: None,
                 binding_revision: 0,

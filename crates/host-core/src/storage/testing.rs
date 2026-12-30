@@ -58,3 +58,82 @@ pub fn read_history_text(path: impl AsRef<Path>) -> io::Result<String> {
     String::from_utf8(read_history_bytes(path)?)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
+
+/// Launch and completed handoff for one task in the caller's native history.
+#[cfg(test)]
+pub(crate) fn delegation_records(
+    parent: minicore_host_protocol::SessionRef,
+    position: u64,
+) -> [HistoryRecord; 2] {
+    use minicore_host_protocol::{
+        AgentMessageKind, AgentMessageRelation, AgentSenderContext, DelegationAssociation,
+        DelegationTerminal, MessageId, MessageMode, MessageSource, SessionId, SessionRef,
+        Timestamp, ToolCallId, ToolCallRef, TurnId, TurnOutcome,
+    };
+    use minicore_host_runtime::{
+        LoopId, ToolResultHistory, UserHistory, UserInput, UserMessageKind,
+        tools::{ToolOutput, ToolResultOutcome},
+    };
+    let mut task = DelegationAssociation {
+        child: SessionRef {
+            agent_id: parent.agent_id.clone(),
+            session_id: SessionId::new().unwrap(),
+        },
+        parent,
+        origin: ToolCallRef {
+            turn_id: TurnId::new().unwrap(),
+            tool_call_id: ToolCallId::new(format!("create-{position}")).unwrap(),
+        },
+        name: Some("worker".into()),
+        task_message_id: MessageId::new().unwrap(),
+        parent_task_message_id: None,
+        terminal: None,
+    };
+    let mut launch = HistoryRecord::new(
+        task.parent.session_id.clone(),
+        position,
+        HistoryEntry::Runtime {
+            turn_id: task.origin.turn_id.clone(),
+            response_index: 0,
+            item: HistoryItem::ToolResult(ToolResultHistory {
+                loop_id: LoopId::new().unwrap(),
+                request_index: 0,
+                call_id: task.origin.tool_call_id.clone(),
+                tool_name: "agent".parse().unwrap(),
+                outcome: ToolResultOutcome::Success,
+                output: ToolOutput::new("accepted").unwrap(),
+            }),
+        },
+    );
+    launch.delegations.push(task.clone());
+    let mut result = HistoryRecord::new(
+        task.parent.session_id.clone(),
+        position + 1,
+        HistoryEntry::Input {
+            received_at: Timestamp::now(),
+            turn_id: TurnId::new().unwrap(),
+            message_id: MessageId::new().unwrap(),
+            source: MessageSource::agent_with(
+                task.child.clone(),
+                AgentSenderContext {
+                    relation: Some(AgentMessageRelation::Child),
+                    message_kind: Some(AgentMessageKind::Result),
+                    ..Default::default()
+                },
+            ),
+            mode: MessageMode::FollowUp,
+            in_reply_to: Some(task.task_message_id.clone()),
+            user: UserHistory {
+                loop_id: LoopId::new().unwrap(),
+                kind: UserMessageKind::Prompt,
+                input: UserInput::text("child result\n完整结果").unwrap(),
+            },
+        },
+    );
+    task.terminal = Some(DelegationTerminal::Executed {
+        turn_id: TurnId::new().unwrap(),
+        outcome: TurnOutcome::Completed,
+    });
+    result.delegations.push(task);
+    [launch, result]
+}

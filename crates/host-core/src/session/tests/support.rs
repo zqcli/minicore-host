@@ -192,7 +192,6 @@ pub(super) fn setup_with_origin(
                 config_revision: 0,
                 effective_config: config.clone(),
                 prompt_inheritance: Default::default(),
-                parent: None,
                 created_by_session_id: None,
                 closed: None,
                 external_continuity: ExternalContinuity::None {},

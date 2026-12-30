@@ -75,7 +75,6 @@ fn seed(path: &Path) -> (HostId, AgentId, Vec<SessionId>) {
                         &SessionOverrides::default(),
                     )
                     .unwrap(),
-                    parent: None,
                     created_by_session_id: None,
                     closed: None,
                     binding_revision: 0,

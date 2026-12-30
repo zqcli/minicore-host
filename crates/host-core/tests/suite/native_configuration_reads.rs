@@ -65,7 +65,6 @@ fn explicit_empty_and_omitted_native_instructions_remain_readable() {
                 config_revision: 0,
                 effective_config: SessionConfig::default(),
                 prompt_inheritance: Default::default(),
-                parent: None,
                 created_by_session_id: None,
                 closed: None,
                 binding_revision: 0,

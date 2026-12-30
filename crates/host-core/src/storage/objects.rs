@@ -351,11 +351,6 @@ impl SessionStore {
         if record.data.mode != self.mode {
             return Err(StorageError::InvalidStorageMode);
         }
-        if record.data.parent.is_some() && !record.data.origin.is_agent() {
-            return Err(StorageError::InvalidObject {
-                reason: "delegated session must have agent origin".into(),
-            });
-        }
         if let Some(creation) = &record.external_creation
             && (record.external_recovery.is_some()
                 || !creation.source.is_external()

@@ -17,29 +17,33 @@ fn fixture_with_host() -> (tempfile::TempDir, crate::storage::HostStore, Session
 }
 
 #[test]
-fn v3_session_is_rejected_while_v3_host_and_agent_still_load() {
+fn v3_and_v4_sessions_are_rejected_while_v3_host_and_agent_still_load() {
     let (_temp, host, store) = fixture_with_host();
     let record = store.load().unwrap();
-    assert_eq!(record.schema_version, 4);
-    let mut old = serde_json::json!(record);
-    old["schema_version"] = serde_json::json!(3);
-    old["data"]
-        .as_object_mut()
-        .unwrap()
-        .remove("origin")
-        .unwrap();
+    assert_eq!(record.schema_version, 5);
     let path = store.canonical_path().join("session.json");
-    let bytes = serde_json::to_vec(&old).unwrap();
-    std::fs::write(&path, &bytes).unwrap();
-    assert!(matches!(
-        store.load(),
-        Err(StorageError::UnsupportedSchema {
-            found: 3,
-            supported: 4,
-            position: None,
-        })
-    ));
-    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    for version in [3, 4] {
+        let mut old = serde_json::json!(record);
+        old["schema_version"] = serde_json::json!(version);
+        if version == 3 {
+            old["data"]
+                .as_object_mut()
+                .unwrap()
+                .remove("origin")
+                .unwrap();
+        }
+        let bytes = serde_json::to_vec(&old).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            store.load(),
+            Err(StorageError::UnsupportedSchema {
+                found,
+                supported: 5,
+                position: None,
+            }) if found == version
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
     assert_eq!(
         host.load_host::<serde_json::Value>()
             .unwrap()
@@ -51,58 +55,36 @@ fn v3_session_is_rejected_while_v3_host_and_agent_still_load() {
 }
 
 #[test]
-fn retired_delegation_root_is_rejected_without_rewriting_or_blocking_its_parent() {
+fn retired_parent_and_delegation_root_are_rejected_without_rewriting_or_blocking_creator() {
     let (_temp, host, parent) = fixture_with_host();
     let original = parent.load().unwrap();
     let child = host.session(SessionId::new().unwrap(), StorageMode::Persistent);
     let mut record = original.clone();
     record.id = child.id().clone();
     record.data.origin = SessionOrigin::Agent {};
-    record.data.parent = Some(SessionRef {
-        agent_id: original.agent_id.clone(),
-        session_id: original.id.clone(),
-    });
+    record.data.created_by_session_id = Some(original.id.clone());
     child.create(&record).unwrap();
     assert_eq!(child.load().unwrap(), record);
     let path = child.canonical_path().join("session.json");
-    let mut old: serde_json::Value =
+    let current: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(old["schema_version"], 4);
-    old["data"]["delegation_root"] = old["data"]["parent"].clone();
-    let bytes = serde_json::to_vec(&old).unwrap();
-    std::fs::write(&path, &bytes).unwrap();
-    assert!(matches!(
-        child.load(),
-        Err(StorageError::InvalidObject { reason }) if reason.contains("delegation_root")
-    ));
-    assert_eq!(parent.load().unwrap(), original);
-    assert_eq!(std::fs::read(path).unwrap(), bytes);
-}
-
-#[test]
-fn delegated_session_requires_agent_origin_on_save_and_load() {
-    let (_temp, store) = fixture();
-    let mut record = store.load().unwrap();
-    record.data.parent = Some(SessionRef {
-        agent_id: record.agent_id.clone(),
-        session_id: SessionId::new().unwrap(),
-    });
-    assert!(matches!(
-        store.save(&record),
-        Err(StorageError::InvalidObject { .. })
-    ));
-    std::fs::write(
-        store.canonical_path().join("session.json"),
-        serde_json::to_vec(&record).unwrap(),
-    )
-    .unwrap();
-    assert!(matches!(
-        store.load(),
-        Err(StorageError::InvalidObject { .. })
-    ));
-    record.data.origin = SessionOrigin::Agent {};
-    store.save(&record).unwrap();
-    assert_eq!(store.load().unwrap(), record);
+    assert_eq!(current["schema_version"], 5);
+    for field in ["parent", "delegation_root"] {
+        assert!(current["data"].get(field).is_none());
+        let mut old = current.clone();
+        old["data"][field] = serde_json::json!(SessionRef {
+            agent_id: original.agent_id.clone(),
+            session_id: original.id.clone(),
+        });
+        let bytes = serde_json::to_vec(&old).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            child.load(),
+            Err(StorageError::InvalidObject { reason }) if reason.contains(field)
+        ));
+        assert_eq!(parent.load().unwrap(), original);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
 }
 
 #[test]
@@ -226,6 +208,61 @@ fn invalid_session_metadata_is_rejected_without_rewriting() {
     session.as_object_mut().unwrap().remove("external_recovery");
     session["external_creation"]["scope"] = json!(" ");
     reject(&session);
+}
+
+#[test]
+fn legacy_delegation_handoff_requires_offline_cleanup_without_changing_native_history() {
+    use crate::storage::testing::delegation_records;
+    use serde_json::json;
+
+    let (_temp, store) = fixture();
+    let records = delegation_records(
+        SessionRef {
+            agent_id: store.load().unwrap().agent_id,
+            session_id: store.id().clone(),
+        },
+        0,
+    );
+    let path = store.canonical_path().join("history.jsonl");
+    let first = serde_json::to_string(&records[0]).unwrap();
+    let mut handoff = json!(records[1]);
+    let task = &records[1].delegations[0];
+    let old = &mut handoff["delegations"][0];
+    old["root"] = json!(task.parent);
+    old["outcome"] = json!(task.outcome().unwrap());
+    old["terminal_turn_id"] = json!(task.terminal_turn_id().unwrap());
+    handoff["entry"]["data"]["source"]["member"] = json!("worker");
+    let reject = |row: &serde_json::Value| {
+        let bytes = format!("{first}\n{row}\n").into_bytes();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            store.read_history(),
+            Err(StorageError::InvalidHistory {
+                position: FilePosition { line: 2, .. },
+                problem: HistoryProblem::InvalidRecord(_),
+            })
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    };
+    reject(&handoff);
+    for field in ["root", "outcome", "terminal_turn_id"] {
+        handoff["delegations"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove(field)
+            .unwrap();
+    }
+    reject(&handoff); // The retired source.member alone still blocks the record.
+    handoff["entry"]["data"]["source"]
+        .as_object_mut()
+        .unwrap()
+        .remove("member")
+        .unwrap();
+    std::fs::write(&path, format!("{first}\n{handoff}\n")).unwrap();
+    let loaded = store.read_history().unwrap();
+    assert_eq!(loaded.next_position, 2);
+    assert_eq!(loaded.records[1].delegations[0].terminal, task.terminal);
+    assert_eq!(loaded.records, records);
 }
 
 #[test]

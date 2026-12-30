@@ -17,8 +17,8 @@ use sha2::{Digest, Sha256};
 /// Host and Agent identity records.
 pub const SCHEMA_VERSION: u32 = 3;
 
-/// Session metadata requires an explicit creation origin.
-pub const SESSION_SCHEMA_VERSION: u32 = 4;
+/// Session creation ancestry is recorded only by `created_by_session_id`.
+pub const SESSION_SCHEMA_VERSION: u32 = 5;
 
 /// Timestamped native Host envelopes. Older envelopes are explicitly unsupported;
 /// their bytes and native Runtime values are never migrated or backfilled.
@@ -299,8 +299,6 @@ pub struct SessionData {
     pub config_revision: ConfigRevision,
     pub effective_config: SessionConfig,
     pub prompt_inheritance: PromptInheritance,
-    /// First accepted delegation parent, never a resumable delegation.
-    pub parent: Option<SessionRef>,
     pub binding_revision: BindingRevision,
     pub external_continuity: ExternalContinuity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
