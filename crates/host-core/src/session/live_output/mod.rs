@@ -13,6 +13,7 @@ pub(in crate::session) struct LiveOutputState {
     pub(in crate::session) edits: crate::workspace::EditJournal,
     pub(in crate::session) edits_complete: bool,
     pub(in crate::session) published: bool,
+    pub(in crate::session) initial_acceptance: Option<Box<ActivityEvent>>,
     pub(in crate::session) closed_published: bool,
 }
 impl LiveOutputState {
@@ -22,6 +23,7 @@ impl LiveOutputState {
             edits: crate::workspace::EditJournal::new(id),
             edits_complete,
             published: false,
+            initial_acceptance: None,
             closed_published: false,
         }
     }
@@ -343,6 +345,9 @@ impl SessionController {
     }
     fn publish_initial_state(&self, creation: Option<crate::SessionCreateReason>) {
         let mut s = self.lock();
+        if let Some(event) = s.live_output.initial_acceptance.take() {
+            self.pub_act(Self::is_automation_visible_locked(&s), *event);
+        }
         s.live_output.published = true;
         if let Some(reason) = creation
             && let Some(dispatcher) = self.access.current_observers()
@@ -357,12 +362,12 @@ impl SessionController {
         }
         self.publish(&mut s);
     }
-    pub(in crate::session) fn observe_message(
+    pub(in crate::session) fn message_observation(
         &self,
         state: &SessionState,
         record: &QueuedInput,
         bound: Option<(&TurnInfo, u64)>,
-    ) -> Record {
+    ) -> (ActivityEvent, Record) {
         let turn = bound.map(|(info, _)| info);
         let position = bound.map(|(_, p)| p as usize);
         let data = MessageEventData {
@@ -386,33 +391,31 @@ impl SessionController {
             controller_revision: state.controller_revision,
         };
         let message_id = record.message.message_id.clone();
-        self.pub_act(
-            Self::is_automation_visible_locked(state),
-            match turn {
-                Some(i) => ActivityEvent::MessageBound {
-                    source: self.turn_identity(i),
-                    message_id,
-                    data: Box::new(data),
-                },
-                None => ActivityEvent::MessageAccepted {
-                    source: self.identity(),
-                    message_id,
-                    data: Box::new(data),
-                },
+        let event = match turn {
+            Some(i) => ActivityEvent::MessageBound {
+                source: self.turn_identity(i),
+                message_id,
+                data: Box::new(data),
             },
-        );
+            None => ActivityEvent::MessageAccepted {
+                source: self.identity(),
+                message_id,
+                data: Box::new(data),
+            },
+        };
         let ctx = turn.map_or_else(
             || diagnostic::session_context(&self.identity()),
             |i| diagnostic::turn_context(&self.turn_identity(i)),
         );
-        diagnostics::input(
+        let diagnostic = diagnostics::input(
             ctx,
             record,
             state.controller_revision,
             state.inbox.total_next_step_len(),
             state.inbox.total_next_turn_len(),
             turn.is_some(),
-        )
+        );
+        (event, diagnostic)
     }
 }
 

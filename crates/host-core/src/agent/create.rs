@@ -539,6 +539,8 @@ impl AgentOwner {
             None,
         )
         .emit();
+        // Flush pre-enqueued task acceptance only once the Session is addressable,
+        // before its initial state and before releasing the first-Turn gate.
         session.publish_created(reason);
         if let Some(alias) = prep.alias_reservation {
             alias.confirm(session.id.clone());

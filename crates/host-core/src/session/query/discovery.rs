@@ -93,7 +93,11 @@ impl SessionController {
                 block_reason: control.block_reason,
                 deletion: state.lifecycle.deletion.as_ref().map(|d| d.data.clone()),
                 end_reason: state.lifecycle.end_reason.clone(),
-                created_by_session_id: state.info.created_by_session_id.clone(),
+                created_by_session_id: if caller.is_automation() {
+                    None
+                } else {
+                    state.info.created_by_session_id.clone()
+                },
                 delegated_by: state.info.delegated_by.clone(),
             }))
         })

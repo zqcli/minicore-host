@@ -11,10 +11,14 @@ const FIRST: &str = "fixture-first-network-access-key";
 const SECOND: &str = "fixture-second-network-access-key";
 
 fn policy() -> Arc<AutomationPolicy> {
+    policy_for(vec![AgentId::new().unwrap()])
+}
+
+fn policy_for(agents: Vec<AgentId>) -> Arc<AutomationPolicy> {
     Arc::new(AutomationPolicy::from_grant(
         "fixture".parse().unwrap(),
         &AutomationGrant {
-            agents: vec![AgentId::new().unwrap()],
+            agents,
             allow_steer: false,
             allow_message_events: true,
             allow_output_events: false,
@@ -110,7 +114,7 @@ fn automation_has_no_operator_rights_and_only_explicit_methods_are_admitted() {
 }
 
 #[test]
-fn delegation_events_match_both_endpoints_but_never_automation() {
+fn delegation_events_require_all_recorded_endpoints_for_automation() {
     use crate::observation::{ObservationEvent, ObservationNotification, StateEvent};
     use futures_util::FutureExt;
     use minicore_host_protocol::{
@@ -125,6 +129,20 @@ fn delegation_events_match_both_endpoints_but_never_automation() {
     let other_agent = AgentId::new().unwrap();
     let automation = access
         .connect_automation(grant, 1, ExtensionInstanceId(2))
+        .unwrap();
+    let target_only = access
+        .connect_automation(
+            policy_for(vec![other_agent.clone()]),
+            1,
+            ExtensionInstanceId(3),
+        )
+        .unwrap();
+    let both = access
+        .connect_automation(
+            policy_for(vec![agent.clone(), other_agent.clone()]),
+            1,
+            ExtensionInstanceId(4),
+        )
         .unwrap();
     let local = access.connect().unwrap();
     let caller = SessionId::new().unwrap();
@@ -162,6 +180,11 @@ fn delegation_events_match_both_endpoints_but_never_automation() {
         turn_id: id.clone(),
     };
     let mut restricted = subscribe(&automation, agent_scope(agent.clone()));
+    let host_scope = Scope::Host {
+        host_id: access.host_id.clone(),
+    };
+    let mut target_sub = subscribe(&target_only, host_scope.clone());
+    let wide = subscribe(&both, host_scope);
     let matching = [
         Scope::Host {
             host_id: access.host_id.clone(),
@@ -194,7 +217,7 @@ fn delegation_events_match_both_endpoints_but_never_automation() {
     ]
     .map(|scope| subscribe(&local, scope));
     hub.publish_delegation(snapshot.clone());
-    for mut sub in matching {
+    for mut sub in matching.into_iter().chain([wide]) {
         let Some(ObservationNotification::Event(push)) =
             sub.recv().now_or_never().unwrap().unwrap()
         else {
@@ -214,12 +237,189 @@ fn delegation_events_match_both_endpoints_but_never_automation() {
         assert!(sub.recv().now_or_never().is_none());
     }
     assert!(restricted.recv().now_or_never().is_none());
-    // A single Session owner cannot grant access to both sides of a delegation.
-    hub.publish_scoped(
-        ObservationEvent::State(StateEvent::Delegation(Box::new(snapshot))),
-        true,
-    );
+    assert!(target_sub.recv().now_or_never().is_none());
+    let mut operator = snapshot;
+    operator.caller = None;
+    operator.origin = None;
+    hub.publish_delegation(operator);
+    assert!(matches!(
+        target_sub.recv().now_or_never().unwrap().unwrap(),
+        Some(ObservationNotification::Event(_))
+    ));
     assert!(restricted.recv().now_or_never().is_none());
+}
+
+#[test]
+fn automation_delegation_selectors_only_search_visible_records() {
+    use crate::{CollaborationRegistry, ReserveParams};
+    use minicore_host_protocol::{
+        DelegationLookupStatus, MessageId, OperationId, SessionDelegationsRequest, SessionId,
+        SessionRef, Timestamp,
+    };
+
+    let reg = CollaborationRegistry::new(HostId::new().unwrap(), HostIncarnation::new().unwrap());
+    let endpoint = || SessionRef {
+        agent_id: AgentId::new().unwrap(),
+        session_id: SessionId::new().unwrap(),
+    };
+    let (a, b) = (endpoint(), endpoint());
+    let narrow = policy_for(vec![a.agent_id.clone()]);
+    let wide = policy_for(vec![a.agent_id.clone(), b.agent_id.clone()]);
+    let operation = OperationId::new().unwrap();
+    let queue = |caller: Option<SessionRef>, target: &SessionRef| {
+        let reservation = reg
+            .reserve(ReserveParams {
+                task_message_id: MessageId::new().unwrap(),
+                operation_id: Some(operation.clone()),
+                caller,
+                caller_context: None,
+                target_session_id: Some(target.session_id.clone()),
+                origin: None,
+                label: None,
+                alias: None,
+                allow_delegation: None,
+                max_active: 4,
+                max_depth: 2,
+            })
+            .unwrap();
+        reg.confirm_queued(reservation, target.clone(), Timestamp::now())
+    };
+    let hidden = queue(Some(a.clone()), &b);
+    let mut req = SessionDelegationsRequest {
+        target: Some((&a).into()),
+        task_message_id: None,
+        operation_id: None,
+    };
+    let query = |req: &SessionDelegationsRequest, p: &AutomationPolicy| {
+        reg.query_delegations_for(req, Some(p))
+    };
+    assert!(query(&req, &narrow).outgoing.is_empty());
+    assert_eq!(query(&req, &wide).outgoing, std::slice::from_ref(&hidden));
+    req.target = Some((&b).into());
+    assert_eq!(query(&req, &wide).incoming, std::slice::from_ref(&hidden));
+    for target in [None, Some((&a).into())] {
+        req.target = target;
+        for by_task in [true, false] {
+            req.task_message_id = by_task.then(|| hidden.task_message_id.clone());
+            req.operation_id = (!by_task).then(|| operation.clone());
+            assert_eq!(
+                query(&req, &narrow).lookup,
+                Some(DelegationLookupStatus::NotRetained {})
+            );
+            assert!(matches!(query(&req, &wide).lookup,
+                Some(DelegationLookupStatus::Found { delegation }) if *delegation == hidden));
+        }
+    }
+    // A newer hidden task with the same operation ID cannot mask an older visible one.
+    let visible = queue(None, &a);
+    let newer = queue(Some(a.clone()), &b);
+    req.target = None;
+    for (p, expected) in [(&narrow, visible), (&wide, newer)] {
+        assert!(matches!(query(&req, p).lookup,
+            Some(DelegationLookupStatus::Found { delegation }) if *delegation == expected));
+    }
+}
+
+#[test]
+fn host_subscriptions_charge_their_own_projected_pushes() {
+    use crate::observation::{
+        ActivityEvent, MAX_AUTOMATION_SUB_BYTES, ObservationEvent, ObservationNotification,
+    };
+    use futures_util::FutureExt;
+    use minicore_host_protocol::{
+        DelegationAssociation, MessageId, SessionId, SubscribeRequest, SubscriptionPush,
+        SubscriptionScope, TurnId,
+    };
+    use serde_json::json;
+
+    let access = registry();
+    let hub = &access.observation;
+    let (a, b) = (AgentId::new().unwrap(), AgentId::new().unwrap());
+    let subscribe = |agents, instance| {
+        let conn = access
+            .connect_automation(policy_for(agents), 1, ExtensionInstanceId(instance))
+            .unwrap();
+        let sub = hub
+            .register(
+                &conn.caller(),
+                &access,
+                SubscribeRequest {
+                    scope: SubscriptionScope::Host {
+                        host_id: access.host_id.clone(),
+                    },
+                    categories: [EventCategory::Message].into(),
+                },
+            )
+            .unwrap();
+        (conn, sub)
+    };
+    let (_a, mut narrow) = subscribe(vec![a.clone()], 1);
+    let (_ab, mut wide) = subscribe(vec![a.clone(), b.clone()], 2);
+    let (_b, mut other) = subscribe(vec![b.clone()], 3);
+    let association: DelegationAssociation = serde_json::from_value(json!({
+        "parent":{"agent_id":a, "session_id":SessionId::new().unwrap()},
+        "child":{"agent_id":b, "session_id":SessionId::new().unwrap()},
+        "origin":{"turn_id":TurnId::new().unwrap(), "tool_call_id":"call"},
+        "task_message_id":MessageId::new().unwrap()
+    }))
+    .unwrap();
+    let mut rooted = association.clone();
+    rooted.root = Some(association.child.clone());
+    rooted.child.agent_id = a.clone();
+    let mut event: ObservationEvent = serde_json::from_value(json!({
+        "kind":"message.accepted", "host_id":access.host_id, "host_incarnation":access.incarnation,
+        "agent_id":a, "session_id":association.parent.session_id, "message_id":MessageId::new().unwrap(),
+        "data":{"received_at":"2026-12-29T00:00:00Z", "text":"", "mode":"follow_up",
+                "source":{"kind":"user"}, "queue":"next-turn", "order":1, "controller_revision":1}
+    }))
+    .unwrap();
+    let push_bytes = |event: &ObservationEvent| {
+        serde_json::to_vec(&SubscriptionPush {
+            subscription_id: narrow.result().subscription_id.clone(),
+            event,
+        })
+        .unwrap()
+        .len()
+    };
+    let padding = MAX_AUTOMATION_SUB_BYTES / 3 - push_bytes(&event);
+    let ObservationEvent::Activity(ActivityEvent::MessageAccepted { data, .. }) = &mut event else {
+        unreachable!()
+    };
+    data.text = "x".repeat(padding);
+    data.delegations = vec![association, rooted];
+    assert!(push_bytes(&event) * 3 > MAX_AUTOMATION_SUB_BYTES);
+    for _ in 0..3 {
+        hub.publish_scoped(event.clone(), true);
+    }
+    assert!(other.recv().now_or_never().is_none());
+    assert_eq!(
+        wide.try_pop_terminated().unwrap().fault.kind(),
+        Some(FaultKind::HostObservationResyncRequired)
+    );
+    for _ in 0..3 {
+        let Some(ObservationNotification::Event(push)) =
+            narrow.recv().now_or_never().unwrap().unwrap()
+        else {
+            panic!("projected message should fit")
+        };
+        assert_eq!(
+            serde_json::to_vec(&push).unwrap().len(),
+            MAX_AUTOMATION_SUB_BYTES / 3
+        );
+    }
+    let ObservationEvent::Activity(ActivityEvent::MessageAccepted { source, data, .. }) =
+        &mut event
+    else {
+        unreachable!()
+    };
+    source.agent_id = b;
+    data.delegations.clear();
+    hub.publish_scoped(event, true);
+    assert!(narrow.recv().now_or_never().is_none());
+    assert!(matches!(
+        other.recv().now_or_never().unwrap().unwrap(),
+        Some(ObservationNotification::Event(_))
+    ));
 }
 
 #[test]

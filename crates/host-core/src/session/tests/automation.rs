@@ -161,13 +161,69 @@ async fn human_unpaginated_discovery_ignores_automation_byte_budget() {
 }
 
 #[tokio::test]
-async fn agent_origin_is_hidden_even_before_delegation() {
+async fn agent_origin_preserves_visibility_guards_and_hides_creator() {
     let fixture = fixture(SessionOrigin::Agent {});
     let session = &fixture.session;
+    let creator = SessionRef {
+        agent_id: AgentId::new().unwrap(),
+        session_id: SessionId::new().unwrap(),
+    };
+    session.set_creation_facts_owned(Some(creator.session_id.clone()), None);
     let connection = automation_connection(&fixture);
     let caller = connection.caller();
     let human = session.info(&fixture.connection.caller()).unwrap();
     assert!(human.origin.is_agent() && human.delegated_by.is_none());
+    assert_eq!(
+        human.created_by_session_id.as_ref(),
+        Some(&creator.session_id)
+    );
+    let info = session.info(&caller).unwrap();
+    assert!(info.origin.is_agent() && info.created_by_session_id.is_none());
+    session.snapshot(&caller).unwrap();
+    for method in [AutomationMethod::AgentGet, AutomationMethod::SessionList] {
+        let summary = session.summary_for(&caller, method).unwrap().unwrap();
+        assert!(summary.origin.is_agent() && summary.created_by_session_id.is_none());
+    }
+    {
+        let mut s = session.lock();
+        s.info.delegated_by = Some(creator.clone());
+        assert!(!SessionController::is_automation_visible_locked(&s));
+        s.info.delegated_by = None;
+        s.binding.binding_revision = 1;
+        assert!(!SessionController::is_automation_visible_locked(&s));
+        s.binding.binding_revision = 0;
+        s.info.forked_from = Some(SessionForkOrigin {
+            session: creator.clone(),
+            anchor: None,
+        });
+        assert!(!SessionController::is_automation_visible_locked(&s));
+        s.info.forked_from = None;
+        s.transcript.inherited_len = 1;
+        assert!(!SessionController::is_automation_visible_locked(&s));
+        s.transcript.inherited_len = 0;
+        s.pending_reconcile_op = Some(OperationId::new().unwrap());
+        assert!(!SessionController::is_automation_visible_locked(&s));
+        s.pending_reconcile_op = None;
+        s.lifecycle.reclaimed = true;
+        assert!(!SessionController::is_automation_visible_locked(&s));
+        s.lifecycle.reclaimed = false;
+        assert!(SessionController::is_automation_visible_locked(&s));
+    }
+    let other = fixture
+        .access
+        .connect_automation(
+            Arc::new(AutomationPolicy {
+                id: "other".parse().unwrap(),
+                agents: [creator.agent_id].into(),
+                allow_steer: false,
+                allow_message_events: true,
+                allow_output_events: true,
+            }),
+            1,
+            crate::extensions::ExtensionInstanceId(2),
+        )
+        .unwrap();
+    let caller = other.caller();
     for method in [AutomationMethod::AgentGet, AutomationMethod::SessionList] {
         assert!(session.summary_for(&caller, method).unwrap().is_none());
     }
@@ -212,6 +268,120 @@ async fn agent_origin_is_hidden_even_before_delegation() {
             .next_turn
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn initial_task_acceptance_is_published_once_at_session_publication() {
+    use crate::observation::{
+        ActivityEvent, ObservationEvent, ObservationNotification, StateEvent,
+    };
+
+    let f = fixture(SessionOrigin::Agent {});
+    let session = &f.session;
+    let mut sub = f
+        .access
+        .observation
+        .register(
+            &f.connection.caller(),
+            &f.access,
+            SubscribeRequest {
+                scope: SubscriptionScope::Host {
+                    host_id: session.host_id.clone(),
+                },
+                categories: [EventCategory::State, EventCategory::Message].into(),
+            },
+        )
+        .unwrap();
+    let parent = SessionRef {
+        agent_id: session.agent_id(),
+        session_id: SessionId::new().unwrap(),
+    };
+    let task = message("initial task");
+    let id = task.message_id.clone();
+    session.set_initial_delivery_pending(true);
+    let (accepted, _, record) = session
+        .enqueue_delegation_owned(
+            REVISION,
+            task,
+            MessageSource::agent(parent.clone()),
+            crate::QueuedDelegation {
+                context: crate::DelegationContext {
+                    task_message_id: id.clone(),
+                    caller: Some(parent),
+                    operation_id: None,
+                    origin: None,
+                    label: None,
+                    ancestor_tasks: vec![],
+                    depth: 1,
+                    allow_delegation: false,
+                },
+                turn_override: None,
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(accepted.message_id, id);
+    assert!(sub.recv().now_or_never().is_none());
+    session.publish_created(crate::SessionCreateReason::Created);
+    record.emit();
+    let Some(ObservationNotification::Event(push)) = sub.recv().now_or_never().unwrap().unwrap()
+    else {
+        panic!("missing first acceptance")
+    };
+    assert!(matches!(push.event,
+        ObservationEvent::Activity(ActivityEvent::MessageAccepted { source, message_id, data })
+        if source.session_id == session.id && message_id == id
+            && data.controller_revision == accepted.result.controller_revision));
+    assert!(matches!(sub.recv().now_or_never().unwrap().unwrap(),
+        Some(ObservationNotification::Event(push)) if matches!(push.event, ObservationEvent::State(StateEvent::Session { .. }))));
+    assert!(sub.recv().now_or_never().is_none());
+}
+
+#[tokio::test]
+async fn pending_reconcile_invalidates_host_and_agent_subscriptions() {
+    let f = fixture(SessionOrigin::Agent {});
+    install_metadata_owner(&f);
+    let connection = automation_connection(&f);
+    let session = &f.session;
+    let mut streams = [
+        SubscriptionScope::Host {
+            host_id: session.host_id.clone(),
+        },
+        SubscriptionScope::Agent {
+            host_id: session.host_id.clone(),
+            agent_id: session.agent_id(),
+        },
+    ]
+    .map(|scope| {
+        f.access
+            .observation
+            .register(
+                &connection.caller(),
+                &f.access,
+                SubscribeRequest {
+                    scope,
+                    categories: [EventCategory::State].into(),
+                },
+            )
+            .unwrap()
+    });
+    session.try_acquire_rebind_barrier(1, REVISION).unwrap();
+    session.promote_rebind_barrier(1).unwrap();
+    session.mark_reconcile_required(
+        1,
+        OperationId::new().unwrap(),
+        Fault::new(
+            FaultKind::SessionHistoryWriteFailed,
+            "uncertain publication",
+        ),
+    );
+    for sub in &mut streams {
+        assert_eq!(
+            sub.try_pop_terminated().unwrap().fault.kind(),
+            Some(FaultKind::HostObservationResyncRequired)
+        );
+        assert!(sub.recv().await.unwrap().is_none());
+    }
 }
 
 #[tokio::test]

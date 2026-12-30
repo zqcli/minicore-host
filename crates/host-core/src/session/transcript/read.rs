@@ -26,19 +26,19 @@ impl SessionController {
             .validate()
             .map_err(|e| err(FaultKind::SessionHistoryCursorInvalid, e.to_string()))?;
         let window = self.history_cursor(request.cursor.as_deref(), request.direction)?;
-        let automation = caller.is_automation();
+        let policy = caller.automation_policy().map(AsRef::as_ref);
         let retained =
             self.read_visible(caller, AutomationMethod::SessionHistoryRead, |state| {
                 if let Some(history) = &state.transcript.records {
                     return self
-                        .history_page(history, &state.transcript.tree, window, request, automation)
+                        .history_page(history, &state.transcript.tree, window, request, policy)
                         .map(Some);
                 }
                 if !state.runner.preparing
                     && state.lifecycle.block_reason.is_none()
                     && let Some(w) = window
                     && let Some(cache) = &state.transcript.cold_cache
-                    && let Some(page) = self.cached_history_page(cache, w, request, automation)?
+                    && let Some(page) = self.cached_history_page(cache, w, request, policy)?
                 {
                     Self::available(state)?;
                     if page.0.data.next_cursor.is_none() {
@@ -73,7 +73,7 @@ impl SessionController {
             });
         diagnostic::emit(failed);
         let mut content = cold.and_then(|rows| {
-            rows.map(|r| self.cold_history_page(&r, window, request, automation))
+            rows.map(|r| self.cold_history_page(&r, window, request, policy))
                 .transpose()
         });
         loop {
@@ -85,13 +85,7 @@ impl SessionController {
                 self.read_visible(caller, AutomationMethod::SessionHistoryRead, |state| {
                     if let Some(history) = &state.transcript.records {
                         return self
-                            .history_page(
-                                history,
-                                &state.transcript.tree,
-                                window,
-                                request,
-                                automation,
-                            )
+                            .history_page(history, &state.transcript.tree, window, request, policy)
                             .map(Some);
                     }
                     Self::available(state)?;
@@ -131,7 +125,7 @@ impl SessionController {
         history: &[HistoryRecord],
         window: Option<HistoryWindow>,
         request: &HistoryReadRequest,
-        automation: bool,
+        policy: Option<&AutomationPolicy>,
     ) -> Result<
         (
             HistoryReadPage,
@@ -142,7 +136,7 @@ impl SessionController {
     > {
         let tree = crate::storage::HistoryTree::from_records(history)
             .map_err(|e| err(FaultKind::SessionHistoryLoadFailed, e.to_string()))?;
-        let page = self.history_page(history, &tree, window, request, automation)?;
+        let page = self.history_page(history, &tree, window, request, policy)?;
         let cache = page
             .0
             .data
@@ -157,7 +151,7 @@ impl SessionController {
         cache: &ColdHistoryCache,
         window: HistoryWindow,
         request: &HistoryReadRequest,
-        automation: bool,
+        policy: Option<&AutomationPolicy>,
     ) -> Result<Option<HistoryReadPage>, Fault> {
         if window.upper != cache.upper || window.generation != cache.generation {
             return Ok(None);
@@ -167,10 +161,8 @@ impl SessionController {
         if start < cache.start || end > cache.start + cache.items.len() {
             return Ok(None);
         }
-        self.history_snapshot(cursor, automation, |i| {
-            Ok(cache.items[i - cache.start].clone())
-        })
-        .map(Some)
+        self.history_snapshot(cursor, policy, |i| Ok(cache.items[i - cache.start].clone()))
+            .map(Some)
     }
 
     fn history_page(
@@ -179,10 +171,10 @@ impl SessionController {
         tree: &crate::storage::HistoryTree,
         window: Option<HistoryWindow>,
         request: &HistoryReadRequest,
-        automation: bool,
+        policy: Option<&AutomationPolicy>,
     ) -> Result<HistoryReadPage, Fault> {
         let cursor = self.history_range(tree.route().len(), tree.generation(), window, request)?;
-        self.history_snapshot(cursor, automation, |i| {
+        self.history_snapshot(cursor, policy, |i| {
             saved::route_record(&history[tree.route()[i]], tree)
         })
     }
@@ -190,7 +182,7 @@ impl SessionController {
     fn history_snapshot(
         &self,
         mut cursor: HistoryPageCursor,
-        automation: bool,
+        policy: Option<&AutomationPolicy>,
         row: impl Fn(usize) -> Result<HistoryRecordData, Fault>,
     ) -> Result<HistoryReadPage, Fault> {
         let mut snapshot = SessionHistorySnapshot {
@@ -201,9 +193,7 @@ impl SessionController {
                 upper_bound: cursor.upper as u64,
             },
         };
-        if !automation {
-            snapshot.data.items = cursor.range.clone().map(row).collect::<Result<_, _>>()?;
-        } else {
+        if let Some(policy) = policy {
             let mut budget = JsonByteBudget(MAX_AUTOMATION_HISTORY_BYTES);
             serde_json::to_writer(&mut budget, &snapshot).map_err(history_encoding_failed)?;
             let items = &mut snapshot.data.items;
@@ -216,7 +206,7 @@ impl SessionController {
                     cursor.range.start + offset
                 };
                 let mut item = row(i)?;
-                item.delegations.clear();
+                policy.project_associations(&mut item.delegations);
                 // The empty snapshot includes [] and a null cursor. A v3 cursor
                 // is ASCII without escapes, replacing null with a quoted string.
                 let cursor_bytes = cursor.after(offset + 1)?.map_or(0, |s| s.len() - 2);
@@ -242,6 +232,8 @@ impl SessionController {
             } else {
                 cursor.range.end = cursor.range.start + items.len();
             }
+        } else {
+            snapshot.data.items = cursor.range.clone().map(row).collect::<Result<_, _>>()?;
         }
         snapshot.data.next_cursor = cursor.after(snapshot.data.items.len())?;
         Ok((snapshot, cursor))

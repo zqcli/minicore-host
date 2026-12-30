@@ -320,8 +320,7 @@ impl SessionController {
     }
 
     pub(crate) fn is_automation_visible_locked(state: &SessionState) -> bool {
-        !state.info.origin.is_agent()
-            && state.info.delegated_by.is_none()
+        state.info.delegated_by.is_none()
             && state.binding.binding_revision == 0
             && state.info.forked_from.is_none()
             && state.transcript.inherited_len == 0

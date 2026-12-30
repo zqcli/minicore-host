@@ -173,7 +173,7 @@ impl SessionController {
                 }
             };
             let id = id.clone();
-            let automation = caller.is_automation();
+            let policy = caller.automation_policy().cloned();
             tokio::task::spawn_blocking(move || {
                 let records = confirmed_records(&records, flushed_position);
                 let tree = match tree {
@@ -183,7 +183,7 @@ impl SessionController {
                             .map_err(|e| err(FaultKind::SessionHistoryLoadFailed, e.to_string()))?,
                     ),
                 };
-                project_records(&id, records, &tree, automation)
+                project_records(&id, records, &tree, policy.as_deref())
             })
             .await
             .map_err(|_| saved_read_failed())?
@@ -286,16 +286,19 @@ pub(in crate::session) fn project_records(
     id: &TurnId,
     rows: &[HistoryRecord],
     tree: &crate::storage::HistoryTree,
-    automation: bool,
+    policy: Option<&AutomationPolicy>,
 ) -> Result<TurnProjection, Fault> {
     let mut projection = TurnProjection {
         agent_id: None,
         terminal: None,
         records: Vec::new(),
-        budget: automation.then_some(JsonByteBudget(MAX_AUTOMATION_OUTBOUND_BYTES)),
+        budget: policy.map(|_| JsonByteBudget(MAX_AUTOMATION_OUTBOUND_BYTES)),
     };
     for record in rows.iter().filter(|r| r.entry.turn_id() == Some(id)) {
-        let row = route_record(record, tree)?;
+        let mut row = route_record(record, tree)?;
+        if let Some(policy) = policy {
+            policy.project_associations(&mut row.delegations);
+        }
         if projection.agent_id.is_none() {
             projection.agent_id = row.execution.map(|e| e.agent_id);
         }
@@ -317,11 +320,7 @@ pub(in crate::session) fn project_records(
                 continue;
             }
             item => TurnRecordData::Item(TurnHistoryItemData {
-                delegations: if automation {
-                    Vec::new()
-                } else {
-                    row.delegations
-                },
+                delegations: row.delegations,
                 position: row.position,
                 recorded_at: row.recorded_at,
                 response_index: row.response_index,

@@ -111,9 +111,16 @@ impl Host {
         caller: &CallerContext,
         request: SessionDelegationsRequest,
     ) -> Result<SessionDelegationsResult, Fault> {
-        self.access.read(caller, || Ok(()))?;
+        let method = AutomationMethod::SessionDelegations;
+        self.access.read_allowed(caller, method, || Ok(()))?;
         request.validate().map_err(|e| invalid(e.to_string()))?;
-        Ok(self.collaboration.query_delegations(&request))
+        let policy = caller.automation_policy().map(AsRef::as_ref);
+        if policy.is_some()
+            && let Some(target) = &request.target
+        {
+            self.session_allowed(caller, method, target)?;
+        }
+        Ok(self.collaboration.query_delegations_for(&request, policy))
     }
 
     #[allow(clippy::too_many_arguments)]

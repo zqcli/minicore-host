@@ -1,7 +1,11 @@
 use super::{CallerContext, ConnectionHandle, ConnectionRegistry, RegistryState};
+use crate::SessionStateData;
 use crate::config::{AutomationGrant, MAX_AUTOMATION_EXTENSIONS};
 use crate::extensions::ExtensionInstanceId;
-use minicore_host_protocol::{AgentId, EventCategory, ExtensionId, Fault, FaultKind};
+use minicore_host_protocol::{
+    AgentId, DelegationAssociation, DelegationSnapshot, EventCategory, ExtensionId, Fault,
+    FaultKind, SessionRef,
+};
 use std::{collections::BTreeSet, sync::Arc};
 
 pub(crate) struct AutomationPolicy {
@@ -25,6 +29,36 @@ impl AutomationPolicy {
     pub(crate) fn allows_agent(&self, agent_id: &AgentId) -> bool {
         self.agents.contains(agent_id)
     }
+    // Use the recorded endpoints even after a Session is rebound or reclaimed.
+    pub(crate) fn allows_session_ref(&self, session: &SessionRef) -> bool {
+        self.allows_agent(&session.agent_id)
+    }
+    pub(crate) fn allows_delegation(&self, snapshot: &DelegationSnapshot) -> bool {
+        self.allows_session_ref(&snapshot.target)
+            && snapshot
+                .caller
+                .as_ref()
+                .is_none_or(|c| self.allows_session_ref(c))
+    }
+    pub(crate) fn allows_association(&self, association: &DelegationAssociation) -> bool {
+        self.allows_session_ref(&association.child)
+            && self.allows_session_ref(&association.parent)
+            && association
+                .root
+                .as_ref()
+                .is_none_or(|r| self.allows_session_ref(r))
+    }
+    pub(crate) fn project_delegation_option(&self, value: &mut Option<Box<DelegationAssociation>>) {
+        if value.as_ref().is_some_and(|a| !self.allows_association(a)) {
+            *value = None;
+        }
+    }
+    pub(crate) fn project_associations(&self, values: &mut Vec<DelegationAssociation>) {
+        values.retain(|a| self.allows_association(a));
+    }
+    pub(crate) fn project_session_state(&self, data: &mut SessionStateData) {
+        self.project_delegation_option(&mut data.delegation);
+    }
     pub(crate) fn allows_category(&self, cat: EventCategory) -> bool {
         match cat {
             EventCategory::State | EventCategory::Completion => true,
@@ -42,6 +76,7 @@ pub(crate) enum AutomationMethod {
     SessionList,
     SessionGet,
     SessionState,
+    SessionDelegations,
     SessionContext,
     SessionHistoryRead,
     TurnResult,

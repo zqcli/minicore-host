@@ -84,7 +84,8 @@ def dispatch(frame):
         if projection_subs:
             assert p['subscription_id'] in projection_subs and method == 'events.push', frame
             check_state(p['event'])
-            if p['subscription_id'] == subscription:
+            if (p['subscription_id'] == subscription and
+                p['event'].get('session_id', visible) == visible):
                 events.append(p['event'])
             return
         assert subscription is not None and p['subscription_id'] == subscription, frame
@@ -94,7 +95,7 @@ def dispatch(frame):
         else:
             assert method == 'events.push' and 'id' not in frame, frame
             event = p['event']
-            assert event['kind'] not in ('session.membership_changed', 'delegation.state') and b not in json.dumps(event), event
+            assert event['kind'] not in ('session.membership_changed', 'host.state') and b not in json.dumps(event), event
             assert event['kind'] != 'model.output.delta'
             events.append(event)
 def event(kind):
@@ -135,9 +136,14 @@ def exercise(setup):
     visible = setup['visible']
     details = rpc('agent.get', target=agent)
     assert details['id'] == agent['agent_id']
-    assert [s['id'] for s in details['sessions']] == [visible], details
+    expected = {visible, setup['orphan']}
+    assert {s['id'] for s in details['sessions']} == expected, details
     listed = rpc('session.list', target=agent)
-    assert [s['id'] for s in listed['items']] == [visible], listed
+    assert {s['id'] for s in listed['items']} == expected, listed
+    for row in [*details['sessions'], *listed['items'], rpc('session.get', target=dict(session_id=setup['orphan']))]:
+        assert 'created_by_session_id' not in row, row
+        if row['id'] == setup['orphan']:
+            assert row['origin'] == dict(kind='agent'), row
     for method in ('host.info','agent.list','session.update','session.fork',
                    'session.rebind','interaction.answer'):
         forbidden(method)
@@ -145,6 +151,7 @@ def exercise(setup):
         forbidden('agent.get', target=dict(agent, agent_id=other))
     for sid in setup['hidden']:
         forbidden('session.get', target=dict(session_id=sid))
+        forbidden('session.delegations', target=dict(session_id=sid))
     forbidden('session.create', operation_id=uid(), target=agent, overrides=dict(instructions='x'))
     forbidden('session.create', operation_id=uid(), target=agent,
               initial_message=dict(message_id=uid(), mode='follow_up', text='x'))
@@ -160,19 +167,20 @@ def exercise(setup):
         return target
     memory, saved = create('memory'), create('persistent')
     forbidden('session.delegate', target=saved, binding=revision, operation_id=uid(), text='task')
-    forbidden('session.delegations', target=saved)
+    empty = rpc('session.delegations', target=saved)
+    assert not empty.get('incoming') and not empty.get('outgoing'), empty
     for patch in [dict(mode='steer'), dict(history_scope='full_raw_route'),
                   dict(binding=dict(mode='current'))]:
         params = dict(target=saved, binding=revision, message_id=uid(), mode='follow_up', text='x')
         forbidden('message.send', **dict(params, **patch))
-    scope = dict(kind='agent', **agent)
+    scope = dict(kind='host', host_id=agent['host_id'])
     for category in ('output', 'interaction'):
         forbidden('events.subscribe', scope=scope, categories=[category])
     sub = rpc('events.subscribe', scope=scope, categories=['state','message','completion'])
     subscription = sub['subscription_id']
     assert all(s['kind'] != 'delegation.state' for s in sub['initial_states'])
     assert {s['session_id'] for s in sub['initial_states']} == {
-        visible, memory['session_id'], saved['session_id']}
+        visible, setup['orphan'], memory['session_id'], saved['session_id']}
 
     mid = start(saved)
     accepted = event('message.accepted')
@@ -196,7 +204,16 @@ def exercise(setup):
     assert ended['turn_id'] == tid and ended['data']['outcome'] == 'cancelled', ended
     while model is not None:
         dispatch(read())
-    barrier('observed', memory=memory['session_id'], persistent=saved['session_id'])
+    task = barrier('observed', memory=memory['session_id'], persistent=saved['session_id'])
+    queued = event('delegation.state')
+    assert queued['task_message_id'] == task['task_message_id'] and 'caller' not in queued, queued
+    ordinary = dict(session_id=visible)
+    listed = rpc('session.delegations', target=ordinary)
+    assert len(listed['incoming']) == 1 and not listed.get('outgoing'), listed
+    for key in ('task_message_id', 'operation_id'):
+        for extra in ({}, dict(target=ordinary)):
+            lookup = rpc('session.delegations', **{key:task[key]}, **extra)['lookup']
+            assert lookup == dict(status='found', delegation=listed['incoming'][0]), lookup
     closed = rpc('session.close', target=memory, operation_id=uid(), binding=revision)
     assert closed['result']['lifecycle'] == 'closed', closed
     assert event('session.closed')['session_id'] == memory['session_id']
@@ -213,18 +230,27 @@ def no_associations(row):
     assert row.get('delegation') is None and row.get('delegations', []) == [], row
 
 def check_state(state):
+    if both and state['kind'] == 'delegation.state':
+        assert {state['caller']['session_id'], state['target']['session_id']} == {visible, hidden[1]}, state
+        return
     assert state['kind'] in ('session.state', 'turn.state', 'toolcall.state'), state
+    if both:
+        assert state['session_id'] in (visible, hidden[1]), state
+        return
     assert state['session_id'] == visible, state
     assert all(identifier not in json.dumps(state) for identifier in hidden), state
     no_associations(state['data'])
 
 def projection(setup):
-    global subscription, visible, hidden
+    global subscription, visible, hidden, both
     visible, hidden = setup['visible'], setup['hidden']
+    both = setup['both']
     target = dict(session_id=visible)
-    forbidden('session.state', target=dict(session_id=hidden[1]))
+    if not both:
+        forbidden('session.state', target=dict(session_id=hidden[1]))
     def subscribe():
-        sub = rpc('events.subscribe', scope=dict(kind='agent', **agent), categories=['state'])
+        scope = dict(kind='host', host_id=agent['host_id']) if both else dict(kind='agent', **agent)
+        sub = rpc('events.subscribe', scope=scope, categories=['state'])
         projection_subs.add(sub['subscription_id'])
         for state in sub['initial_states']:
             check_state(state)
@@ -249,39 +275,67 @@ def projection(setup):
         snapshot = rpc('session.state', target=target)
         check_state(dict(snapshot, kind='session.state'))
         return snapshot['data']
-    subscription = subscribe()['subscription_id']
+    def check_task(mid, direction, initial):
+        listed = rpc('session.delegations', target=target)
+        assert [d['task_message_id'] for d in listed.get(direction, [])] == ([mid] if both else []), listed
+        for extra in ({}, dict(target=target)):
+            lookup = rpc('session.delegations', task_message_id=mid, **extra)['lookup']
+            if both:
+                assert lookup == dict(status='found', delegation=listed[direction][0]), lookup
+            else:
+                assert lookup == dict(status='not_retained'), lookup
+        if both:
+            assert any(s['kind'] == 'delegation.state' and s['task_message_id'] == mid for s in initial), initial
+            while event('delegation.state')['task_message_id'] != mid:
+                pass
+    sub = subscribe()
+    subscription = sub['subscription_id']
+    assert {s['session_id'] for s in sub['initial_states']} == ({visible, hidden[1]} if both else {visible})
     active, task = advance('listening', 'session.state', lambda s: s['data']['active_turn_id'] is not None)
     incoming = task['turn_id']
     assert active['data']['active_turn_id'] == incoming, active
-    assert state()['active_turn_id'] == incoming
-    assert any(s['kind'] == 'session.state' and s['data']['active_turn_id'] == incoming
-               for s in baseline())
+    current = state()
+    assert current['active_turn_id'] == incoming
+    initial = baseline()
+    check_task(task['task_message_id'], 'incoming', initial)
+    assert any(s['kind'] == 'session.state' and s['data']['active_turn_id'] == incoming for s in initial)
+    if both:
+        assert current['delegation']['task_message_id'] == task['task_message_id']
+        assert active['data']['delegation'] == current['delegation']
+        assert any(s['kind'] == 'session.state' and s['data'].get('delegation') == current['delegation'] for s in initial)
 
     live, origin = advance('incoming_checked', 'toolcall.state', lambda s: s['data']['state'] == 'finished')
+    outgoing = origin.pop('task_message_id')
     def finished(s):
         return (s['kind'] == 'toolcall.state' and s['turn_id'] == origin['turn_id'] and
                 s['tool_call_id'] == origin['tool_call_id'] and s['data']['state'] == 'finished')
     assert finished(live), live
     assert state()['active_turn_id'] == origin['turn_id']
-    assert any(finished(s) for s in baseline())
+    initial = baseline()
+    check_task(outgoing, 'outgoing', initial)
+    assert any(finished(s) for s in initial)
+    if both:
+        assert live['data']['delegations'][0]['task_message_id'] == outgoing, live
+        assert any(finished(s) and s['data']['delegations'] == live['data']['delegations'] for s in initial)
     forbidden('toolcall.get', target=target, tool=origin)
 
     _, expected = advance('outgoing_checked', 'session.state',
                           lambda s: s['data']['active_turn_id'] not in (None, incoming, origin['turn_id']))
     # Drain the original live stream through the final handoff before checking
-    # history. Message bodies, tool arguments and results are original content;
-    # the grant excludes the separate Host-authored delegation associations.
+    # history. Only Host-authored associations depend on both endpoints.
     while event('session.state')['data']['controller_revision'] < expected['revision']:
         pass
     page = rpc('session.history.read', target=target, request=dict(direction='forward', limit=100))
     rows = page['data']['items']
     assert {r['position'] for r in rows}.issuperset(expected['positions'])
-    for row in rows:
-        no_associations(row)
     result = rpc('turn.result', target=target, turn_id=origin['turn_id'])
     assert any(r['position'] in expected['positions'] for r in result['records'])
-    for record in result['records']:
-        no_associations(record)
+    for records in (rows, result['records']):
+        for row in records:
+            if not both:
+                no_associations(row)
+            elif row['position'] in expected['positions']:
+                assert any(d['task_message_id'] == outgoing for d in row['delegations']), row
     report(phase='projection_checked')
     while True:
         frame = read()
@@ -301,13 +355,13 @@ def run():
         setup = barrier('ready', params=ready)
         if 'projection' in setup:
             return projection(setup)
-        saved = exercise(setup) if 'visible' in setup else setup
+        saved = exercise(setup) if 'visible' in setup else dict(session_id=setup['session_id'])
         details = rpc('agent.get', target=agent)
         assert details['id'] == agent['agent_id']
         # Both generations must see the same durable set: a rejected create
         # from the old connection must not leave a new Session behind.
         durable = [s['id'] for s in details['sessions'] if s['mode'] == 'persistent']
-        assert durable == [saved['session_id']], details
+        assert set(durable) == {saved['session_id'], setup['orphan']}, details
         assert rpc('session.get', target=saved)['origin'] == source
         start(saved)
         barrier('leased')
@@ -492,6 +546,7 @@ async fn scenario() {
             .unwrap();
         record.id = orphan.clone();
         record.data.origin = SessionOrigin::Agent {};
+        record.data.created_by_session_id = Some(incoming.clone());
         store
             .session(orphan.clone(), StorageMode::Persistent)
             .create(&record)
@@ -505,6 +560,7 @@ async fn scenario() {
     old.ready(&human, &a).await;
     let info = human.session(&orphan).info(options()).await.unwrap();
     assert!(info.origin.is_agent() && info.delegated_by.is_none());
+    assert_eq!(info.created_by_session_id.as_ref(), Some(&incoming));
     rebind(&human.session(&incoming), &a).await;
     let ordinary = human.session(&visible);
     let fork = ordinary
@@ -534,7 +590,7 @@ async fn scenario() {
         .unwrap();
     old.proceed(json!({
         "visible":visible,"b":b.agent_id,"unknown_agent":AgentId::new().unwrap(),
-        "hidden":[incoming, fork.data.session.session_id, orphan, SessionId::new().unwrap()],
+        "orphan":orphan,"hidden":[incoming, fork.data.session.session_id, SessionId::new().unwrap()],
         "human_subscription":sub.result().subscription_id
     }))
     .await;
@@ -572,7 +628,7 @@ async fn scenario() {
         .unwrap();
     let observed = human
         .wait_delegation(
-            task.result.task_message_id,
+            task.result.task_message_id.clone(),
             Some(ordinary.target()),
             options(),
         )
@@ -619,7 +675,11 @@ async fn scenario() {
             .unwrap()
             .ended
     );
-    old.proceed(json!({})).await;
+    old.proceed(json!({
+        "task_message_id": task.result.task_message_id,
+        "operation_id": task.operation_id,
+    }))
+    .await;
     old.expect("rebind").await;
     // Resume can still be loading cold history or checkpointing activity. Subscribe
     // before checking both owners' facts so the last completion cannot be missed.
@@ -692,7 +752,7 @@ async fn scenario() {
     old.stopped().await;
     let mut new = Child::initialized(&listener).await;
     new.ready(&human, &a).await;
-    new.proceed(json!({"session_id":sessions["persistent"]}))
+    new.proceed(json!({"session_id":sessions["persistent"], "orphan":orphan}))
         .await;
     new.expect("leased").await;
     let receipt = human
@@ -788,12 +848,19 @@ async fn dispatch_to_paused_session(
 
 #[tokio::test]
 async fn automation_cannot_observe_cross_agent_delegation_associations() {
-    timeout(Duration::from_secs(45), projection_scenario())
+    timeout(Duration::from_secs(45), projection_scenario(false))
         .await
         .expect("automation projection fixture stalled");
 }
 
-async fn projection_scenario() {
+#[tokio::test]
+async fn automation_observes_delegations_when_both_agents_are_granted() {
+    timeout(Duration::from_secs(45), projection_scenario(true))
+        .await
+        .expect("automation projection fixture stalled");
+}
+
+async fn projection_scenario(both: bool) {
     let root = tempfile::tempdir().unwrap();
     let config = root.path().join("config");
     let mut provider = Provider::start().await;
@@ -813,7 +880,11 @@ async fn projection_scenario() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
     let mut grant = permissions();
-    grant["agents"] = json!([a.agent_id]);
+    grant["agents"] = if both {
+        json!([a.agent_id, b.agent_id])
+    } else {
+        json!([a.agent_id])
+    };
     write(
         config.join("extensions.json"),
         &json!({"extensions":{"fixture":{"backend":{
@@ -831,18 +902,18 @@ async fn projection_scenario() {
         assert_eq!(info.mode, StorageMode::Persistent);
     }
     let mut child = Child::initialized(&listener).await;
-    child
-        .ready(
-            &operator,
-            &AgentRef {
-                host_id: operator.initial_info().host_id.clone(),
-                agent_id: a.agent_id.clone(),
-            },
-        )
-        .await;
+    let ready = child.expect("ready").await;
+    assert_eq!(
+        ready["params"],
+        json!({
+            "host_id":operator.initial_info().host_id,
+            "host_incarnation":operator.initial_info().host_incarnation,
+            "automation":{"id":"fixture", "agents":grant["agents"], "permissions":permissions()}
+        })
+    );
     child
         .proceed(
-            json!({"projection":true,"visible":a.session_id,"hidden":[b.agent_id,b.session_id]}),
+            json!({"projection":true,"both":both,"visible":a.session_id,"hidden":[b.agent_id,b.session_id]}),
         )
         .await;
     child.expect("listening").await;
@@ -881,7 +952,10 @@ async fn projection_scenario() {
             .any(has_incoming)
     );
     child
-        .proceed(json!({"turn_id":state.active_turn_id.unwrap()}))
+        .proceed(json!({
+            "turn_id":state.active_turn_id.unwrap(),
+            "task_message_id":incoming.task_message_id,
+        }))
         .await;
     child.expect("incoming_checked").await;
     active.answer(answer("A finished"));
@@ -917,7 +991,13 @@ async fn projection_scenario() {
             .iter()
             .any(has_outgoing)
     );
-    child.proceed(json!(origin)).await;
+    child
+        .proceed(json!({
+            "turn_id":origin.turn_id,
+            "tool_call_id":origin.tool_call_id,
+            "task_message_id":outgoing.task_message_id,
+        }))
+        .await;
     child.expect("outgoing_checked").await;
     follow_up.answer(answer("started"));
     visible.wait_idle(options()).await.unwrap();

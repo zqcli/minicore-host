@@ -1,6 +1,6 @@
 use super::*;
+use crate::control::AutomationPolicy;
 use crate::control::subscription::matches_delegation;
-use crate::control::{AutomationPolicy, forbidden};
 use crate::extensions::MAX_AUTOMATION_OUTBOUND_BYTES;
 use crate::observation::*;
 
@@ -45,17 +45,16 @@ impl Host {
         let method = AutomationMethod::EventsSubscribe;
         let hub = &self.access.observation;
         let mut sub = self.access.read_allowed(c, method, || {
-            if let Some(policy) = policy
-                && !matches!(&scope, SubscriptionScope::Agent { host_id, agent_id } if host_id == &self.id && policy.allows_agent(agent_id))
+            if let SubscriptionScope::Host { host_id } | SubscriptionScope::Agent { host_id, .. } =
+                &scope
             {
-                return Err(forbidden("automation subscription is outside its grant"));
+                self.check_agent_host(c, host_id)?;
             }
             hub.register(c, &self.access, req)
         })?;
         let sessions = match &scope {
-            SubscriptionScope::Host { host_id } => {
-                self.check_host(host_id)?;
-                if states {
+            SubscriptionScope::Host { .. } => {
+                if states && policy.is_none() {
                     let i = self.info(c)?;
                     sub.result
                         .initial_states
@@ -66,10 +65,12 @@ impl Host {
                             control: i.control,
                         }));
                 }
-                self.all_sessions()
+                match policy {
+                    Some(p) => self.sessions_for_agents(|id| p.allows_agent(id)),
+                    None => self.all_sessions(),
+                }
             }
-            SubscriptionScope::Agent { host_id, agent_id } => {
-                self.check_host(host_id)?;
+            SubscriptionScope::Agent { agent_id, .. } => {
                 let agent = self.agent_allowed(c, method, agent_id)?;
                 if policy.is_some() {
                     self.bound_sessions(agent_id)
@@ -108,14 +109,17 @@ impl Host {
             sub.result.initial_states.extend(init);
             sub.result.output_positions.extend(pos);
         }
-        if states && policy.is_none() {
-            sub.result.initial_states.extend(
-                self.collaboration
-                    .baseline_snapshots()
-                    .into_iter()
-                    .filter(|snapshot| matches_delegation(snapshot, &scope))
-                    .map(|snapshot| StateEvent::Delegation(Box::new(snapshot))),
-            );
+        if states {
+            for snapshot in self.collaboration.baseline_snapshots_matching(|snapshot| {
+                policy.is_none_or(|p| p.allows_delegation(snapshot))
+                    && matches_delegation(snapshot, &scope)
+            }) {
+                let event = StateEvent::Delegation(Box::new(snapshot));
+                if policy.is_some() {
+                    budget.charge(&event, !sub.result.initial_states.is_empty())?;
+                }
+                sub.result.initial_states.push(event);
+            }
         }
         self.access.read_allowed(c, method, || {
             if policy.is_some() && !hub.is_subscription_active(&sub.result.subscription_id) {
@@ -204,7 +208,7 @@ mod baseline_race_tests {
     use crate::UnusedResources;
 
     #[tokio::test]
-    async fn delegation_baseline_requires_state_and_a_non_automation_caller() {
+    async fn operator_delegation_baseline_requires_state_and_authorized_target() {
         let dir = tempfile::tempdir().unwrap();
         let host = Host::open_persistent(
             dir.path(),
@@ -295,10 +299,14 @@ mod baseline_race_tests {
         };
         assert_eq!(
             baseline(&caller, EventCategory::State),
-            [queued.result.task_message_id]
+            std::slice::from_ref(&queued.result.task_message_id)
         );
         assert!(baseline(&caller, EventCategory::Completion).is_empty());
-        assert!(baseline(&automation.caller(), EventCategory::State).is_empty());
+        assert_eq!(
+            baseline(&automation.caller(), EventCategory::State),
+            [queued.result.task_message_id]
+        );
+        assert!(baseline(&automation.caller(), EventCategory::Completion).is_empty());
         host.session_cancel(
             &caller,
             SessionCancelRequest {

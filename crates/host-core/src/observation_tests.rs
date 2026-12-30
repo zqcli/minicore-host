@@ -232,8 +232,8 @@ async fn automation_filters_scope_membership_and_hidden_sessions_and_masks_forei
     };
     for (scope, cat) in [
         (
-            SubscriptionScope::Host {
-                host_id: hub.host_id.clone(),
+            SubscriptionScope::Session {
+                session_id: SessionId::new().unwrap(),
             },
             EventCategory::State,
         ),
@@ -254,6 +254,18 @@ async fn automation_filters_scope_membership_and_hidden_sessions_and_masks_forei
         );
     }
     let mut sub = subscribe_output(&registry, &caller, &agent);
+    let mut aggregate = hub
+        .register(
+            &caller,
+            &registry,
+            SubscribeRequest {
+                scope: SubscriptionScope::Host {
+                    host_id: hub.host_id.clone(),
+                },
+                categories: [EventCategory::State, EventCategory::Output].into(),
+            },
+        )
+        .unwrap();
     let local = registry.connect().unwrap();
     let mut normal = subscribe_output(&registry, &local.caller(), &agent);
     let foreign = &normal.result().subscription_id;
@@ -285,12 +297,14 @@ async fn automation_filters_scope_membership_and_hidden_sessions_and_masks_forei
     hub.publish(output(hub, &agent, "unscoped".into()));
     hub.publish_scoped(output(hub, &other, "unrelated".into()), true);
     hub.publish_scoped(output(hub, &agent, "visible".into()), true);
-    let Some(ObservationNotification::Event(push)) = sub.recv().await.unwrap() else {
-        panic!("missing output");
-    };
-    assert!(
-        matches!(push.event, ObservationEvent::Activity(ActivityEvent::ModelOutput { data, .. }) if data.text == "visible")
-    );
+    for stream in [&mut sub, &mut aggregate] {
+        let Some(ObservationNotification::Event(push)) = stream.recv().await.unwrap() else {
+            panic!("missing output");
+        };
+        assert!(
+            matches!(push.event, ObservationEvent::Activity(ActivityEvent::ModelOutput { data, .. }) if data.text == "visible")
+        );
+    }
     hub.publish_scoped(output(hub, &agent, "queued".into()), true);
     let fault = Fault::new(
         FaultKind::HostObservationResyncRequired,
@@ -302,6 +316,7 @@ async fn automation_filters_scope_membership_and_hidden_sessions_and_masks_forei
     );
     assert!(hub.is_subscription_active(&sub.result().subscription_id));
     crate::diagnostics::emit(hub.resync_automation_agent(&agent, fault.clone()));
+    assert_eq!(aggregate.try_pop_terminated().unwrap().fault, fault);
     assert!(!hub.is_subscription_active(&sub.result().subscription_id));
     assert_eq!(sub.try_pop_terminated().unwrap().fault, fault);
     assert!(sub.recv().await.unwrap().is_none());

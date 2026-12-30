@@ -388,11 +388,17 @@ impl SessionController {
             InputChannel::User => &state.inbox.user,
             InputChannel::Agent => &state.inbox.agent,
         };
-        let record = self.observe_message(
+        let (event, record) = self.message_observation(
             state,
             lanes.lane(queue).back().expect("accepted message"),
             None,
         );
+        if state.initial_task_id.as_ref() == Some(&message_id) && !state.live_output.published {
+            // Keep the acceptance revision even if shutdown changes the inbox before publication.
+            state.live_output.initial_acceptance = Some(Box::new(event));
+        } else {
+            self.pub_act(Self::is_automation_visible_locked(state), event);
+        }
         let mut facts = MessageAcceptedFacts::new(queue, state.controller_revision);
         facts.load_id = state.lifecycle.load_id.clone();
         facts.start_error = if state.runner.active.is_none() {
@@ -639,7 +645,10 @@ impl SessionController {
             .iter()
             .enumerate()
             .map(|(i, input)| {
-                self.observe_message(state, input, Some((&active.info, start + i as u64)))
+                let (event, record) =
+                    self.message_observation(state, input, Some((&active.info, start + i as u64)));
+                self.pub_act(Self::is_automation_visible_locked(state), event);
+                record
             })
             .collect()
     }

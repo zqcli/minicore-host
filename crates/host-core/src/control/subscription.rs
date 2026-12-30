@@ -7,8 +7,8 @@ use crate::observation::{
     ObservationEvent, ObservationNotification, StateEvent,
 };
 use minicore_host_protocol::{
-    DelegationSnapshot, EventCategory, Fault, FaultKind, ResyncRequired, SubscribeRequest,
-    SubscriptionId, SubscriptionPush, SubscriptionScope,
+    DelegationAssociation, DelegationSnapshot, EventCategory, Fault, FaultKind, ResyncRequired,
+    SubscribeRequest, SubscriptionId, SubscriptionPush, SubscriptionScope,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeSet, VecDeque};
@@ -46,10 +46,10 @@ pub(crate) fn matches_delegation(snapshot: &DelegationSnapshot, scope: &Subscrip
 }
 
 impl StateEvent {
-    pub(crate) fn strip_automation_delegations(&mut self) {
+    pub(crate) fn project_associations(&mut self, policy: &AutomationPolicy) {
         match self {
-            Self::Session { data, .. } => data.delegation = None,
-            Self::Toolcall { data, .. } => data.delegations.clear(),
+            Self::Session { data, .. } => policy.project_session_state(data),
+            Self::Toolcall { data, .. } => policy.project_associations(&mut data.delegations),
             _ => {}
         }
     }
@@ -57,26 +57,36 @@ impl StateEvent {
 
 // Share the original frame unless a nested association needs removal. Size
 // accounting and delivery must see exactly the same projected payload.
-fn automation_event(event: &ObservationEvent) -> Cow<'_, ObservationEvent> {
+fn automation_event<'a>(
+    event: &'a ObservationEvent,
+    policy: &AutomationPolicy,
+) -> Cow<'a, ObservationEvent> {
     use ActivityEvent::{MessageAccepted, MessageBound, SessionClosed};
-    let has_associations = match event {
+    let hidden = |a: &DelegationAssociation| !policy.allows_association(a);
+    let needs_projection = match event {
         ObservationEvent::State(StateEvent::Session { data, .. })
-        | ObservationEvent::Activity(SessionClosed { data, .. }) => data.delegation.is_some(),
-        ObservationEvent::State(StateEvent::Toolcall { data, .. }) => !data.delegations.is_empty(),
+        | ObservationEvent::Activity(SessionClosed { data, .. }) => {
+            data.delegation.as_deref().is_some_and(hidden)
+        }
+        ObservationEvent::State(StateEvent::Toolcall { data, .. }) => {
+            data.delegations.iter().any(hidden)
+        }
         ObservationEvent::Activity(MessageAccepted { data, .. } | MessageBound { data, .. }) => {
-            !data.delegations.is_empty()
+            data.delegations.iter().any(hidden)
         }
         _ => false,
     };
-    if !has_associations {
+    if !needs_projection {
         return Cow::Borrowed(event);
     }
     let mut projected = event.clone();
     match &mut projected {
-        ObservationEvent::State(state) => state.strip_automation_delegations(),
-        ObservationEvent::Activity(SessionClosed { data, .. }) => data.delegation = None,
+        ObservationEvent::State(state) => state.project_associations(policy),
+        ObservationEvent::Activity(SessionClosed { data, .. }) => {
+            policy.project_session_state(data)
+        }
         ObservationEvent::Activity(MessageAccepted { data, .. } | MessageBound { data, .. }) => {
-            data.delegations.clear()
+            policy.project_associations(&mut data.delegations)
         }
         _ => {}
     }
@@ -107,7 +117,12 @@ impl Registration {
     ) -> Result<(Self, Receiver), Fault> {
         let policy = caller.automation_policy();
         let (sender, receiver) = if let Some(policy) = policy {
-            if !matches!(&request.scope, SubscriptionScope::Agent { agent_id, .. } if policy.allows_agent(agent_id))
+            let allowed = match &request.scope {
+                SubscriptionScope::Host { .. } => true,
+                SubscriptionScope::Agent { agent_id, .. } => policy.allows_agent(agent_id),
+                _ => false,
+            };
+            if !allowed
                 || !request
                     .categories
                     .iter()
@@ -136,7 +151,7 @@ impl Registration {
         id: &SubscriptionId,
         event: &ObservationEvent,
         automation_visible: bool,
-        encoded_bytes: &mut Option<Result<usize, Fault>>,
+        original_bytes: &mut Option<Result<usize, Fault>>,
         resync_record: impl FnOnce(&Fault) -> Record,
     ) -> bool {
         let category = event.category();
@@ -152,27 +167,34 @@ impl Registration {
         match &self.sender {
             Sender::Unbounded(tx) => tx.send(notification(event.clone())).is_ok(),
             Sender::Bounded(channel) => {
-                if !automation_visible
-                    || matches!(
-                        event,
-                        ObservationEvent::State(
-                            StateEvent::Membership(_) | StateEvent::Delegation(_)
-                        )
-                    )
-                    || !self
-                        .automation_policy
-                        .as_ref()
-                        .is_some_and(|p| p.allows_category(category))
-                {
+                let Some(policy) = &self.automation_policy else {
+                    return true;
+                };
+                if !automation_visible || !policy.allows_category(category) {
                     return true;
                 }
-                // Subscription IDs have a fixed JSON width. Count once per publish,
-                // only when an automation consumer actually matches this event.
-                let projected = automation_event(event);
-                let size = encoded_bytes.get_or_insert_with(|| event_bytes(id, &projected));
+                let allowed = match event {
+                    ObservationEvent::State(StateEvent::Delegation(s)) => {
+                        policy.allows_delegation(s)
+                    }
+                    _ => event
+                        .session_source()
+                        .is_some_and(|(source, _)| policy.allows_agent(&source.agent_id)),
+                };
+                if !allowed {
+                    return true;
+                }
+                // IDs have fixed JSON width; only unmodified payloads share a charge.
+                let projected = automation_event(event, policy);
+                let size = match &projected {
+                    Cow::Borrowed(_) => original_bytes
+                        .get_or_insert_with(|| event_bytes(id, event))
+                        .clone(),
+                    Cow::Owned(value) => event_bytes(id, value),
+                };
                 channel.try_push_event(
                     id,
-                    size.clone(),
+                    size,
                     || notification(projected.into_owned()),
                     resync_record,
                 )

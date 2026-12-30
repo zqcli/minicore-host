@@ -54,8 +54,8 @@ impl AutomationRpcDispatcher for HostAutomationDispatcher {
                     }
                     Ok(
                         AgentGet | SessionList | SessionGet | SessionState | SessionContext
-                        | SessionHistoryRead | TurnResult | SessionCreate | MessageSend
-                        | TurnCancel | SessionClose | EventsUnsubscribe,
+                        | SessionHistoryRead | SessionDelegations | TurnResult | SessionCreate
+                        | MessageSend | TurnCancel | SessionClose | EventsUnsubscribe,
                     ) => dispatch_bounded(host, caller, &method, params, &id, max_frame_bytes)
                         .await
                         .map(AutomationRpcOutcome::Response),

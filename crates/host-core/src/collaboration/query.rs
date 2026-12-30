@@ -1,5 +1,6 @@
 use super::{CollaborationRegistry, settlement::escape};
 use crate::TurnCapability;
+use crate::control::AutomationPolicy;
 use minicore_host_protocol::*;
 use std::fmt::Write;
 
@@ -12,14 +13,30 @@ impl CollaborationRegistry {
     }
 
     pub fn baseline_snapshots(&self) -> Vec<DelegationSnapshot> {
+        self.baseline_snapshots_matching(|_| true)
+    }
+
+    pub(crate) fn baseline_snapshots_matching(
+        &self,
+        matches: impl Fn(&DelegationSnapshot) -> bool,
+    ) -> Vec<DelegationSnapshot> {
         self.lock()
             .snapshots()
             .filter(|s| !s.execution.is_terminal() || !s.delivery.is_settled())
+            .filter(|s| matches(s))
             .cloned()
             .collect()
     }
 
     pub fn query_delegations(&self, req: &SessionDelegationsRequest) -> SessionDelegationsResult {
+        self.query_delegations_for(req, None)
+    }
+
+    pub(crate) fn query_delegations_for(
+        &self,
+        req: &SessionDelegationsRequest,
+        policy: Option<&AutomationPolicy>,
+    ) -> SessionDelegationsResult {
         let mut result = SessionDelegationsResult {
             host_id: self.host_id.clone(),
             host_incarnation: self.host_incarnation.clone(),
@@ -28,9 +45,12 @@ impl CollaborationRegistry {
             lookup: None,
         };
         let state = self.lock();
+        let visible = state
+            .snapshots()
+            .filter(|s| policy.is_none_or(|p| p.allows_delegation(s)));
         let target = req.target.as_ref().map(|t| &t.session_id);
         if req.task_message_id.is_some() || req.operation_id.is_some() {
-            let found = state.snapshots().rev().find(|s| {
+            let found = visible.rev().find(|s| {
                 target.is_none_or(|id| {
                     &s.target.session_id == id
                         || s.caller.as_ref().is_some_and(|c| &c.session_id == id)
@@ -50,7 +70,7 @@ impl CollaborationRegistry {
                 None => DelegationLookupStatus::NotRetained {},
             });
         } else if let Some(id) = target {
-            for s in state.snapshots() {
+            for s in visible {
                 if &s.target.session_id == id {
                     result.incoming.push(s.clone());
                 }

@@ -88,11 +88,17 @@ impl Host {
         v
     }
     pub(crate) fn bound_sessions(&self, agent: &AgentId) -> Vec<Arc<SessionController>> {
+        self.sessions_for_agents(|id| id == agent)
+    }
+    pub(super) fn sessions_for_agents(
+        &self,
+        include: impl Fn(&AgentId) -> bool,
+    ) -> Vec<Arc<SessionController>> {
         let mut sessions: Vec<_> = self
             .registry()
             .sessions
             .values()
-            .filter(|s| &s.published_agent_id() == agent)
+            .filter(|s| include(&s.published_agent_id()))
             .cloned()
             .collect();
         sessions.sort_unstable_by(|a, b| a.id.cmp(&b.id));

@@ -109,9 +109,9 @@ impl SessionController {
                 "Turn is not held by this Session",
             ));
         }
-        if policy.is_some() {
+        if let Some(policy) = policy {
             for state in &mut initial {
-                state.strip_automation_delegations();
+                state.project_associations(policy);
             }
         }
         Ok((initial, watermarks))

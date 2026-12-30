@@ -59,7 +59,7 @@ impl SessionController {
                 id,
                 &records[result.records.clone()],
                 &state.transcript.tree,
-                caller.is_automation(),
+                caller.automation_policy().map(AsRef::as_ref),
             )?;
             let identity = self.retained_identity(state, &result.info)?;
             projection
@@ -101,14 +101,20 @@ impl SessionController {
     }
 
     pub(crate) fn info(&self, caller: &CallerContext) -> Result<SessionInfo, Fault> {
-        self.read_visible(caller, AutomationMethod::SessionGet, |s| Ok(s.info.clone()))
+        self.read_visible(caller, AutomationMethod::SessionGet, |s| {
+            let mut info = s.info.clone();
+            if caller.is_automation() {
+                info.created_by_session_id = None;
+            }
+            Ok(info)
+        })
     }
 
     pub(crate) fn snapshot(&self, caller: &CallerContext) -> Result<SessionSnapshot, Fault> {
         self.read_visible(caller, AutomationMethod::SessionState, |_| {
             let mut snapshot = self.snapshots.borrow().clone();
-            if caller.is_automation() {
-                snapshot.data.delegation = None;
+            if let Some(policy) = caller.automation_policy() {
+                policy.project_session_state(&mut snapshot.data);
             }
             Ok(snapshot)
         })

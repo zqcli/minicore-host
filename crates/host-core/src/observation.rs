@@ -347,25 +347,13 @@ impl ObservationEvent {
             Self::Activity(_) => EventCategory::Completion,
         }
     }
-    pub(crate) fn matches(&self, scope: &SubscriptionScope) -> bool {
+    pub(crate) fn session_source(&self) -> Option<(&SessionIdentity, Option<&TurnId>)> {
         use ActivityEvent::*;
-        use SubscriptionScope as S;
-        let (s, turn) = match self {
-            Self::State(StateEvent::Delegation(snapshot)) => {
-                return matches_delegation(snapshot, scope);
-            }
-            Self::State(StateEvent::Membership(change)) => {
-                return match scope {
-                    S::Host { host_id } => host_id == &change.host_id,
-                    S::Agent { host_id, agent_id } => {
-                        host_id == &change.host_id && agent_id == &change.agent_id
-                    }
-                    S::Session { session_id } => session_id == &change.session_id,
-                    S::Turn { .. } => false,
-                };
-            }
-            Self::State(StateEvent::Host { host_id, .. }) => {
-                return matches!(scope, S::Host { host_id: id } if host_id == id);
+        Some(match self {
+            Self::State(
+                StateEvent::Delegation(_) | StateEvent::Membership(_) | StateEvent::Host { .. },
+            ) => {
+                return None;
             }
             Self::State(StateEvent::Session { source, .. })
             | Self::Activity(SessionClosed { source, .. } | MessageAccepted { source, .. }) => {
@@ -388,6 +376,28 @@ impl ObservationEvent {
                 | InteractionRequested { source, .. }
                 | InteractionResolved { source, .. },
             ) => (&source.turn.session, Some(&source.turn.turn_id)),
+        })
+    }
+    pub(crate) fn matches(&self, scope: &SubscriptionScope) -> bool {
+        use SubscriptionScope as S;
+        let Some((s, turn)) = self.session_source() else {
+            return match self {
+                Self::State(StateEvent::Delegation(snapshot)) => {
+                    matches_delegation(snapshot, scope)
+                }
+                Self::State(StateEvent::Membership(change)) => match scope {
+                    S::Host { host_id } => host_id == &change.host_id,
+                    S::Agent { host_id, agent_id } => {
+                        host_id == &change.host_id && agent_id == &change.agent_id
+                    }
+                    S::Session { session_id } => session_id == &change.session_id,
+                    S::Turn { .. } => false,
+                },
+                Self::State(StateEvent::Host { host_id, .. }) => {
+                    matches!(scope, S::Host { host_id: id } if host_id == id)
+                }
+                _ => false,
+            };
         };
         match scope {
             S::Host { host_id: h } => &s.host_id == h,
@@ -453,18 +463,19 @@ impl ObservationHub {
         self.publish_scoped(event, false);
     }
     pub(crate) fn publish_delegation(&self, snapshot: DelegationSnapshot) {
-        self.publish(ObservationEvent::State(StateEvent::Delegation(Box::new(
-            snapshot,
-        ))));
+        self.publish_scoped(
+            ObservationEvent::State(StateEvent::Delegation(Box::new(snapshot))),
+            true,
+        );
     }
     pub(crate) fn publish_scoped(&self, event: ObservationEvent, automation_visible: bool) {
-        let mut encoded_bytes = None;
+        let mut original_bytes = None;
         self.subscriptions.lock().unwrap().retain(|id, entry| {
             entry.publish(
                 id,
                 &event,
                 automation_visible,
-                &mut encoded_bytes,
+                &mut original_bytes,
                 |fault| self.resync_record(id, entry.connection, fault),
             )
         });
@@ -501,9 +512,14 @@ impl ObservationHub {
     pub(crate) fn resync_automation_agent(&self, agent_id: &AgentId, fault: Fault) -> Vec<Record> {
         let mut records = Vec::new();
         self.subscriptions.lock().unwrap().retain(|id, entry| {
-            if entry.automation_policy.is_some()
-                && matches!(&entry.scope, SubscriptionScope::Agent { agent_id: a, .. } if a == agent_id)
-            {
+            if entry.automation_policy.as_ref().is_some_and(|policy| {
+                policy.allows_agent(agent_id)
+                    && match &entry.scope {
+                        SubscriptionScope::Host { .. } => true,
+                        SubscriptionScope::Agent { agent_id: a, .. } => a == agent_id,
+                        _ => false,
+                    }
+            }) {
                 entry.terminate_resync(id, fault.clone());
                 records.push(self.resync_record(id, entry.connection, &fault));
                 return false;
