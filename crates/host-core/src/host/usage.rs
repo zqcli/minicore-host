@@ -273,7 +273,6 @@ impl Host {
         &self,
         session: &SessionController,
     ) -> Result<(), Fault> {
-        let key = UsageLedger::session_key(&session.id);
         self.ensure_usage_ready_owned().await.map_err(|e| {
             Fault::new(
                 FaultKind::SessionDeleteFailed,
@@ -286,17 +285,9 @@ impl Host {
         {
             self.ledger().record_facts(&labels, records);
         }
-        let had_usage = {
-            let mut ledger = self.ledger();
-            let had_usage = ledger
-                .sessions
-                .get(&key)
-                .is_some_and(|e| e.has_usage_records());
-            ledger.anonymize_deleted(&session.id);
-            had_usage
-        };
+        let retained = self.ledger().anonymize_deleted(&session.id);
         if let Err(err) = self.flush_usage_barrier().await {
-            if session.storage_mode() == StorageMode::Persistent && had_usage {
+            if session.storage_mode() == StorageMode::Persistent && retained {
                 return Err(Fault::new(
                     FaultKind::SessionDeleteFailed,
                     format!("cannot retain Session usage: {err}"),

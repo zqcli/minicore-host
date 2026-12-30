@@ -93,11 +93,39 @@ async fn fixture() -> (
 fn stored_title(root: &std::path::Path, labels: &SessionUsageLabels) -> String {
     let index: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("usage/index.json")).unwrap()).unwrap();
-    assert_eq!(index["schema_version"], 8);
+    assert_eq!(index["schema_version"], 9);
     index["sessions"][UsageLedger::session_key(&labels.session_id)]["title"]
         .as_str()
         .unwrap()
         .to_owned()
+}
+
+#[tokio::test]
+async fn persistent_creator_deletion_requires_a_successful_bridge_flush() {
+    let (root, host, connection, labels) = fixture().await;
+    let target = SessionTarget::from(&labels.session_id);
+    let session = host.session(&connection.caller(), &target).unwrap();
+    let mut child = labels.clone();
+    child.session_id = SessionId::new().unwrap();
+    child.created_by_session_id = Some(labels.session_id.clone());
+    host.ledger().sync_labels(&child);
+    host.flush_usage_barrier().await.unwrap();
+
+    // Block atomic replacement after startup. This creator has no model calls.
+    let path = root.path().join("usage/index.json");
+    std::fs::rename(&path, root.path().join("original-index.json")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let fault = host
+        .retain_deleted_session_usage(&session)
+        .await
+        .unwrap_err();
+    assert_eq!(fault.kind(), Some(FaultKind::SessionDeleteFailed));
+    assert!(host.ledger().dirty);
+    std::fs::remove_dir(&path).unwrap();
+    host.retain_deleted_session_usage(&session).await.unwrap();
+    let saved = read_index_file(root.path()).unwrap().unwrap();
+    assert!(saved[labels.session_id.as_str()].deleted);
+    assert!(!host.ledger().dirty);
 }
 
 #[tokio::test]

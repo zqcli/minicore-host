@@ -1,5 +1,5 @@
 //! Native Host single-ledger event-push usage tracking and cross-session
-//! aggregation (`data_root/usage/index.json`, schema v8).
+//! aggregation (`data_root/usage/index.json`, schema v9).
 //!
 //! Security boundary: attribution identifies the model's actual credential
 //! source (if known), never its credential value.
@@ -42,7 +42,6 @@ use minicore_host_runtime::{
 pub(crate) struct UsageRecordFact {
     position: u64,
     ts: i64,
-    delegations: u64,
     source: Option<ModelUsageSource>,
     pub(crate) entry: UsageEntry,
 }
@@ -53,7 +52,11 @@ pub(crate) enum UsageEntry {
     Assistant(String, Usage, Option<ModelTiming>),
     UnmeteredAssistant,
     Partial(String, Usage),
-    Tool(String, ToolResultOutcome),
+    Tool {
+        tool_name: String,
+        outcome: ToolResultOutcome,
+        delegated_tasks: u64,
+    },
     Finished(TurnOutcome),
     Utility(String, Vec<Usage>),
     Other,
@@ -92,7 +95,13 @@ impl UsageRecordFact {
             HistoryEntry::Runtime {
                 item: HistoryItem::ToolResult(t),
                 ..
-            } => UsageEntry::Tool(t.tool_name.as_str().into(), t.outcome),
+            } => UsageEntry::Tool {
+                tool_name: t.tool_name.as_str().into(),
+                outcome: t.outcome,
+                // Only the launching tool owns the count. Result inputs carry
+                // the same associations for provenance.
+                delegated_tasks: r.delegations.len() as u64,
+            },
             HistoryEntry::TurnFinished { outcome, .. } => UsageEntry::Finished(*outcome),
             HistoryEntry::Compaction { .. }
             | HistoryEntry::ExternalCompaction { .. }
@@ -105,7 +114,6 @@ impl UsageRecordFact {
         Some(Self {
             position: r.position,
             ts: r.recorded_at.unix_milliseconds(),
-            delegations: r.delegations.len() as u64,
             source: r.usage_source.clone(),
             entry,
         })

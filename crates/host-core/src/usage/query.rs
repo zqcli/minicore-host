@@ -93,12 +93,10 @@ pub(super) fn aggregate_usage_checked(
     // Session or one without matching rollups can still link its descendants.
     let mut children: HashMap<&SessionId, Vec<&SessionId>> = HashMap::new();
     for &(s, live) in sessions {
-        if creation_root.is_some() {
-            let creator = live.map_or(&s.created_by_session_id, |l| &l.created_by_session_id);
-            let parent = live.map_or(&s.delegated_by, |l| &l.delegated_by);
-            for id in creator.iter().chain(parent.iter().map(|r| &r.session_id)) {
-                children.entry(id).or_default().push(&s.session_id);
-            }
+        if creation_root.is_some()
+            && let Some(id) = live.map_or(&s.created_by_session_id, |l| &l.created_by_session_id)
+        {
+            children.entry(id).or_default().push(&s.session_id);
         }
         for key in s.model_rollups.keys() {
             available_models.insert(key.model.clone());
@@ -106,7 +104,7 @@ pub(super) fn aggregate_usage_checked(
         }
     }
 
-    // Follow delegation and creation edges at most once, even for cyclic data.
+    // Follow each creation edge at most once, even for cyclic data.
     let mut descendants = HashSet::new();
     let mut pending: Vec<_> = creation_root.into_iter().collect();
     while let Some(id) = pending.pop() {
@@ -132,14 +130,15 @@ pub(super) fn aggregate_usage_checked(
     let mut tool_map: BTreeMap<String, (u64, u64)> = BTreeMap::new();
 
     for &(s, live) in sessions {
-        let is_delegated = live.map_or(s.is_delegated, |l| l.is_delegated);
-        let delegated_by = live.map_or(&s.delegated_by, |l| &l.delegated_by);
-        if s.deleted && (request.session.is_some() || request.root_session.is_some()) {
-            continue;
-        }
-        if !request.includes_session(&s.session_id, delegated_by.as_ref(), is_delegated)
-            && !descendants.contains(&s.session_id)
-        {
+        let is_delegated = live.map_or(s.is_delegated(), |l| l.created_by_session_id.is_some());
+        let included = if let Some(target) = &request.session {
+            !s.deleted && &s.session_id == target
+        } else if let Some(root) = &request.root_session {
+            !s.deleted && (&s.session_id == root || descendants.contains(&s.session_id))
+        } else {
+            request.include_delegated || !is_delegated
+        };
+        if !included {
             continue;
         }
         if let Some(fault) = faults.get(&s.session_id) {
@@ -297,7 +296,9 @@ pub(super) fn aggregate_usage_checked(
                         .max(s.last_activity_ms)
                         .max(live.map_or(i64::MIN, |l| l.last_activity_ms)),
                     ephemeral: live.map_or(s.ephemeral, |l| l.ephemeral),
-                    delegated_by: delegated_by.clone(),
+                    created_by_session_id: live
+                        .map_or(&s.created_by_session_id, |l| &l.created_by_session_id)
+                        .clone(),
                 });
             }
         }

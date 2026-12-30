@@ -1,4 +1,4 @@
-//! Single-ledger event-push usage tracker backed by `data_root/usage/index.json` (v8).
+//! Single-ledger event-push usage tracker backed by `data_root/usage/index.json` (v9).
 //!
 //! Security boundary: attribution identifies the model's actual credential
 //! source (if known), never its credential value.
@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use minicore_host_protocol::usage::{UsageMessageTotals, UsageQueryRequest, UsageQueryResult};
-use minicore_host_protocol::{AgentId, BindingRevision, Fault, SessionId, SessionRef, TurnOutcome};
+use minicore_host_protocol::{AgentId, BindingRevision, Fault, SessionId, TurnOutcome};
 use minicore_host_runtime::model::{ModelTiming, ModelUsageSource, Usage};
 use minicore_host_runtime::tools::ToolResultOutcome;
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,7 @@ use super::bucket::{
 use super::calendar::bucket_hour_ms;
 use super::query;
 
-pub(crate) const INDEX_SCHEMA_VERSION: u32 = 8;
+pub(crate) const INDEX_SCHEMA_VERSION: u32 = 9;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SessionUsageLabels {
@@ -36,11 +36,9 @@ pub(crate) struct SessionUsageLabels {
     pub session_id: SessionId,
     pub title: Option<String>,
     pub preview: Option<String>,
-    pub is_delegated: bool,
     pub ephemeral: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_session_id: Option<SessionId>,
-    pub delegated_by: Option<SessionRef>,
     pub last_activity_ms: i64,
 }
 
@@ -60,13 +58,11 @@ pub(crate) struct SessionUsageEntry {
     pub session_id: SessionId,
     pub title: Option<String>,
     pub preview: Option<String>,
-    pub is_delegated: bool,
     pub delegated_tasks: u64,
     pub ephemeral: bool,
     pub deleted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_session_id: Option<SessionId>,
-    pub delegated_by: Option<SessionRef>,
     pub last_activity_ms: i64,
     pub ingested_records: u64,
     pub messages: UsageMessageTotals,
@@ -90,12 +86,10 @@ impl SessionUsageEntry {
             session_id: l.session_id.clone(),
             title: l.title.clone(),
             preview: l.preview.clone(),
-            is_delegated: l.is_delegated,
             delegated_tasks: 0,
             ephemeral: l.ephemeral,
             deleted: false,
             created_by_session_id: l.created_by_session_id.clone(),
-            delegated_by: l.delegated_by.clone(),
             last_activity_ms: l.last_activity_ms,
             ingested_records: 0,
             messages: UsageMessageTotals::default(),
@@ -105,14 +99,16 @@ impl SessionUsageEntry {
         }
     }
 
-    pub(crate) fn has_usage_records(&self) -> bool {
-        !self.model_rollups.is_empty()
+    pub(super) fn is_delegated(&self) -> bool {
+        self.created_by_session_id.is_some()
     }
 
     fn is_empty_shell(&self) -> bool {
-        !self.has_usage_records()
+        self.model_rollups.is_empty()
+            && self.tool_rollups.is_empty()
             && self.messages == UsageMessageTotals::default()
             && self.turns_total == 0
+            && self.delegated_tasks == 0
     }
 
     fn accepts(&self, l: &SessionUsageLabels) -> bool {
@@ -129,8 +125,7 @@ impl SessionUsageEntry {
         }
         sync!(binding_revision, metadata_revision, agent_id);
         sync!(title, preview);
-        sync!(is_delegated, ephemeral);
-        sync!(created_by_session_id, delegated_by);
+        sync!(ephemeral, created_by_session_id);
         if l.last_activity_ms > self.last_activity_ms {
             self.last_activity_ms = l.last_activity_ms;
             c = true;
@@ -175,7 +170,6 @@ impl SessionUsageEntry {
             self.ingested_records = r.position.saturating_add(1);
             let ts = r.ts;
             self.last_activity_ms = self.last_activity_ms.max(ts);
-            self.delegated_tasks += r.delegations;
             let src = r.source.as_ref();
             match r.entry {
                 UsageEntry::Input => self.messages.user += 1,
@@ -187,7 +181,12 @@ impl SessionUsageEntry {
                 UsageEntry::Partial(model, u) => {
                     self.record_model_call(ts, model, src, UsageKind::Partial, u, None)
                 }
-                UsageEntry::Tool(tool_name, outcome) => {
+                UsageEntry::Tool {
+                    tool_name,
+                    outcome,
+                    delegated_tasks,
+                } => {
+                    self.delegated_tasks = self.delegated_tasks.saturating_add(delegated_tasks);
                     let k = ToolRollupKey {
                         bucket_hour_ms: bucket_hour_ms(ts),
                         tool_name,
@@ -423,18 +422,27 @@ impl UsageTracker {
         }
     }
 
-    pub(crate) fn anonymize_deleted(&mut self, session_id: &SessionId) {
-        let key = Self::session_key(session_id);
-        let Some(entry) = self.sessions.get_mut(&key) else {
-            return;
+    /// Return whether the deletion barrier must persist a retained row. An
+    /// unmetered creator can still connect descendants to their creation root.
+    pub(crate) fn anonymize_deleted(&mut self, session_id: &SessionId) -> bool {
+        let key = session_id.as_str();
+        let Some(entry) = self.sessions.get(key) else {
+            return false;
         };
-        if !entry.has_usage_records() {
-            self.sessions.remove(&key);
-        } else {
+        let retain = !entry.is_empty_shell()
+            || self
+                .sessions
+                .values()
+                .any(|s| s.created_by_session_id.as_ref() == Some(session_id));
+        if retain {
+            let entry = self.sessions.get_mut(key).expect("existing usage row");
             entry.deleted = true;
             entry.clear_labels();
+        } else {
+            self.sessions.remove(key);
         }
         self.mark_dirty();
+        retain
     }
 
     pub(crate) fn anonymize_deleted_agent(&mut self, deleted_sessions: &BTreeSet<SessionId>) {
@@ -447,7 +455,7 @@ impl UsageTracker {
         UsageIndexFile::from_sessions(
             self.sessions
                 .iter()
-                .filter(|(_, entry)| !entry.ephemeral || !entry.is_empty_shell()),
+                .filter(|(_, entry)| !entry.ephemeral || entry.deleted || !entry.is_empty_shell()),
         )
     }
 
@@ -509,7 +517,9 @@ impl UsageTracker {
             .values()
             .filter(|labels| {
                 (faults.contains_key(&labels.session_id)
-                    || (request.root_session.is_some() && request.include_delegated))
+                    || (request.session.is_none()
+                        && request.root_session.is_some()
+                        && request.include_delegated))
                     && !self.sessions.contains_key(labels.session_id.as_str())
             })
             .map(|labels| SessionUsageEntry::from_labels(labels))

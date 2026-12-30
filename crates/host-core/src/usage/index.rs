@@ -1,4 +1,4 @@
-//! Persist the v8 usage ledger and validate Session identities and rollup references.
+//! Persist the v9 usage ledger and validate Session identities and rollup references.
 use super::bucket::{ModelRollupKey, ModelRollupStats, ToolRollupKey, ToolRollupStats};
 use super::tracker::{INDEX_SCHEMA_VERSION, SessionUsageEntry};
 use crate::storage::strict_json::ObjectFields;

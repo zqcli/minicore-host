@@ -26,6 +26,7 @@ use super::tracker::{
 use super::{
     UsageAmount, UsageMessageTotals, UsageQueryRequest, UsageRangeKind, UsageTotalCoverage,
 };
+use crate::storage::testing::delegation_records;
 use crate::storage::{HistoryEntry, HistoryRecord, UtilityUsageSample};
 
 fn labels(agent_id: AgentId, session_id: SessionId, ephemeral: bool) -> SessionUsageLabels {
@@ -36,10 +37,8 @@ fn labels(agent_id: AgentId, session_id: SessionId, ephemeral: bool) -> SessionU
         session_id,
         title: Some("Test Session".into()),
         preview: Some("hello".into()),
-        is_delegated: false,
         ephemeral,
         created_by_session_id: None,
-        delegated_by: None,
         last_activity_ms: 1_795_860_000_000,
     }
 }
@@ -425,7 +424,117 @@ fn push_ingestion_is_idempotent_across_overlapping_and_replayed_slices() {
 }
 
 #[test]
-fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v8() {
+fn delegation_is_counted_only_on_the_launching_tool_even_after_replay() {
+    let mut entry = entry_from(false);
+    let rows = delegation_records(
+        SessionRef {
+            agent_id: entry.agent_id.clone(),
+            session_id: entry.session_id.clone(),
+        },
+        0,
+    );
+    let mut inherited = entry.clone();
+    inherited.inherited_history_len = 1;
+    inherited.ingest(&rows);
+    assert_eq!(inherited.delegated_tasks, 0);
+    entry.ingest(&rows[..1]);
+    assert_eq!(entry.delegated_tasks, 1);
+    entry.ingest(&rows);
+    assert_eq!(entry.delegated_tasks, 1);
+    assert_eq!(entry.messages.user, 1);
+    assert_eq!(entry.ingested_records, 2);
+}
+
+#[test]
+fn offline_v8_migration_recounts_only_confirmed_owned_launches_and_resumes_at_watermark() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let labels = labels(AgentId::new().unwrap(), SessionId::new().unwrap(), false);
+    let parent = SessionRef {
+        agent_id: labels.agent_id.clone(),
+        session_id: labels.session_id.clone(),
+    };
+    let [inherited, _] = delegation_records(parent.clone(), 0);
+    let assistant = assistant_record(
+        parent.session_id.clone(),
+        1,
+        labels.last_activity_ms,
+        "test/model".parse().unwrap(),
+        None,
+        Usage::new(10, 5, 0).with_provider_total_tokens(Some(15)),
+        None,
+    );
+    let [launch, result] = delegation_records(parent.clone(), 2);
+    let [tail, _] = delegation_records(parent, 4);
+    let history = [inherited, assistant, launch, result, tail];
+    let mut entry = SessionUsageEntry::from_labels(&labels);
+    entry.inherited_history_len = 1;
+    entry.ingest(&history[..4]);
+    let key = labels.session_id.to_string();
+    let mut old = json!(super::index::UsageIndexFile::from_sessions(
+        std::iter::once((&key, &entry))
+    ));
+    old["schema_version"] = json!(8);
+    let row = &mut old["sessions"][&key];
+    row["delegated_by"] = json!(null);
+    row["is_delegated"] = json!(false);
+    row["delegated_tasks"] = json!(
+        history[1..4]
+            .iter()
+            .map(|r| r.delegations.len())
+            .sum::<usize>()
+    );
+    assert_eq!(row["delegated_tasks"], 2);
+    let path = dir.path().join("usage/index.json");
+    fs::create_dir(dir.path().join("usage")).unwrap();
+    fs::write(&path, old.to_string()).unwrap();
+    assert!(super::read_index_file(dir.path()).is_err());
+
+    // Offline conversion operates on the original ledger, not a rebuilt index.
+    let mut migrated: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let row = migrated["sessions"][&key].as_object_mut().unwrap();
+    row.remove("delegated_by").unwrap();
+    row.remove("is_delegated").unwrap();
+    let window =
+        row["inherited_history_len"].as_u64().unwrap()..row["ingested_records"].as_u64().unwrap();
+    let launches = history
+        .iter()
+        .filter(|r| window.contains(&r.position))
+        .filter(|r| {
+            matches!(
+                r.entry,
+                HistoryEntry::Runtime {
+                    item: HistoryItem::ToolResult(_),
+                    ..
+                }
+            )
+        })
+        .map(|r| r.delegations.len())
+        .sum::<usize>();
+    row.insert("delegated_tasks".into(), json!(launches));
+    migrated["schema_version"] = json!(9);
+    fs::write(&path, migrated.to_string()).unwrap();
+
+    let mut tracker = UsageTracker::default();
+    assert!(tracker.load_if_needed(Some(dir.path())).unwrap());
+    let saved = &tracker.sessions[&key];
+    assert_eq!(saved.delegated_tasks, 1);
+    assert_eq!(saved.inherited_history_len, 1);
+    assert_eq!(saved.ingested_records, 4);
+    assert_eq!(saved.model_rollups, entry.model_rollups);
+    assert_eq!(saved.tool_rollups, entry.tool_rollups);
+    tracker.record_records(&labels, &history[..4]);
+    assert_eq!(tracker.sessions[&key].delegated_tasks, 1);
+    assert!(!tracker.dirty);
+    tracker.record_records(&labels, &history);
+    assert_eq!(tracker.sessions[&key].delegated_tasks, 2);
+    assert_eq!(tracker.sessions[&key].ingested_records, 5);
+}
+
+#[test]
+fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v9() {
     let dir = tempfile::tempdir().unwrap();
     let mut tracker = UsageTracker::default();
     assert!(!tracker.load_if_needed(Some(dir.path())).unwrap());
@@ -450,13 +559,8 @@ fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v8() {
     );
 
     // Active ephemeral subagent retains rollups, loses labels on retire, and persists in index.json.
-    let main_ref = SessionRef {
-        agent_id: agent_id.clone(),
-        session_id: main_id.clone(),
-    };
-    let mut active_lbl = labels(agent_id.clone(), active_eph.clone(), true);
-    active_lbl.is_delegated = true;
-    active_lbl.delegated_by = Some(main_ref.clone());
+    let mut active_lbl = labels(agent_id, active_eph.clone(), true);
+    active_lbl.created_by_session_id = Some(main_id.clone());
     active_lbl.title = Some("Subagent Title".into());
 
     let model: ModelRef = "cus-resp/gpt-6-luna".parse().unwrap();
@@ -499,6 +603,8 @@ fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v8() {
     let index_json = fs::read_to_string(dir.path().join("usage/index.json")).unwrap();
     assert!(index_json.contains(&format!("\"schema_version\":{INDEX_SCHEMA_VERSION}")));
     assert!(!index_json.contains("\"delegation_root\""));
+    assert!(!index_json.contains("\"delegated_by\""));
+    assert!(!index_json.contains("\"is_delegated\""));
     assert!(!index_json.contains("\"member_name\""));
     assert!(!index_json.contains("Subagent Title"));
     assert!(!index_json.contains("agent_name"));
@@ -507,7 +613,7 @@ fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v8() {
     assert!(reloaded.load_if_needed(Some(dir.path())).unwrap());
     let tree = reloaded.query(
         &UsageQueryRequest {
-            root_session: Some(main_ref.session_id.clone()),
+            root_session: Some(main_id.clone()),
             include_delegated: true,
             ..UsageQueryRequest::default()
         },
@@ -519,7 +625,8 @@ fn ephemeral_retirement_strips_labels_or_drops_empty_and_persists_in_v8() {
     assert_eq!(tree.tokens.total, Some(2_600));
     assert_eq!(tree.top_sessions[0].title, None);
     assert!(tree.top_sessions[0].ephemeral);
-    assert_eq!(tree.top_sessions[0].delegated_by, Some(main_ref));
+    assert!(tree.top_sessions[0].is_delegated);
+    assert_eq!(tree.top_sessions[0].created_by_session_id, Some(main_id));
 }
 
 #[test]
@@ -534,9 +641,7 @@ fn creation_tree_survives_memory_retirement_and_excludes_independent_sessions() 
     let mut tracker = UsageTracker::default();
     tracker.sync_labels(&child);
     child.created_by_session_id = Some(root.session_id.clone());
-    child.is_delegated = true;
     grandchild.created_by_session_id = Some(child.session_id.clone());
-    grandchild.is_delegated = true;
     for (session, total) in [
         (&root, 10),
         (&child, 20),
@@ -586,16 +691,57 @@ fn creation_tree_survives_memory_retirement_and_excludes_independent_sessions() 
 }
 
 #[test]
+fn creation_tree_precedes_model_filters_and_exact_session_overrides_root() {
+    let mut tracker = UsageTracker::new_ready();
+    let root = SessionId::new().unwrap();
+    let mut middle = labels(AgentId::new().unwrap(), SessionId::new().unwrap(), false);
+    middle.created_by_session_id = Some(root.clone());
+    let mut leaf = labels(AgentId::new().unwrap(), SessionId::new().unwrap(), false);
+    leaf.created_by_session_id = Some(middle.session_id.clone());
+    let now = middle.last_activity_ms;
+    for (session, model) in [(&middle, "test/middle"), (&leaf, "test/leaf")] {
+        tracker.record_records(
+            session,
+            &[assistant_record(
+                session.session_id.clone(),
+                0,
+                now,
+                model.parse().unwrap(),
+                None,
+                Usage::new(10, 1, 0),
+                None,
+            )],
+        );
+    }
+    let mut request = UsageQueryRequest {
+        root_session: Some(root),
+        model: Some("test/leaf".into()),
+        ..Default::default()
+    };
+    let filtered = tracker.query(&request, now, &[]);
+    assert_eq!(filtered.sessions_total, 1);
+    assert_eq!(filtered.top_sessions[0].session_id, leaf.session_id);
+    assert_eq!(
+        filtered.top_sessions[0].created_by_session_id,
+        Some(middle.session_id)
+    );
+    request.session = Some(leaf.session_id.clone());
+    request.model = None;
+    request.include_delegated = false;
+    let exact = tracker.query(&request, now, &[]);
+    assert_eq!(exact.sessions_total, 1);
+    assert_eq!(exact.top_sessions[0].session_id, leaf.session_id);
+}
+
+#[test]
 fn recovery_faults_follow_the_same_descendants_as_usage_even_without_ledger_rows() {
     use minicore_host_protocol::{Fault, FaultKind};
     let agent = AgentId::new().unwrap();
     let root = labels(agent.clone(), SessionId::new().unwrap(), false);
     let mut middle = labels(agent.clone(), SessionId::new().unwrap(), true);
     middle.created_by_session_id = Some(root.session_id.clone());
-    middle.is_delegated = true;
     let mut leaf = labels(agent.clone(), SessionId::new().unwrap(), false);
     leaf.created_by_session_id = Some(middle.session_id.clone());
-    leaf.is_delegated = true;
     let unrelated = labels(agent, SessionId::new().unwrap(), false);
     let now = root.last_activity_ms;
     let mut ledger = UsageTracker::new_ready();
@@ -619,23 +765,114 @@ fn recovery_faults_follow_the_same_descendants_as_usage_even_without_ledger_rows
     };
     let fault = query(&request, &faults).unwrap_err();
     assert_eq!(fault.message(), failure.message());
-    // The live leaf can also be linked by its first delegation, through a retired creator.
-    let mut mixed = live.clone();
-    mixed[1].created_by_session_id = None;
-    mixed[1].delegated_by = Some(SessionRef {
-        agent_id: middle.agent_id,
-        session_id: middle.session_id,
-    });
-    let fault = ledger
-        .query_checked(&request, now, &mixed, &faults)
-        .unwrap_err();
-    assert_eq!(fault.message(), failure.message());
+    let mut independent = live.clone();
+    independent[1].created_by_session_id = None;
+    assert!(
+        ledger
+            .query_checked(&request, now, &independent, &faults)
+            .is_ok()
+    );
     request.include_delegated = false;
     assert!(query(&request, &faults).is_ok());
     request.include_delegated = true;
     faults.remove(&live[1].session_id);
     let result = query(&request, &faults).unwrap();
     assert_eq!(result.messages.user, 1);
+}
+
+#[test]
+fn deleted_unmetered_creator_keeps_descendant_usage_and_recovery_faults_after_reload() {
+    use minicore_host_protocol::{Fault, FaultKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = SessionId::new().unwrap();
+    let mut middle = labels(AgentId::new().unwrap(), SessionId::new().unwrap(), false);
+    middle.created_by_session_id = Some(root.clone());
+    let [launch, _] = delegation_records(
+        SessionRef {
+            agent_id: middle.agent_id.clone(),
+            session_id: middle.session_id.clone(),
+        },
+        0,
+    );
+    let child = &launch.delegations[0].child;
+    let mut leaf = labels(child.agent_id.clone(), child.session_id.clone(), false);
+    leaf.created_by_session_id = Some(middle.session_id.clone());
+    let now = leaf.last_activity_ms;
+    let mut ledger = UsageTracker::new_ready();
+    ledger.record_records(&middle, &[launch]);
+    ledger.record_records(
+        &leaf,
+        &[assistant_record(
+            leaf.session_id.clone(),
+            0,
+            now,
+            "test/leaf".parse().unwrap(),
+            None,
+            Usage::new(12, 3, 0).with_provider_total_tokens(Some(15)),
+            None,
+        )],
+    );
+    ledger.flush(Some(dir.path())).unwrap();
+    assert!(ledger.anonymize_deleted(&middle.session_id));
+    ledger.flush(Some(dir.path())).unwrap();
+    let mut reloaded = UsageTracker::default();
+    assert!(reloaded.load_if_needed(Some(dir.path())).unwrap());
+    let bridge = &reloaded.sessions[middle.session_id.as_str()];
+    assert!(bridge.deleted && bridge.title.is_none() && bridge.preview.is_none());
+    assert!(bridge.model_rollups.is_empty());
+    assert_eq!(bridge.tool_rollups.len(), 1);
+    assert_eq!(bridge.delegated_tasks, 1);
+    let mut request = UsageQueryRequest {
+        root_session: Some(root),
+        ..Default::default()
+    };
+    let result = reloaded.query(&request, now, &[]);
+    assert_eq!(result.tokens.total, Some(15));
+    assert_eq!(result.sessions_total, 1);
+    assert_eq!(result.top_sessions[0].session_id, leaf.session_id);
+    assert!(result.by_tool.is_empty(), "deleted creator is out of scope");
+    let failure = Fault::new(FaultKind::SessionHistoryLoadFailed, "leaf history failed");
+    let faults = BTreeMap::from([(leaf.session_id.clone(), failure.clone())]);
+    assert_eq!(
+        reloaded
+            .query_checked(&request, now, &[], &faults)
+            .unwrap_err(),
+        failure
+    );
+    request.include_delegated = false;
+    assert!(reloaded.query_checked(&request, now, &[], &faults).is_ok());
+}
+
+#[test]
+fn deletion_preserves_referenced_shells_and_unmetered_activity_independently() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = AgentId::new().unwrap();
+    let mut bridge = labels(agent.clone(), SessionId::new().unwrap(), true);
+    bridge.created_by_session_id = Some(SessionId::new().unwrap());
+    let mut leaf = labels(agent.clone(), SessionId::new().unwrap(), false);
+    leaf.created_by_session_id = Some(bridge.session_id.clone());
+    let input_only = labels(agent, SessionId::new().unwrap(), false);
+    let mut ledger = UsageTracker::new_ready();
+    ledger.sync_labels(&bridge);
+    ledger.sync_labels(&leaf);
+    ledger.record_records(
+        &input_only,
+        &[input_record(
+            input_only.session_id.clone(),
+            0,
+            input_only.last_activity_ms,
+        )],
+    );
+    ledger.anonymize_deleted_agent(
+        &[bridge.session_id.clone(), input_only.session_id.clone()].into(),
+    );
+    ledger.flush(Some(dir.path())).unwrap();
+    let saved = super::read_index_file(dir.path()).unwrap().unwrap();
+    let link = &saved[bridge.session_id.as_str()];
+    assert!(link.deleted && link.title.is_none() && link.preview.is_none());
+    assert_eq!(link.created_by_session_id, bridge.created_by_session_id);
+    assert_eq!(saved[input_only.session_id.as_str()].messages.user, 1);
 }
 
 #[test]
@@ -741,7 +978,7 @@ fn load_if_needed_rejects_legacy_schema_and_flush_failure_preserves_dirty() {
     fs::create_dir_all(dir.path().join("usage")).unwrap();
     let path = dir.path().join("usage/index.json");
     let mut tracker = UsageTracker::default();
-    for version in [4, 6, 7, 9] {
+    for version in [4, 6, 7, 8, 10] {
         let bytes = serde_json::to_vec(&serde_json::json!({
             "schema_version": version,
             "sessions": {"legacy": {"delegation_root": null, "member_name": null}},
@@ -889,7 +1126,7 @@ fn timezone_streaks_and_multi_dimensional_filters_work_consistently() {
 
     let l1 = labels(agent_id.clone(), s1.clone(), false);
     let mut l2 = labels(agent_id, s2.clone(), false);
-    l2.is_delegated = true;
+    l2.created_by_session_id = Some(s1.clone());
 
     tracker.record_records(
         &l1,
@@ -1176,7 +1413,7 @@ fn stale_labels_preserve_rebinding_without_losing_facts_or_relabeling_queries() 
 }
 
 #[test]
-fn v8_index_validates_references_and_preserves_rollups_and_cursors() {
+fn v9_index_validates_references_and_preserves_rollups_and_cursors() {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir_all(dir.path().join("usage")).unwrap();
     let mut entry = entry_from(false);
@@ -1231,9 +1468,15 @@ fn v8_index_validates_references_and_preserves_rollups_and_cursors() {
     let mut bad = payload.clone();
     bad["sessions"][&key]["session_id"] = serde_json::json!(SessionId::new().unwrap());
     reject(serde_json::to_vec(&bad).unwrap());
-    let mut bad = payload.clone();
-    bad["sessions"][&key]["agent_name"] = serde_json::json!("Former Agent");
-    reject(serde_json::to_vec(&bad).unwrap());
+    for (field, value) in [
+        ("agent_name", serde_json::json!("Former Agent")),
+        ("is_delegated", serde_json::json!(false)),
+        ("delegated_by", serde_json::Value::Null),
+    ] {
+        let mut bad = payload.clone();
+        bad["sessions"][&key][field] = value;
+        reject(serde_json::to_vec(&bad).unwrap());
+    }
     for field in [
         "binding_revision",
         "metadata_revision",
