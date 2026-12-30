@@ -44,6 +44,7 @@ fn attach_active_turn(session: &Arc<SessionController>, turn_id: &TurnId) {
         crate::TurnSource {
             host_id: session.host_id.clone(),
             host_incarnation: session.incarnation.clone(),
+            task_message_id: None,
             session: SessionRef {
                 agent_id: session.agent_id(),
                 session_id: session.id.clone(),

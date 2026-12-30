@@ -20,6 +20,8 @@ pub struct TurnSource {
     pub host_incarnation: HostIncarnation,
     pub session: SessionRef,
     pub turn: TurnRef,
+    /// The delegation claimed by this Turn, if any. Ordinary inputs have no task.
+    pub task_message_id: Option<MessageId>,
 }
 
 /// Candidate binding supplied to the resource assembler before Session claims input.

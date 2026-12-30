@@ -145,6 +145,7 @@ impl ProductionResources {
                     id,
                     spec,
                     crate::extensions::ToolBindContext {
+                        task_message_id: source.task_message_id.clone(),
                         workspace: workspace.map(|ws| ws.root().to_path_buf()),
                         cancel: self.extensions.token(),
                         diagnostics: minicore_host_runtime::diagnostics::Context {

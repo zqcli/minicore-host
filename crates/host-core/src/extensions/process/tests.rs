@@ -47,6 +47,7 @@ init = read()
 assert init['method'] == 'ext.initialize' and init['params']['ext_protocol_version'] == 4
 assert init['params']['instance_id'] == 42 and 'config_revision' not in init['params']
 assert 'ext.log' in init['params']['host_capabilities']
+assert 'turn.task_message_id' in init['params']['host_capabilities']
 assert 'automation' in init['params']['host_capabilities']
 assert init['params']['logging'] in ['none','own','host']
 assert 'HOME' not in os.environ and os.environ['FIXTURE_PUBLIC'] == 'ok'
@@ -267,6 +268,7 @@ fn tool(package: &PackageContributions) -> Arc<dyn Tool> {
             id,
             spec,
             ToolBindContext {
+                task_message_id: None,
                 workspace: None,
                 cancel: Default::default(),
                 diagnostics: Default::default(),
@@ -296,6 +298,7 @@ fn gate() -> ToolcallHookContext {
         agent_id: AgentId::new().unwrap(),
         session_id: SessionId::new().unwrap(),
         turn_id: TurnId::new().unwrap(),
+        task_message_id: None,
         tool_call_id: ToolCallId::new("gate").unwrap(),
         source: AgentSource::Native,
         tool_name: "echo_test".into(),

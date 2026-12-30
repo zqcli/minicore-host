@@ -415,6 +415,7 @@ impl SessionController {
             let source = crate::TurnSource {
                 host_id: self.host_id.clone(),
                 host_incarnation: self.incarnation.clone(),
+                task_message_id: prep.task.clone(),
                 session: SessionRef {
                     agent_id: self.agent_id(),
                     session_id: self.id.clone(),

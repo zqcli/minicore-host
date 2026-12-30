@@ -19,7 +19,7 @@ pub use crate::resources::ExternalAgentCapabilities;
 pub use minicore_host_protocol::OrderedJsonObject;
 
 use crate::ToolId;
-use minicore_host_protocol::{Fault, HostIncarnation, SessionId};
+use minicore_host_protocol::{Fault, HostIncarnation, MessageId, SessionId};
 use minicore_host_runtime::{
     diagnostics::Context,
     model::{Model, ModelDescriptor, ModelUsageSource},
@@ -43,6 +43,7 @@ pub struct ExternalSessionKey {
 }
 
 pub struct ToolBindContext {
+    pub task_message_id: Option<MessageId>,
     pub workspace: Option<PathBuf>,
     pub cancel: CancellationToken,
     pub diagnostics: Context,

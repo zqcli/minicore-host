@@ -16,6 +16,7 @@ pub(crate) fn host_capabilities() -> Vec<String> {
         "driver.strict_recovery",
         "driver.idle_timeout",
         "driver.host_tool_cancel",
+        "turn.task_message_id",
         "ext.log",
         "model.provider",
         "automation",

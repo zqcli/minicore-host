@@ -986,6 +986,7 @@ for line in sys.stdin:
     p = request['params']
     if method == 'ext.initialize':
         assert p['settings'] == {'mode':'fixture'}
+        assert 'turn.task_message_id' in p['host_capabilities']
         assert set(p['grants']) == {'tools','hooks.before_toolcall','hooks.observe','commands'}
         result = dict(ext_protocol_version=4,
             commands=[dict(name='show',description='Show session',scope='session')],
@@ -1001,17 +1002,19 @@ for line in sys.stdin:
     elif method == 'hook.before_toolcall':
         assert p['hook_id'] == 'policy'
         identity = {key:p[key] for key in ['host_id','agent_id','session_id','turn_id']}
+        if 'task_message_id' in p:
+            identity['task_message_id'] = p['task_message_id']
         assert all(identity.values())
-        result = dict(decision='deny', reason='blocked') if p['arguments']['block'] else dict(decision='allow')
+        result = dict(decision='deny', reason='blocked') if p['arguments'].get('block') else dict(decision='allow')
         log(result['decision'])
     elif method == 'hook.observe':
         assert 'payload' not in p
         log(p['outcome'] if p['point']=='turn.finished' else 'observe')
         result = {}
     else:
-        assert method == 'tools.call' and not p['arguments']['block']
+        assert method == 'tools.call' and not p['arguments'].get('block')
         assert p['context'] == identity
-        log('execute')
+        log('execute:' + identity['task_message_id'] if 'task_message_id' in identity else 'execute')
         result = dict(status='completed',output='echo from python')
     print(json.dumps(dict(jsonrpc='2.0',id=request['id'],result=result)))
 "#;
@@ -1030,6 +1033,79 @@ async fn wait_for_event(path: &std::path::Path, event: &str) {
     .unwrap();
 }
 
+fn process_fixture(log: &std::path::Path) -> serde_json::Value {
+    json!({"python":{"backend":{
+        "kind":"process", "settings":{"mode":"fixture"},
+        "grants":{"tools":true,"hooks_before_toolcall":true,"hooks_observe":true,"commands":true},
+        "required":{"tools":[NAME],"hooks_before_toolcall":["policy"],"hooks_observe":["audit"],"commands":["show"]},
+        "process":{"command":"python3","args":["-u","-c",PROCESS_FIXTURE,log,SessionId::new().unwrap()]}
+    }}})
+}
+
+#[tokio::test]
+async fn process_tool_and_gate_share_only_the_current_native_or_external_task() {
+    for external in [false, true] {
+        let server = if external {
+            None
+        } else {
+            let replies = (0..2)
+                .flat_map(|n| {
+                    [
+                        (tool_answer(&format!("echo-{n}"), NAME, json!({})), None),
+                        (answer("done"), None),
+                    ]
+                })
+                .collect();
+            Some(Server::start(replies).await)
+        };
+        let mut dir = Directory::new(server.as_ref(), &[NAME]);
+        let log = dir.root.path().join("events");
+        dir.extensions = process_fixture(&log);
+        let builder = HostResourceBuilder::builtins()
+            .unwrap()
+            .with_extension(package("mock", |r| {
+                r.register_driver(Arc::new(MockDriver::new("mock".parse().unwrap())))
+            }))
+            .unwrap();
+        let host = dir.open(&builder).await;
+        let connection = host.connect().unwrap();
+        let caller = connection.caller();
+        let target = only_target(&host, &caller);
+        let task = host
+            .session_delegate(
+                &caller,
+                SessionDelegateRequest {
+                    target: (&target).into(),
+                    binding: BindingExpectation::Current {},
+                    operation_id: OperationId::new().unwrap(),
+                    message_id: None,
+                    text: "echo".into(),
+                    model: None,
+                    reasoning: None,
+                },
+            )
+            .unwrap()
+            .result
+            .task_message_id;
+        assert_eq!(
+            settled(&host, &caller, &target, 1).await[0].outcome,
+            Some(TurnOutcome::Completed)
+        );
+        send(&host, &caller, &target, "echo");
+        assert_eq!(
+            settled(&host, &caller, &target, 2).await[1].outcome,
+            Some(TurnOutcome::Completed)
+        );
+        let events = std::fs::read_to_string(log).unwrap();
+        let executions: Vec<_> = events
+            .lines()
+            .filter(|line| line.starts_with("execute"))
+            .collect();
+        assert_eq!(executions, [format!("execute:{task}"), "execute".into()]);
+        stop_fixture(&host, &caller).await;
+    }
+}
+
 #[tokio::test]
 async fn process_tool_gate_and_observer_follow_real_directory_reload() {
     let server = Server::start(vec![
@@ -1041,12 +1117,7 @@ async fn process_tool_gate_and_observer_follow_real_directory_reload() {
     let mut dir = Directory::new(Some(&server), &[NAME]);
     let log = dir.root.path().join("events");
     let builder = HostResourceBuilder::builtins().unwrap();
-    dir.extensions = json!({"python":{"backend":{
-        "kind":"process", "settings":{"mode":"fixture"},
-        "grants":{"tools":true,"hooks_before_toolcall":true,"hooks_observe":true,"commands":true},
-        "required":{"tools":[NAME],"hooks_before_toolcall":["policy"],"hooks_observe":["audit"],"commands":["show"]},
-        "process":{"command":"python3","args":["-u","-c",PROCESS_FIXTURE,log,SessionId::new().unwrap()]}
-    }}});
+    dir.extensions = process_fixture(&log);
     let host = dir.open(&builder).await;
     let connection = host.connect().unwrap();
     let caller = connection.caller();

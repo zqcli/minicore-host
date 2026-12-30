@@ -299,11 +299,15 @@ impl ProcessToolProvider {
                     .map_err(|_| invalid("non-UTF-8 extension workspace"))
             })
             .transpose()?;
+        let mut identity = json!({
+            "host_id": ctx.diagnostics.host_id, "agent_id": ctx.diagnostics.agent_id,
+            "session_id": ctx.diagnostics.session_id, "turn_id": ctx.diagnostics.turn_id,
+        });
+        if let Some(task) = ctx.task_message_id {
+            identity["task_message_id"] = json!(task);
+        }
         Ok(Arc::new(ProcessTool {
-            identity: json!({
-                "host_id": ctx.diagnostics.host_id, "agent_id": ctx.diagnostics.agent_id,
-                "session_id": ctx.diagnostics.session_id, "turn_id": ctx.diagnostics.turn_id,
-            }),
+            identity,
             extension: self.extension.clone(),
             spec: spec.clone(),
             transport: self.transport.clone(),
@@ -452,13 +456,16 @@ impl BeforeToolcallHook for ProcessBeforeToolcallHook {
                 },
                 None => None,
             };
-            let params = json!({
+            let mut params = json!({
                 "hook_id": self.0.decl.hook_id, "host_id": ctx.host_id,
                 "agent_id": ctx.agent_id, "session_id": ctx.session_id,
                 "turn_id": ctx.turn_id, "tool_call_id": ctx.tool_call_id,
                 "source": ctx.source, "tool_name": ctx.tool_name,
                 "arguments": ctx.arguments, "workspace": workspace,
             });
+            if let Some(task) = &ctx.task_message_id {
+                params["task_message_id"] = json!(task);
+            }
             match self
                 .0
                 .call("hook.before_toolcall", params, &ctx.cancellation)
