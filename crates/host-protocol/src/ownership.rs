@@ -296,9 +296,8 @@ state!(TurnOutcome {
 
 /// Recorded delegation facts, not scheduling authority or retained child output.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DelegationAssociation {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root: Option<SessionRef>,
     pub parent: SessionRef,
     pub origin: ToolCallRef,
     pub child: SessionRef,
@@ -306,13 +305,22 @@ pub struct DelegationAssociation {
     pub name: Option<String>,
     pub task_message_id: MessageId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outcome: Option<TurnOutcome>,
-    /// Last Turn in a settled task, including any follow-ups accepted before settlement.
-    /// Absent while active, when no Turn ran, or in records written by older hosts.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminal_turn_id: Option<TurnId>,
+    pub parent_task_message_id: Option<MessageId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<DelegationTerminal>,
+}
+impl DelegationAssociation {
+    pub fn outcome(&self) -> Option<TurnOutcome> {
+        self.terminal.as_ref().and_then(DelegationTerminal::outcome)
+    }
+
+    pub fn terminal_turn_id(&self) -> Option<&TurnId> {
+        self.terminal.as_ref().and_then(DelegationTerminal::turn_id)
+    }
+
+    pub fn fault(&self) -> Option<&crate::Fault> {
+        self.terminal.as_ref().and_then(DelegationTerminal::fault)
+    }
 }
 
 #[cfg(test)]

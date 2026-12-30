@@ -29,8 +29,8 @@ fn live_addresses_ignore_frozen_agent_identity_without_accepting_it_on_the_wire(
         root_session: Some(frozen.session_id.clone()),
         ..Default::default()
     };
-    assert!(query.includes_session(&frozen.session_id, None, false));
-    assert!(query.includes_session(&SessionId::new().unwrap(), Some(&frozen), true));
+    assert_eq!(json!(query)["root_session"], ID);
+    assert!(serde_json::from_value::<UsageQueryRequest>(json!({"root_session":frozen})).is_err());
 }
 
 #[test]

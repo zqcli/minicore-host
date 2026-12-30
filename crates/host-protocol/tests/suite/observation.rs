@@ -2,6 +2,22 @@ use minicore_host_protocol::*;
 use serde_json::json;
 
 #[test]
+fn history_turn_anchor_round_trips_and_excludes_a_cursor() {
+    let turn = TurnId::new().unwrap();
+    let mut wire = json!({"limit": 4, "anchor_turn_id": turn});
+    let request: HistoryReadRequest = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(request.anchor_turn_id.as_ref(), Some(&turn));
+    assert_eq!(json!(request)["anchor_turn_id"], json!(turn));
+    wire["cursor"] = json!("page");
+    assert!(serde_json::from_value::<HistoryReadRequest>(wire.clone()).is_err());
+    wire["anchor_turn_id"] = json!(null);
+    assert!(serde_json::from_value::<HistoryReadRequest>(wire).is_err());
+    let next: HistoryReadRequest =
+        serde_json::from_value(json!({"limit":4,"cursor":"page"})).unwrap();
+    assert!(json!(next).get("anchor_turn_id").is_none());
+}
+
+#[test]
 fn subscriptions_require_categories_and_deduplicate_them() {
     let scope = SubscriptionScope::Host {
         host_id: HostId::new().unwrap(),

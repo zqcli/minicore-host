@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentId, SessionId, SessionRef};
+use crate::{AgentId, SessionId};
 
 fn default_true() -> bool {
     true
@@ -55,25 +55,6 @@ pub struct UsageQueryRequest {
     pub root_session: Option<SessionId>,
     /// Optional exact single-session filter (matches live, persistent, or reclaimed ephemeral).
     pub session: Option<SessionId>,
-}
-
-impl UsageQueryRequest {
-    pub fn includes_session(
-        &self,
-        session_id: &SessionId,
-        delegated_by: Option<&SessionRef>,
-        is_delegated: bool,
-    ) -> bool {
-        if let Some(target) = &self.session {
-            return session_id == target;
-        }
-        if let Some(root) = &self.root_session {
-            return session_id == root
-                || (self.include_delegated
-                    && delegated_by.is_some_and(|parent| &parent.session_id == root));
-        }
-        self.include_delegated || !is_delegated
-    }
 }
 
 impl Default for UsageQueryRequest {
@@ -251,7 +232,7 @@ pub struct SessionUsageRow {
     pub last_activity_ms: i64,
     pub ephemeral: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegated_by: Option<SessionRef>,
+    pub created_by_session_id: Option<SessionId>,
 }
 
 /// Full structured snapshot returned by `usage.query`.

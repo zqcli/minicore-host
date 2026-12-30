@@ -43,6 +43,28 @@ pub enum DelegationTerminal {
         fault: Fault,
     },
 }
+impl DelegationTerminal {
+    pub const fn outcome(&self) -> Option<TurnOutcome> {
+        match self {
+            Self::Executed { outcome, .. } => Some(*outcome),
+            Self::NotExecuted { .. } => None,
+        }
+    }
+
+    pub const fn turn_id(&self) -> Option<&TurnId> {
+        match self {
+            Self::Executed { turn_id, .. } => Some(turn_id),
+            Self::NotExecuted { .. } => None,
+        }
+    }
+
+    pub const fn fault(&self) -> Option<&Fault> {
+        match self {
+            Self::Executed { .. } => None,
+            Self::NotExecuted { fault } => Some(fault),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
@@ -101,6 +123,8 @@ pub struct DelegationSnapshot {
     pub host_incarnation: HostIncarnation,
     pub task_message_id: MessageId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_message_id: Option<MessageId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<OperationId>,
     pub revision: Revision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,6 +147,46 @@ pub struct DelegationSnapshot {
     pub fault: Option<Fault>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cleanup_faults: Vec<Fault>,
+}
+impl DelegationSnapshot {
+    /// Authoritative conversion to a recorded history/tool `DelegationAssociation`.
+    /// Returns `None` for operator-issued delegations (no caller/origin) or an
+    /// incomplete `NotExecuted` snapshot without a fault.
+    pub fn to_association(&self) -> Option<DelegationAssociation> {
+        let terminal = match &self.execution {
+            DelegationExecutionStatus::Queued {} | DelegationExecutionStatus::Running { .. } => {
+                None
+            }
+            DelegationExecutionStatus::Completed { turn_id } => {
+                Some(DelegationTerminal::Executed {
+                    turn_id: turn_id.clone(),
+                    outcome: TurnOutcome::Completed,
+                })
+            }
+            DelegationExecutionStatus::Failed { turn_id } => Some(DelegationTerminal::Executed {
+                turn_id: turn_id.clone(),
+                outcome: TurnOutcome::Failed,
+            }),
+            DelegationExecutionStatus::Cancelled { turn_id } => {
+                Some(DelegationTerminal::Executed {
+                    turn_id: turn_id.clone(),
+                    outcome: TurnOutcome::Cancelled,
+                })
+            }
+            DelegationExecutionStatus::NotExecuted {} => Some(DelegationTerminal::NotExecuted {
+                fault: self.fault.clone()?,
+            }),
+        };
+        Some(DelegationAssociation {
+            parent: self.caller.clone()?,
+            origin: self.origin.clone()?,
+            child: self.target.clone(),
+            name: self.label.clone(),
+            task_message_id: self.task_message_id.clone(),
+            parent_task_message_id: self.parent_task_message_id.clone(),
+            terminal,
+        })
+    }
 }
 
 validated_dto!(SessionDelegateRequest, SessionDelegateRequestWire {

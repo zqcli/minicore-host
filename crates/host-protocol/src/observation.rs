@@ -268,11 +268,18 @@ validated_dto!(HistoryReadRequest, HistoryReadRequestWire {
     cursor: Option<String>, limit: u64,
     #[serde(default)]
     direction: HistoryDirection,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
+    anchor_turn_id: Option<TurnId>,
 });
 impl HistoryReadRequest {
     pub fn validate(&self) -> Result<(), ValidationError> {
         if self.limit == 0 {
             return Err(invalid("history page limit must be positive"));
+        }
+        if self.cursor.is_some() && self.anchor_turn_id.is_some() {
+            return Err(invalid(
+                "history cursor and anchor_turn_id are mutually exclusive",
+            ));
         }
         Ok(())
     }

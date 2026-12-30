@@ -125,8 +125,6 @@ pub enum AgentMessageKind {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AgentSenderContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub member: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -144,12 +142,6 @@ pub enum MessageSource {
     User {},
     Agent {
         source: SessionRef,
-        #[serde(
-            default,
-            deserialize_with = "crate::present",
-            skip_serializing_if = "Option::is_none"
-        )]
-        member: Option<String>,
         #[serde(
             default,
             deserialize_with = "crate::present",
@@ -188,7 +180,6 @@ impl MessageSource {
     pub fn agent_with(source: SessionRef, context: AgentSenderContext) -> Self {
         Self::Agent {
             source,
-            member: context.member,
             agent_name: context.agent_name,
             role: context.role,
             relation: context.relation,

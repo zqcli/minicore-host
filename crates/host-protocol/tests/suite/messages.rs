@@ -17,6 +17,48 @@ fn accepted() -> Value {
 }
 
 #[test]
+fn delegation_association_preserves_task_ancestry_and_has_one_terminal_source() {
+    let parent_task = MessageId::new().unwrap();
+    let turn = TurnId::new().unwrap();
+    let mut snapshot: DelegationSnapshot = serde_json::from_value(json!({
+        "host_id":ID,"host_incarnation":ID,"task_message_id":ID,"revision":1,
+        "parent_task_message_id":parent_task,
+        "caller":{"agent_id":ID,"session_id":ID},
+        "target":{"agent_id":ID,"session_id":SessionId::new().unwrap()},
+        "origin":{"turn_id":ID,"tool_call_id":"create"},
+        "execution":{"status":"completed","turn_id":turn},
+        "delivery":{"status":"pending"},"accepted_at":Timestamp::now()
+    }))
+    .unwrap();
+    let association = snapshot.to_association().unwrap();
+    assert_eq!(
+        association.parent_task_message_id.as_ref(),
+        Some(&parent_task)
+    );
+    assert_eq!(association.terminal_turn_id(), Some(&turn));
+    assert_eq!(association.outcome(), Some(TurnOutcome::Completed));
+    assert!(association.fault().is_none());
+    let wire = json!(association);
+    assert_eq!(wire["parent_task_message_id"], json!(parent_task));
+    assert_eq!(wire["terminal"]["turn_id"], json!(turn));
+    for field in ["root", "outcome", "terminal_turn_id"] {
+        assert!(wire.get(field).is_none());
+        let mut old = wire.clone();
+        old[field] = Value::Null;
+        assert!(serde_json::from_value::<DelegationAssociation>(old).is_err());
+    }
+    snapshot.execution = DelegationExecutionStatus::NotExecuted {};
+    assert!(snapshot.to_association().is_none());
+    snapshot.fault = Some(Fault::new(FaultKind::SessionTurnNotFound, "not executed"));
+    let skipped = snapshot.to_association().unwrap();
+    assert_eq!(skipped.fault(), snapshot.fault.as_ref());
+    assert!(skipped.outcome().is_none());
+    assert!(skipped.terminal_turn_id().is_none());
+    snapshot.caller = None;
+    assert!(snapshot.to_association().is_none());
+}
+
+#[test]
 fn text_messages_roundtrip_without_reading_or_rewriting_paths() {
     let request: SendMessage = serde_json::from_value(send()).unwrap();
     assert_eq!(request.text, "Read /repo/file.png as needed");

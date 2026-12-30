@@ -304,14 +304,16 @@ fn persisted_provenance_is_strict_and_does_not_grant_authority() {
         serde_json::from_value::<MessageSource>(json!({"kind":"user","internal":true})).is_err()
     );
     assert!(serde_json::from_value::<MessageSource>(json!({"kind":"agent"})).is_err());
-    assert!(
-        serde_json::from_value::<MessageSource>(json!({
-            "kind": "agent",
-            "source": {"agent_id": ID, "session_id": ID},
-            "member": null
-        }))
-        .is_err()
-    );
+    for member in [Value::Null, json!("worker")] {
+        assert!(
+            serde_json::from_value::<MessageSource>(json!({
+                "kind": "agent",
+                "source": {"agent_id": ID, "session_id": ID},
+                "member": member
+            }))
+            .is_err()
+        );
+    }
     let source: MessageSource =
         serde_json::from_value(json!({"kind":"agent","source":{"agent_id":ID,"session_id":ID}}))
             .unwrap();
