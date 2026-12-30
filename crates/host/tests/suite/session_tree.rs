@@ -32,6 +32,7 @@ async fn prompts(session: &SessionClient) -> Vec<String> {
         let page = session
             .history(
                 HistoryReadRequest {
+                    anchor_turn_id: None,
                     cursor,
                     limit: 2,
                     direction: HistoryDirection::Forward,
@@ -219,6 +220,7 @@ async fn routes_copy_and_reopen_without_replaying_turns() {
     let old_page = session
         .history(
             HistoryReadRequest {
+                anchor_turn_id: None,
                 cursor: None,
                 limit: 1,
                 direction: HistoryDirection::Forward,
@@ -233,6 +235,7 @@ async fn routes_copy_and_reopen_without_replaying_turns() {
         session
             .history(
                 HistoryReadRequest {
+                    anchor_turn_id: None,
                     cursor: old_page.data.next_cursor,
                     limit: 1,
                     direction: HistoryDirection::Forward,

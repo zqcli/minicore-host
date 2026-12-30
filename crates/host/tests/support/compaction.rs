@@ -240,6 +240,7 @@ pub async fn settled(session: &SessionClient, count: usize) -> Vec<TurnId> {
             let page = session
                 .history(
                     HistoryReadRequest {
+                        anchor_turn_id: None,
                         direction: HistoryDirection::Forward,
                         cursor: None,
                         limit: 200,
@@ -294,6 +295,7 @@ pub async fn history(session: &SessionClient) -> Value {
         session
             .history(
                 HistoryReadRequest {
+                    anchor_turn_id: None,
                     direction: minicore_host_protocol::HistoryDirection::Forward,
                     cursor: None,
                     limit: 100,

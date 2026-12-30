@@ -533,8 +533,8 @@ async fn scenario() {
         stop(&boot).await;
         (find("A"), find("B"))
     };
-    // Reopen a valid durable record at the boundary between Agent creation
-    // and attaching its delegation. No public client can forge this origin.
+    // Reopen a Session created by an Agent without an initial task.
+    // No public client can forge this origin.
     let orphan = SessionId::new().unwrap();
     {
         let store = DataRoot::acquire(root.path().join("data"))
@@ -559,7 +559,7 @@ async fn scenario() {
     let mut old = Child::initialized(&listener).await;
     old.ready(&human, &a).await;
     let info = human.session(&orphan).info(options()).await.unwrap();
-    assert!(info.origin.is_agent() && info.delegated_by.is_none());
+    assert!(info.origin.is_agent());
     assert_eq!(info.created_by_session_id.as_ref(), Some(&incoming));
     rebind(&human.session(&incoming), &a).await;
     let ordinary = human.session(&visible);
@@ -1008,6 +1008,7 @@ async fn projection_scenario(both: bool) {
     let page = visible
         .history(
             HistoryReadRequest {
+                anchor_turn_id: None,
                 cursor: None,
                 limit: 100,
                 direction: HistoryDirection::Forward,

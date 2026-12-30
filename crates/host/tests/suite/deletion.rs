@@ -47,6 +47,7 @@ async fn exercise(client: HostClient, reader: HostClient) {
         first
             .history(
                 HistoryReadRequest {
+                    anchor_turn_id: None,
                     direction: HistoryDirection::Forward,
                     cursor: None,
                     limit: 50,

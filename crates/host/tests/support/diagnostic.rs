@@ -329,6 +329,7 @@ pub async fn finished_count(session: &SessionClient) -> usize {
     session
         .history(
             HistoryReadRequest {
+                anchor_turn_id: None,
                 direction: HistoryDirection::Forward,
                 cursor: None,
                 limit: 200,
@@ -350,6 +351,7 @@ pub async fn latest_result(session: &SessionClient, prior_finished: usize) -> Tu
             let page = session
                 .history(
                     HistoryReadRequest {
+                        anchor_turn_id: None,
                         direction: HistoryDirection::Forward,
                         cursor: None,
                         limit: 200,

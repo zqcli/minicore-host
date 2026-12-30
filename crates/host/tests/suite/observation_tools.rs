@@ -251,6 +251,7 @@ async fn observed_and_unobserved_runs_preserve_native_content_and_cold_rpc_recor
         let page = session
             .history(
                 HistoryReadRequest {
+                    anchor_turn_id: None,
                     direction: minicore_host_protocol::HistoryDirection::Forward,
                     cursor: None,
                     limit: 100,
@@ -362,6 +363,7 @@ async fn observed_and_unobserved_runs_preserve_native_content_and_cold_rpc_recor
         let page = session
             .history(
                 HistoryReadRequest {
+                    anchor_turn_id: None,
                     direction: minicore_host_protocol::HistoryDirection::Forward,
                     cursor: None,
                     limit: 100,

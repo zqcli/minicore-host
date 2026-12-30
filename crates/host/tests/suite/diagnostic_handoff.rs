@@ -163,7 +163,7 @@ async fn run_handoff_case(close_root: bool) -> CaseResult {
     }
     assert_eq!(associations.len(), 1);
     let assoc = &associations[0];
-    assert!(assoc.root.is_none());
+    assert!(assoc.parent_task_message_id.is_none());
     assert!(assoc.terminal.is_none());
     assert_eq!(assoc.parent, parent);
     assert_eq!(assoc.origin.turn_id, turn1);
@@ -235,6 +235,7 @@ async fn run_handoff_case(close_root: bool) -> CaseResult {
         let page = parent_client
             .history(
                 HistoryReadRequest {
+                    anchor_turn_id: None,
                     direction: HistoryDirection::Forward,
                     cursor: None,
                     limit: 50,
@@ -261,7 +262,7 @@ async fn run_handoff_case(close_root: bool) -> CaseResult {
                 .contains(&format!("session_id=\"{}\"", child.session_id))
         );
         assert_eq!(handoff_user.1.len(), 1);
-        assert_eq!(handoff_user.1[0].outcome, Some(TurnOutcome::Completed));
+        assert_eq!(handoff_user.1[0].outcome(), Some(TurnOutcome::Completed));
         assert_eq!(handoff_user.1[0].child, child);
         assert_eq!(handoff_user.1[0].task_message_id, assoc.task_message_id);
         assert!(matches!(

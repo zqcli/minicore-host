@@ -365,6 +365,7 @@ async fn typed_pipes_and_tls_share_real_scoped_push_snapshots_and_history() {
         let page = session
             .history(
                 HistoryReadRequest {
+                    anchor_turn_id: None,
                     direction: minicore_host_protocol::HistoryDirection::Forward,
                     cursor: None,
                     limit: 1,
@@ -382,6 +383,7 @@ async fn typed_pipes_and_tls_share_real_scoped_push_snapshots_and_history() {
         let page = session
             .history(
                 HistoryReadRequest {
+                    anchor_turn_id: None,
                     direction: minicore_host_protocol::HistoryDirection::Forward,
                     cursor: page.data.next_cursor,
                     limit: 1,
@@ -402,6 +404,7 @@ async fn typed_pipes_and_tls_share_real_scoped_push_snapshots_and_history() {
         let page = session
             .history(
                 HistoryReadRequest {
+                    anchor_turn_id: None,
                     direction: HistoryDirection::Forward,
                     cursor: page.data.next_cursor,
                     limit: 1,

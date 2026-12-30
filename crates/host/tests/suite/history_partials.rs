@@ -52,6 +52,7 @@ async fn pages(session: &SessionClient, limit: u64) -> Value {
         let page = session
             .history(
                 HistoryReadRequest {
+                    anchor_turn_id: None,
                     direction: minicore_host_protocol::HistoryDirection::Forward,
                     cursor,
                     limit,

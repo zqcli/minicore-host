@@ -97,6 +97,8 @@ async fn stdio_delegate_uses_one_turn_selection_and_preserves_the_persistent_ses
     let queued = receipt.result.snapshot;
     assert_eq!(queued.execution, DelegationExecutionStatus::Queued {});
     assert!(queued.caller.is_none() && queued.origin.is_none());
+    assert!(queued.parent_task_message_id.is_none());
+    assert!(queued.to_association().is_none());
     assert_eq!(queued.delivery, DelegationDeliveryStatus::NotApplicable {});
     assert_eq!(
         session.inputs(options()).await.unwrap().next_turn[0]
@@ -168,6 +170,19 @@ async fn stdio_delegate_uses_one_turn_selection_and_preserves_the_persistent_ses
     let idle = session.wait_idle(options()).await.unwrap();
     assert_eq!(idle.data.status, SessionStatus::Idle);
     assert_eq!(idle.data.last_outcome, Some(TurnOutcome::Completed));
+    let anchored = session
+        .history(
+            HistoryReadRequest {
+                anchor_turn_id: Some(turn.clone()),
+                direction: HistoryDirection::Backward,
+                cursor: None,
+                limit: 1,
+            },
+            options(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(anchored.data.items[0].turn_id.as_ref(), Some(turn));
     assert_eq!(
         session.info(options()).await.unwrap().config,
         original.config
@@ -523,12 +538,14 @@ async fn independently_created_sessions_can_delegate_and_send_by_id_after_restar
                 .unwrap(),
         );
         assert!(settled.revision > terminal.revision);
+        let association = settled.to_association().unwrap();
         let DelegationDeliveryStatus::Accepted { message_id } = settled.delivery else {
             panic!("handoff not accepted")
         };
         let handoffs = sender.inputs(options()).await.unwrap().agent_next_turn;
         assert_eq!(handoffs.len(), 1);
         assert_eq!(handoffs[0].input.message_id, message_id);
+        assert_eq!(handoffs[0].delegations, [association]);
         assert_eq!(handoffs[0].input.in_reply_to.as_ref(), Some(&task));
         assert!(handoffs[0].input.text.contains("task complete"));
         sender.resume(CURRENT, op_id(), options()).await.unwrap();
