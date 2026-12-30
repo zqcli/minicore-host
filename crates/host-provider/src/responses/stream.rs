@@ -49,17 +49,10 @@ impl Source {
     ) -> Result<Option<sse::Frame>, error::FrameError> {
         match self {
             Self::Sse(frames) => frames.frame(cancellation, deadline).await,
-            Self::WebSocket(lease) => {
-                let Some(socket) = lease.socket_mut() else {
-                    return Err(error::FrameError::new(
-                        ModelErrorKind::IncompleteResponse,
-                        "WebSocket already released",
-                    ));
-                };
-                super::websocket::frame(socket)
-                    .await
-                    .map(|data| Some(sse::Frame { event: None, data }))
-            }
+            Self::WebSocket(lease) => lease
+                .frame()
+                .await
+                .map(|data| Some(sse::Frame { event: None, data })),
         }
     }
 }

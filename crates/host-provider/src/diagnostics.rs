@@ -6,7 +6,15 @@ use minicore_host_runtime::model::{
     DeliveryState, ModelCallContext, ModelError, ModelErrorKind, ModelEvent, ModelStream,
     RetryHint, Usage,
 };
-use std::{pin::Pin, task::Poll, time::Instant};
+use std::{
+    pin::Pin,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::Poll,
+    time::{Duration, Instant},
+};
 use tracing::Level;
 
 const STARTED: EventSpec = EventSpec {
@@ -45,6 +53,12 @@ const FINISHED: EventSpec = EventSpec {
         "upstream_status",
         "upstream_request_id",
         "error_kind",
+        "error_stage",
+        "reused",
+        "connection_age_ms",
+        "idle_ms",
+        "received_app_frame",
+        "close_code",
         "delivery",
         "retry_after_ms",
         "input_tokens",
@@ -55,6 +69,73 @@ const FINISHED: EventSpec = EventSpec {
         "provider_total_tokens",
     ],
 };
+
+/// Per checkout, shared only between the response reader and its outer
+/// diagnostic observer. Never carry frame observations across pool returns.
+pub(super) struct WebSocketConnection {
+    reused: bool,
+    connection_age_ms: Option<u64>,
+    idle_ms: Option<u64>,
+    received_app_frame: AtomicBool,
+    close_code: OnceLock<u16>,
+}
+
+impl WebSocketConnection {
+    pub(super) fn new(age: Duration, idle: Option<Duration>) -> Self {
+        Self {
+            reused: idle.is_some(),
+            connection_age_ms: u64::try_from(age.as_millis()).ok(),
+            idle_ms: idle.and_then(|d| u64::try_from(d.as_millis()).ok()),
+            received_app_frame: AtomicBool::new(false),
+            close_code: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn app_frame(&self) {
+        self.received_app_frame.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn closed(&self, code: u16) {
+        self.close_code.get_or_init(|| code);
+    }
+}
+
+pub(super) enum WebSocketStage {
+    Dial,
+    Send(Arc<WebSocketConnection>),
+    Stream(Arc<WebSocketConnection>),
+}
+
+impl WebSocketStage {
+    fn attributes(&self, mut data: EventData, failed: bool) -> EventData {
+        let (stage, connection) = match self {
+            Self::Dial => ("dial", None),
+            Self::Send(connection) => ("send", Some(connection)),
+            Self::Stream(connection) => ("stream", Some(connection)),
+        };
+        if failed {
+            data = data.attribute("error_stage", stage);
+        }
+        data = data
+            .attribute("reused", connection.is_some_and(|c| c.reused))
+            .attribute(
+                "received_app_frame",
+                connection.is_some_and(|c| c.received_app_frame.load(Ordering::Relaxed)),
+            );
+        if let Some(connection) = connection {
+            if let Some(age) = connection.connection_age_ms {
+                data = data.attribute("connection_age_ms", age);
+            }
+            if let Some(idle) = connection.idle_ms {
+                data = data.attribute("idle_ms", idle);
+            }
+            if let Some(&code) = connection.close_code.get() {
+                data = data.attribute("close_code", u64::from(code));
+            }
+        }
+        data
+    }
+}
 
 pub(super) struct RequestMetadata {
     pub(super) api: &'static str,
@@ -72,6 +153,7 @@ pub(super) struct Request {
     first_token_ms: Option<u64>,
     status: Option<u16>,
     upstream_request_id: Option<String>,
+    pub(super) websocket: Option<WebSocketStage>,
     usage: Option<Usage>,
     finished: bool,
     span: tracing::Span,
@@ -86,6 +168,7 @@ impl Request {
             first_token_ms: None,
             status: None,
             upstream_request_id: None,
+            websocket: None,
             usage: None,
             finished: false,
             span: Context::default().span(),
@@ -153,6 +236,9 @@ impl Request {
             }
             if let Some(request_id) = &self.upstream_request_id {
                 data = data.attribute("upstream_request_id", request_id.as_str());
+            }
+            if let Some(websocket) = &self.websocket {
+                data = websocket.attributes(data, error.is_some());
             }
             if let Some(error) = error {
                 data = data.attribute("error_kind", kind(error.kind())).attribute(

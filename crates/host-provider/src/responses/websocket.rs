@@ -14,10 +14,10 @@ use std::{
 use minicore_host_runtime::model::{ModelCallContext, ModelError, ModelErrorKind};
 use tokio::{task::AbortHandle, time::Instant};
 
-pub(super) use super::ws_transport::frame;
 use super::ws_transport::{self, Socket};
 use crate::{
-    OpenAiConnection, clamp_prompt_cache_key, diagnostics,
+    OpenAiConnection, clamp_prompt_cache_key,
+    diagnostics::{self, WebSocketConnection, WebSocketStage},
     error::{self, TimeoutScope},
 };
 
@@ -123,6 +123,7 @@ impl SessionPool {
                             socket,
                             error_context,
                             created_at,
+                            last_used,
                             _idle_timer,
                             ..
                         } = *entry;
@@ -131,6 +132,10 @@ impl SessionPool {
                             socket: Some(socket),
                             error_context,
                             created_at,
+                            connection: Arc::new(WebSocketConnection::new(
+                                now.saturating_duration_since(created_at),
+                                Some(now.saturating_duration_since(last_used)),
+                            )),
                             slot: Some(PoolSlot {
                                 pool: Arc::clone(self),
                                 key: existing_key,
@@ -247,6 +252,23 @@ enum AcquireOutcome {
     Dial { slot: Option<SlotReservation> },
 }
 
+impl AcquireOutcome {
+    async fn probe(self, context: &ModelCallContext, deadline: Instant) -> Self {
+        let Self::Reused(mut lease) = self else {
+            return self;
+        };
+        if let Some(socket) = lease.socket.as_deref_mut()
+            && ws_transport::probe_idle_socket(socket, &context.cancellation, deadline).await
+        {
+            Self::Reused(lease)
+        } else {
+            Self::Dial {
+                slot: lease.take_slot_as_reservation(),
+            }
+        }
+    }
+}
+
 struct PoolSlot {
     pool: Arc<SessionPool>,
     key: Arc<str>,
@@ -283,12 +305,36 @@ pub(super) struct SocketLease {
     socket: Option<Box<Socket>>,
     error_context: error::ResponseContext,
     created_at: Instant,
+    connection: Arc<WebSocketConnection>,
     slot: Option<PoolSlot>,
 }
 
 impl SocketLease {
-    pub(super) fn socket_mut(&mut self) -> Option<&mut Socket> {
-        self.socket.as_deref_mut()
+    fn new(
+        socket: Socket,
+        error_context: error::ResponseContext,
+        slot: Option<SlotReservation>,
+    ) -> Self {
+        Self {
+            socket: Some(Box::new(socket)),
+            error_context,
+            created_at: Instant::now(),
+            connection: Arc::new(WebSocketConnection::new(Duration::ZERO, None)),
+            slot: slot.and_then(SlotReservation::into_slot),
+        }
+    }
+
+    pub(super) async fn frame(&mut self) -> Result<bytes::Bytes, error::FrameError> {
+        let Some(socket) = self.socket.as_deref_mut() else {
+            return Err(error::FrameError::new(
+                ModelErrorKind::IncompleteResponse,
+                "WebSocket already released",
+            ));
+        };
+        let data = ws_transport::frame(socket, &self.connection).await?;
+        // A data frame is observable even if the decoder ignores its event.
+        self.connection.app_frame();
+        Ok(data)
     }
 
     pub(super) fn error_context(&self) -> &error::ResponseContext {
@@ -353,39 +399,10 @@ pub(super) async fn start(
         )
     })?;
     let session_key = clamp_prompt_cache_key(context.session_id.as_deref());
-    let (mut lease, reused) = match pool.acquire(session_key) {
-        AcquireOutcome::Reused(mut lease) => {
-            let alive = match lease.socket_mut() {
-                Some(socket) => {
-                    ws_transport::probe_idle_socket(socket, &context.cancellation, deadline).await
-                }
-                None => false,
-            };
-            if alive {
-                diagnostic.response(lease.error_context.status, lease.error_context.request_id());
-                (lease, true)
-            } else {
-                let slot = lease.take_slot_as_reservation();
-                let (socket, error_context) = ws_transport::dial(
-                    connection,
-                    endpoint,
-                    session_key,
-                    context,
-                    deadline,
-                    timeout_scope,
-                    diagnostic,
-                )
-                .await?;
-                (
-                    SocketLease {
-                        socket: Some(Box::new(socket)),
-                        error_context,
-                        created_at: Instant::now(),
-                        slot: slot.and_then(SlotReservation::into_slot),
-                    },
-                    false,
-                )
-            }
+    let mut lease = match pool.acquire(session_key).probe(context, deadline).await {
+        AcquireOutcome::Reused(lease) => {
+            diagnostic.response(lease.error_context.status, lease.error_context.request_id());
+            lease
         }
         AcquireOutcome::Dial { slot } => {
             let (socket, error_context) = ws_transport::dial(
@@ -398,28 +415,19 @@ pub(super) async fn start(
                 diagnostic,
             )
             .await?;
-            (
-                SocketLease {
-                    socket: Some(Box::new(socket)),
-                    error_context,
-                    created_at: Instant::now(),
-                    slot: slot.and_then(SlotReservation::into_slot),
-                },
-                false,
-            )
+            SocketLease::new(socket, error_context, slot)
         }
     };
-    let error_context = lease.error_context.clone();
-    let socket = lease.socket_mut().expect("active WebSocket lease");
+    diagnostic.websocket = Some(WebSocketStage::Send(Arc::clone(&lease.connection)));
     ws_transport::send_payload(
-        socket,
-        &error_context,
+        lease.socket.as_deref_mut().expect("active WebSocket lease"),
+        &lease.error_context,
         body,
-        reused,
         &context.cancellation,
         deadline,
         timeout_scope,
     )
     .await?;
+    diagnostic.websocket = Some(WebSocketStage::Stream(Arc::clone(&lease.connection)));
     Ok(lease)
 }

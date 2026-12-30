@@ -1,5 +1,3 @@
-use std::io::ErrorKind;
-
 use bytes::Bytes;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use minicore_host_runtime::model::{ModelCallContext, ModelError, ModelErrorKind};
@@ -50,21 +48,6 @@ pub(super) async fn probe_idle_socket(
     false
 }
 
-fn is_stale_reused_send_error(error: &WsError) -> bool {
-    match error {
-        WsError::ConnectionClosed | WsError::AlreadyClosed => true,
-        WsError::Io(io) => matches!(
-            io.kind(),
-            ErrorKind::BrokenPipe
-                | ErrorKind::ConnectionReset
-                | ErrorKind::ConnectionAborted
-                | ErrorKind::NotConnected
-                | ErrorKind::UnexpectedEof
-        ),
-        _ => false,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn dial(
     connection: &OpenAiConnection,
@@ -75,6 +58,7 @@ pub(super) async fn dial(
     timeout_scope: TimeoutScope,
     diagnostic: &mut diagnostics::Request,
 ) -> Result<(Socket, error::ResponseContext), ModelError> {
+    diagnostic.websocket = Some(diagnostics::WebSocketStage::Dial);
     let mut request = endpoint.as_str().into_client_request().map_err(|_| {
         error::local_with_message(
             ModelErrorKind::InvalidRequest,
@@ -165,7 +149,6 @@ pub(super) async fn send_payload(
     socket: &mut Socket,
     error_context: &error::ResponseContext,
     body: String,
-    reused: bool,
     cancellation: &CancellationToken,
     deadline: Instant,
     timeout_scope: TimeoutScope,
@@ -184,26 +167,21 @@ pub(super) async fn send_payload(
                 timeout_scope.describe("WebSocket request send"),
             )))
         }
-        sent = socket.send(Message::Text(body.into())) => {
-            if let Err(err) = sent {
-                if reused && is_stale_reused_send_error(&err) {
-                    return Err(error_context.attach(error::retryable_with_message(
-                        ModelErrorKind::TransportUnavailable,
-                        None,
-                        "reused WebSocket connection closed before sending request",
-                    )));
-                }
-                return Err(error_context.attach(error::unknown_with_message(
-                    ModelErrorKind::RequestOutcomeUnknown,
-                    "WebSocket connection closed while sending request",
-                )));
-            }
-            Ok(())
-        }
+        // send includes flush: even a reset on a reused socket may follow
+        // partial or complete transmission of response.create.
+        sent = socket.send(Message::Text(body.into())) => sent.map_err(|_| {
+            error_context.attach(error::unknown_with_message(
+                ModelErrorKind::RequestOutcomeUnknown,
+                "WebSocket connection closed while sending request",
+            ))
+        }),
     }
 }
 
-pub(super) async fn frame(socket: &mut Socket) -> Result<Bytes, FrameError> {
+pub(super) async fn frame(
+    socket: &mut Socket,
+    connection: &diagnostics::WebSocketConnection,
+) -> Result<Bytes, FrameError> {
     loop {
         match socket.next().await {
             Some(Ok(Message::Text(text))) => return Ok(text.into()),
@@ -216,6 +194,7 @@ pub(super) async fn frame(socket: &mut Socket) -> Result<Bytes, FrameError> {
             Some(Ok(Message::Pong(_))) => {}
             Some(Ok(Message::Close(Some(close)))) => {
                 let code = u16::from(close.code);
+                connection.closed(code);
                 let reason = close.reason.trim();
                 let message = if reason.is_empty() {
                     format!("WebSocket closed before completion (code {code})")
