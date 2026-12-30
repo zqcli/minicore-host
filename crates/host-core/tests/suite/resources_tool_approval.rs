@@ -275,6 +275,72 @@ async fn outside_workspace_writes_are_recorded_only_after_ask_approval() {
 }
 
 #[tokio::test]
+async fn auto_agent_without_hooks_reports_original_target_lookup_faults() {
+    let absent = SessionId::new().unwrap();
+    let cases = [
+        ("send", absent.as_str(), FaultKind::AgentSessionNotFound),
+        ("delegate", absent.as_str(), FaultKind::AgentSessionNotFound),
+        ("send", "unknown-worker", FaultKind::SessionInputInvalid),
+        ("delegate", "unknown-worker", FaultKind::SessionInputInvalid),
+        ("send", "parent", FaultKind::SessionInputInvalid),
+    ];
+    let mut replies = Vec::new();
+    for (index, (action, target, _)) in cases.iter().enumerate() {
+        let arguments = json!({"action":action,"target":target,"text":"private"});
+        replies.push((
+            tool_answer(&format!("lookup-{index}"), "agent", arguments),
+            None,
+        ));
+    }
+    replies.push((answer("lookups settled"), None));
+    let server = Server::start(replies).await;
+    let builder = HostResourceBuilder::builtins().unwrap();
+    let mut configured = config(&server.endpoint);
+    configured.tools = selection(&["agent"]);
+    let host = Host::memory_configured(prepare(&builder, configured).await).unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    let source = create(&host, &caller, selection(&["agent"]), None).await;
+    send(&host, &caller, &source, "exercise unresolved targets");
+    assert_eq!(
+        settled(&host, &caller, &source, 1).await[0].outcome,
+        Some(TurnOutcome::Completed)
+    );
+    let history = crate::support::all_history(&host, &caller, &source)
+        .await
+        .unwrap();
+    let results: Vec<_> = history
+        .iter()
+        .filter_map(|row| match &row.item {
+            HistoryItemData::ToolResult { result, .. } => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), cases.len());
+    for (result, (_, target, kind)) in results.into_iter().zip(cases) {
+        assert_eq!(result.outcome, ToolResultOutcome::Failed);
+        let body: serde_json::Value =
+            serde_json::from_str(result.output.content().as_str()).unwrap();
+        let error = &body["error"];
+        assert_eq!(error["code"], kind.code());
+        let message = match target {
+            "parent" => "no parent for this Turn",
+            "unknown-worker" => "unknown local Session alias",
+            _ => "Session is not retained",
+        };
+        assert_eq!(error["message"], message);
+    }
+    host.shutdown(
+        &caller,
+        HostShutdownRequest {
+            operation_id: OperationId::new().unwrap(),
+            strategy: HostShutdownStrategy::Force,
+        },
+    )
+    .unwrap();
+}
+
+#[tokio::test]
 async fn malformed_builtin_agent_arguments_return_failed_details_without_approval_or_child_creation()
  {
     for mode in [ApprovalMode::Ask, ApprovalMode::Auto] {

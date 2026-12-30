@@ -237,10 +237,24 @@ fn malformed_agent_arguments_fail_before_policy_approval_or_execution() {
 }
 
 #[tokio::test]
-async fn approval_binds_live_turn_targets_and_rejects_alias_or_children_changes_before_dispatch() {
+async fn ask_rechecks_frozen_agent_targets_after_rebinding_and_membership_changes() {
+    for round_trip in [false, true] {
+        exercise_approval(ApprovalMode::Ask, round_trip).await;
+    }
+}
+
+#[tokio::test]
+async fn auto_freezes_agent_targets_before_a_hook_upgrades_to_approval() {
+    for round_trip in [false, true] {
+        exercise_approval(ApprovalMode::Auto, round_trip).await;
+    }
+}
+
+async fn exercise_approval(mode: ApprovalMode, round_trip: bool) {
     use crate::{
-        AgentTool, BoundResources, Host, InteractionRequestData, PreparedTurnBinding,
-        ResourceFuture, ResourceResolver,
+        AgentTool, BeforeToolcallHook, BoundResources, HookFuture, HookMeta, HookRegistry, Host,
+        HostConfig, InteractionRequestData, PreparedHostConfiguration, PreparedTurnBinding,
+        ResourceFuture, ResourceResolver, ToolcallGateDecision, ToolcallHookContext,
     };
     use minicore_host_protocol::*;
     use minicore_host_runtime::{
@@ -274,15 +288,18 @@ async fn approval_binds_live_turn_targets_and_rejects_alias_or_children_changes_
             self.started.send((self.turn.clone(), request)).unwrap();
             let delegated = self.turn.active_delegation_context().is_some();
             Box::pin(async move {
-                let (id, target) = match (delegated, ctx.request_index) {
-                    (true, 0) => ("late-alias", "worker"),
-                    (true, 1) => ("expanded", "children"),
-                    (true, 2) => ("unchanged", "children"),
-                    (true, 3) => ("retry-alias", "worker"),
-                    (true, 4) => ("reordered", "children"),
+                let (id, action, target) = match (delegated, ctx.request_index) {
+                    (true, 0) => ("late-alias", "send", "worker"),
+                    (true, 1) => ("stale-delegate", "delegate", "worker"),
+                    (true, 2) => ("stale-send", "send", "worker"),
+                    (true, 3) => ("stale-broadcast", "send", "children"),
+                    (true, 4) => ("expanded", "send", "children"),
+                    (true, 5) => ("unchanged", "send", "children"),
+                    (true, 6) => ("retry-alias", "send", "worker"),
+                    (true, 7) => ("reordered", "send", "children"),
                     _ => return Ok(Box::pin(futures_util::stream::pending()) as ModelStream),
                 };
-                let args = json!({"action":"send","target":target,"text":"private"});
+                let args = json!({"action":action,"target":target,"text":"private"});
                 let events = [
                     ModelEvent::ToolCallStart {
                         tool_call_id: id.parse().unwrap(),
@@ -332,7 +349,7 @@ async fn approval_binds_live_turn_targets_and_rejects_alias_or_children_changes_
                 ));
                 let tools = tools.build().unwrap();
                 let policy = crate::runtime_resources::approval_policy(
-                    ApprovalMode::Ask,
+                    config.execution.approval,
                     None,
                     &tools,
                     Some(binding.capability()),
@@ -353,17 +370,53 @@ async fn approval_binds_live_turn_targets_and_rejects_alias_or_children_changes_
         }
     }
 
+    struct Upgrade;
+    impl BeforeToolcallHook for Upgrade {
+        fn meta(&self) -> HookMeta<'_> {
+            HookMeta {
+                extension_id: "test",
+                hook_id: "upgrade",
+                priority: 0,
+            }
+        }
+        fn before_toolcall<'a>(
+            &'a self,
+            _: &'a ToolcallHookContext,
+        ) -> HookFuture<'a, ToolcallGateDecision> {
+            Box::pin(async {
+                ToolcallGateDecision::RequireApproval {
+                    prompt: "hook approval".into(),
+                    risk: ApprovalRisk::Medium,
+                }
+            })
+        }
+    }
     let (started, mut turns) = mpsc::unbounded_channel();
-    let host = Host::memory(Arc::new(Resources(started))).unwrap();
+    let mut prepared = PreparedHostConfiguration::new(
+        HostConfig::default(),
+        Arc::new(Resources(started)),
+        vec![],
+        None,
+    )
+    .unwrap();
+    if mode == ApprovalMode::Auto {
+        let hooks = HookRegistry::new()
+            .with_before_toolcall(Arc::new(Upgrade))
+            .unwrap();
+        prepared = prepared.with_hooks(Arc::new(hooks)).unwrap();
+    }
+    let host = Host::memory_configured(prepared).unwrap();
     let connection = host.connect().unwrap();
     let caller = connection.caller();
     let create = async |name: &str| {
+        let mut config = AgentConfig::default();
+        config.session_defaults.execution.approval = mode;
         host.create_agent_async(
             &caller,
             AgentCreate {
                 name: name.into(),
                 mode: StorageMode::Memory,
-                config: AgentConfig::default(),
+                config,
                 operation_id: OperationId::new().unwrap(),
                 initial_message: None,
             },
@@ -421,12 +474,14 @@ async fn approval_binds_live_turn_targets_and_rejects_alias_or_children_changes_
         .1
         .task_message_id
     };
-    delegate(&root_turn, &lead, "worker", true);
+    assert_eq!(root_turn.source().task_message_id, None);
+    let lead_task = delegate(&root_turn, &lead, "worker", true);
     let (lead_turn, _) = timeout(Duration::from_secs(5), turns.recv())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(lead_turn.source().session.session_id, lead);
+    assert_eq!(lead_turn.source().task_message_id, Some(lead_task));
     let pending = async |id: &str| {
         let mut states = host.session_states(&caller, &(&lead).into()).unwrap();
         timeout(Duration::from_secs(5), async {
@@ -440,6 +495,9 @@ async fn approval_binds_live_turn_targets_and_rejects_alias_or_children_changes_
                     .find(|p| p.tool_call_id.as_str() == id)
                 {
                     let InteractionRequestData::Approval { prompt, .. } = waiting.request;
+                    if mode == ApprovalMode::Auto {
+                        assert_eq!(prompt, "hook approval");
+                    }
                     break (waiting.interaction_id, prompt);
                 }
                 states.changed().await.unwrap();
@@ -485,13 +543,30 @@ async fn approval_binds_live_turn_targets_and_rejects_alias_or_children_changes_
         };
         assert_eq!(tool_call_id.as_str(), id);
         assert_eq!(*outcome, expected);
-        if expected == ToolResultOutcome::Failed {
-            assert!(
-                output
-                    .content()
-                    .as_str()
-                    .contains("submit a new call for approval")
-            );
+        if id.starts_with("stale-") {
+            let body: Value = serde_json::from_str(output.content().as_str()).unwrap();
+            let fault = if id == "stale-broadcast" {
+                assert_eq!(body["delivered_count"], 0);
+                assert_eq!(body["failed_count"], 1);
+                &body["deliveries"][0]["error"]
+            } else {
+                &body["error"]
+            };
+            assert_eq!(fault["code"], FaultKind::SessionBindingConflict.code());
+        } else if expected == ToolResultOutcome::Failed {
+            let body: Value = serde_json::from_str(output.content().as_str()).unwrap();
+            let error = &body["error"];
+            if id == "late-alias" {
+                assert_eq!(error["code"], FaultKind::SessionInputInvalid.code());
+                assert_eq!(error["message"], "unknown local Session alias");
+            } else {
+                assert_eq!(id, "expanded");
+                assert_eq!(error["code"], FaultKind::HostAccessForbidden.code());
+                assert_eq!(
+                    error["message"],
+                    "agent target changed after policy evaluation; submit a new call"
+                );
+            }
         }
     };
     let check_queues = |messages_to_worker: usize, messages_to_other: usize| {
@@ -502,23 +577,83 @@ async fn approval_binds_live_turn_targets_and_rejects_alias_or_children_changes_
         }
     };
     let (id, label) = pending("late-alias").await;
-    assert!(label.contains("worker (unresolved)"));
-    let first_worker_task = delegate(&lead_turn, &worker, "worker", false);
+    if mode == ApprovalMode::Ask {
+        assert!(label.contains("worker (unresolved)"));
+    }
+    let mut first_worker_task = delegate(&lead_turn, &worker, "worker", false);
     approve(id);
     next_result("late-alias", ToolResultOutcome::Failed).await;
+    let original = lead_turn.session_info_by_id(&worker).unwrap().agent_id;
+    let alternate = lead_turn.session_info_by_id(&other).unwrap().agent_id;
+    // Rebinding the last Session retires a memory Agent. Keep a second Session
+    // on the original Agent so we can move back; `other` already pins the alternate.
+    let anchor = host
+        .create_session_async(
+            &caller,
+            SessionCreate {
+                operation_id: OperationId::new().unwrap(),
+                target: AgentRef {
+                    host_id: lead_turn.source().host_id.clone(),
+                    agent_id: original.clone(),
+                },
+                mode: Some(StorageMode::Memory),
+                overrides: None,
+                initial_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(anchor.session_id.unwrap(), worker);
+    for call in ["stale-delegate", "stale-send", "stale-broadcast"] {
+        let (id, label) = pending(call).await;
+        if mode == ApprovalMode::Ask {
+            assert!(label.contains(worker.as_str()));
+        }
+        // A live delegation blocks rebind. Retire it, move the paused Session,
+        // then restore the exact same alias and children set before approving.
+        lead_turn
+            .cancel_delegations(worker.clone(), Some(first_worker_task))
+            .unwrap();
+        let before = lead_turn.session_info_by_id(&worker).unwrap();
+        let to = if before.agent_id == original {
+            &alternate
+        } else {
+            &original
+        };
+        rebind_worker(&host, &caller, &worker, to).await;
+        if round_trip {
+            rebind_worker(&host, &caller, &worker, &before.agent_id).await;
+        }
+        let after = lead_turn.session_info_by_id(&worker).unwrap();
+        assert_eq!(before.agent_id == after.agent_id, round_trip);
+        assert!(after.binding_revision > before.binding_revision);
+        first_worker_task = delegate(&lead_turn, &worker, "worker", false);
+        approve(id);
+        next_result(call, ToolResultOutcome::Failed).await;
+        let state = host.session_state(&caller, &(&worker).into()).unwrap().data;
+        assert!(state.agent_next_step.is_empty());
+        assert_eq!(state.agent_next_turn.len(), 1);
+        assert_eq!(state.agent_next_turn[0].message_id, first_worker_task);
+    }
     let (id, label) = pending("expanded").await;
-    assert!(label.contains(worker.as_str()) && !label.contains(other.as_str()));
+    if mode == ApprovalMode::Ask {
+        assert!(label.contains(worker.as_str()) && !label.contains(other.as_str()));
+    }
     delegate(&lead_turn, &other, "other", false);
     approve(id);
     next_result("expanded", ToolResultOutcome::Failed).await;
     check_queues(0, 0);
     let (id, label) = pending("unchanged").await;
-    assert!(label.contains(worker.as_str()) && label.contains(other.as_str()));
+    if mode == ApprovalMode::Ask {
+        assert!(label.contains(worker.as_str()) && label.contains(other.as_str()));
+    }
     approve(id);
     next_result("unchanged", ToolResultOutcome::Success).await;
     check_queues(1, 1);
     let (id, label) = pending("retry-alias").await;
-    assert!(label.contains(&format!("worker ({worker})")));
+    if mode == ApprovalMode::Ask {
+        assert!(label.contains(&format!("worker ({worker})")));
+    }
     approve(id);
     next_result("retry-alias", ToolResultOutcome::Success).await;
     check_queues(2, 1);
@@ -547,7 +682,9 @@ async fn approval_binds_live_turn_targets_and_rejects_alias_or_children_changes_
         .collect();
     assert_eq!(before_order, vec![worker.clone(), other.clone()]);
     let (id, label) = pending("reordered").await;
-    assert!(label.contains(worker.as_str()) && label.contains(other.as_str()));
+    if mode == ApprovalMode::Ask {
+        assert!(label.contains(worker.as_str()) && label.contains(other.as_str()));
+    }
     lead_turn
         .cancel_delegations(worker.clone(), Some(first_worker_task))
         .unwrap();
@@ -573,11 +710,19 @@ async fn approval_binds_live_turn_targets_and_rejects_alias_or_children_changes_
         json!({"action":"send","target":"children","text":"hello"}),
     );
     assert_eq!(auto.decide(call.request()).unwrap(), ToolDecision::Allow);
-    assert!(
-        lead_turn
-            .take_approved_agent_target(call.invocation.tool_call_id())
-            .is_none()
-    );
+    let Some(ApprovedAgentTarget::Children(frozen)) =
+        lead_turn.take_approved_agent_target(call.invocation.tool_call_id())
+    else {
+        panic!("Auto must freeze children before invoking the gate")
+    };
+    assert_eq!(frozen.len(), 2);
+    for target in frozen {
+        let info = lead_turn
+            .session_info_by_id(&target.session.session_id)
+            .unwrap();
+        assert_eq!(target.session.agent_id, info.agent_id);
+        assert_eq!(target.binding_revision, info.binding_revision);
+    }
     let policy = crate::runtime_resources::approval_policy(
         ApprovalMode::Ask,
         None,
@@ -624,6 +769,8 @@ async fn approval_binds_live_turn_targets_and_rejects_alias_or_children_changes_
     assert!(text.contains("model=provider/new") && text.contains("reasoning=\"high\""));
     assert!(text.contains("existing history will be sent to the selected model"));
     assert!(!text.contains("private"));
+    check_auto_lookup_failures(&host, &lead_turn, &worker, &auto).await;
+    check_queues(3, 2);
     host.shutdown(
         &caller,
         HostShutdownRequest {
@@ -631,6 +778,106 @@ async fn approval_binds_live_turn_targets_and_rejects_alias_or_children_changes_
             strategy: HostShutdownStrategy::Force,
         },
     )
+    .unwrap();
+}
+
+async fn check_auto_lookup_failures(
+    host: &crate::Host,
+    turn: &TurnCapability,
+    worker: &minicore_host_protocol::SessionId,
+    policy: &Policy,
+) {
+    use minicore_host_protocol::*;
+    use minicore_host_runtime::tools::{Tool, ToolContext, ToolExecutionOutcome};
+    use std::time::{Duration, Instant};
+
+    // Exercise policy directly followed by dispatch, with no hook or approval.
+    let tool = crate::AgentTool::new(turn.clone(), turn.collaboration().unwrap());
+    let execute = async |call: PolicyFixture| {
+        let ctx = ToolContext::new(Default::default(), Instant::now() + Duration::from_secs(5));
+        let ToolExecutionOutcome::Failed(output) =
+            tool.execute(call.invocation, ctx).await.unwrap()
+        else {
+            panic!("failed lookup must prevent dispatch")
+        };
+        let body: Value = serde_json::from_str(output.content().as_str()).unwrap();
+        serde_json::from_value::<Fault>(body["error"].clone()).unwrap()
+    };
+    // Only one child is unavailable during capture. Even if it comes back
+    // before dispatch, no message may be delivered to either child.
+    let broadcast = request(
+        "agent",
+        json!({"action":"send","target":"children","text":"private"}),
+    );
+    let owner = host.lookup_session(worker).unwrap();
+    assert!(host.remove_session(&owner));
+    let decision = policy.decide(broadcast.request());
+    host.register_session(owner);
+    assert_eq!(decision.unwrap(), ToolDecision::Allow);
+    assert_eq!(
+        execute(broadcast).await.kind(),
+        Some(FaultKind::AgentSessionNotFound)
+    );
+
+    let id = SessionId::new().unwrap();
+    let fault = Fault::new(
+        FaultKind::SessionHistoryLoadFailed,
+        "failed to load history",
+    )
+    .ensure_diagnostic_id();
+    host.register_failure(
+        id.clone(),
+        Some(turn.source().session.agent_id.clone()),
+        fault.clone(),
+    );
+    let delegate = request(
+        "agent",
+        json!({"action":"delegate","target":id,"text":"private"}),
+    );
+    assert_eq!(
+        policy.decide(delegate.request()).unwrap(),
+        ToolDecision::Allow
+    );
+    assert_eq!(execute(delegate).await, fault);
+}
+
+async fn rebind_worker(
+    host: &crate::Host,
+    caller: &crate::CallerContext,
+    worker: &minicore_host_protocol::SessionId,
+    agent: &minicore_host_protocol::AgentId,
+) {
+    use minicore_host_protocol::*;
+    let p = host
+        .session_rebind_preview(
+            caller,
+            SessionRebindPreviewRequest {
+                target: worker.into(),
+                target_agent_id: agent.clone(),
+                overrides: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    host.session_rebind(
+        caller,
+        SessionRebindRequest {
+            target: worker.into(),
+            operation_id: OperationId::new().unwrap(),
+            target_agent_id: p.target_agent_id,
+            expected_host_incarnation: p.host_incarnation,
+            expected_host_config_revision: p.host_config_revision,
+            binding: BindingExpectation::Revision {
+                binding_revision: p.binding_revision,
+            },
+            expected_session_config_revision: p.session_config_revision,
+            expected_target_agent_config_revision: p.target_agent_config_revision,
+            expected_route_generation: p.route_generation,
+            expected_history_position: p.history_position,
+            overrides: p.overrides,
+        },
+    )
+    .await
     .unwrap();
 }
 

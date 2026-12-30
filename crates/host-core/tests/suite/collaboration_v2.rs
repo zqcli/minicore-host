@@ -308,6 +308,7 @@ async fn fixed_sessions_keep_identity_across_restart_and_close_authority_follows
         );
         let (next, ordinary) = f.delegated_calls(&a).await;
         assert_eq!(&ordinary.source.session, target);
+        assert_eq!(ordinary.source.task_message_id, None);
         assert_eq!(input(&ordinary).1, "after restart");
         ordinary.complete("ordinary done");
         f.finished(&ordinary.source).await;
@@ -317,6 +318,10 @@ async fn fixed_sessions_keep_identity_across_restart_and_close_authority_follows
         );
         let (next, task) = f.delegated_calls(&a).await;
         let ctx = task.capability.active_delegation_context().unwrap();
+        assert_eq!(
+            task.source.task_message_id.as_ref(),
+            Some(&ctx.task_message_id)
+        );
         assert_eq!(ctx.caller.as_ref(), Some(&a));
         assert_eq!(
             next.last_tool_result()["task_message_id"],

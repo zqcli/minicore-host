@@ -321,14 +321,18 @@ impl Host {
     pub(crate) fn delegate_from_turn(
         &self,
         turn: &TurnCapability,
-        target: SessionId,
+        target: crate::turn_binding::ResolvedTarget,
         text: String,
         alias: Option<String>,
         turn_override: Option<TurnModelOverride>,
         allow_delegation: Option<bool>,
         origin: ToolCallRef,
     ) -> Result<(MessageAccepted, DelegationSnapshot), Fault> {
-        let session = self.authorize_internal_target(turn, &target, InternalCollabOp::Delegate)?;
+        let session = self.authorize_internal_target(
+            turn,
+            &target.session.session_id,
+            InternalCollabOp::Delegate,
+        )?;
         if let Some(selection) = &turn_override {
             selection.validate().map_err(|e| invalid(e.to_string()))?;
         }
@@ -338,20 +342,22 @@ impl Host {
             Some(origin),
             &input,
             None,
-            Some(target),
+            Some(target.session.session_id.clone()),
             alias,
             allow_delegation,
         )?;
         let source = self.enrich_agent_source_with(
             &turn.source().session,
-            &session.session_ref(),
+            &target.session,
             AgentMessageKind::Task,
             Some(AgentMessageRelation::Parent),
         );
         self.enqueue_delegation(
             &turn.caller()?,
             session,
-            BindingExpectation::Current {},
+            BindingExpectation::Revision {
+                binding_revision: target.binding_revision,
+            },
             InitialDelegation {
                 input,
                 source,

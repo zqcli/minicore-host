@@ -99,6 +99,16 @@ impl SessionController {
     pub(crate) fn published_binding_revision(&self) -> BindingRevision {
         self.snapshots.borrow().data.binding_revision
     }
+    pub(crate) fn published_binding(&self) -> (SessionRef, BindingRevision) {
+        let snap = self.snapshots.borrow();
+        (
+            SessionRef {
+                agent_id: snap.agent_id.clone(),
+                session_id: self.id.clone(),
+            },
+            snap.data.binding_revision,
+        )
+    }
     pub(crate) fn remote_generation(&self) -> u64 {
         self.lock().external.next_remote_generation
     }

@@ -11,7 +11,7 @@ use super::{
     CollaborationRegistry, DelegationContext, available_agents_from_infos, diagnostics,
     types::{id_fault, invalid},
 };
-use crate::turn_binding::ApprovedAgentTarget;
+use crate::turn_binding::{ApprovedAgentTarget, ResolvedTarget};
 use crate::{SessionSubscription, TurnCapability};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use history::{
@@ -58,28 +58,29 @@ fn resolve_session(
 
 impl ApprovedAgentTarget {
     pub(crate) fn capture(turn: &TurnCapability, target: &str) -> Self {
-        let Ok(registry) = turn.collaboration() else {
-            return Self::Unresolved;
+        let registry = match turn.collaboration() {
+            Ok(registry) => registry,
+            Err(fault) => return Self::Failed(fault),
         };
         if target == "children" {
-            let mut ids: Vec<_> = registry
+            // The registry returns each Session once and releases its lock
+            // before we read the individual owners' binding snapshots.
+            let targets = registry
                 .active_outgoing_targets(&turn.source().session.session_id)
                 .into_iter()
-                .map(|(_, s)| s.session_id)
-                .collect();
-            ids.sort();
-            ids.dedup();
-            Self::Children(ids)
+                .map(|(_, s)| turn.resolve_target(&s.session_id))
+                .collect::<Result<Vec<_>, _>>();
+            targets.map_or_else(Self::Failed, Self::Children)
         } else {
-            resolve_session(turn, &registry, target).map_or(Self::Unresolved, Self::Single)
+            resolve_session(turn, &registry, target)
+                .and_then(|id| turn.resolve_target(&id))
+                .map_or_else(Self::Failed, Self::Single)
         }
     }
 }
 
 fn target_changed() -> Fault {
-    crate::control::forbidden(
-        "agent target was unresolved or changed since approval; submit a new call for approval",
-    )
+    crate::control::forbidden("agent target changed after policy evaluation; submit a new call")
 }
 
 impl AgentTool {
@@ -99,11 +100,16 @@ impl AgentTool {
         &self,
         target: &str,
         approved: Option<ApprovedAgentTarget>,
-    ) -> Result<SessionId, Fault> {
-        let current = resolve_session(&self.capability, &self.collaboration, target);
+    ) -> Result<ResolvedTarget, Fault> {
+        let current = || resolve_session(&self.capability, &self.collaboration, target);
         match approved {
-            None => current,
-            Some(ApprovedAgentTarget::Single(id)) if current.as_ref() == Ok(&id) => Ok(id),
+            // Embedders can also invoke AgentTool directly without a policy.
+            None => self.capability.resolve_target(&current()?),
+            Some(ApprovedAgentTarget::Single(frozen))
+                if current().as_ref() == Ok(&frozen.session.session_id) =>
+            {
+                Ok(frozen)
+            }
             Some(_) => Err(target_changed()),
         }
     }
@@ -131,6 +137,11 @@ impl AgentTool {
         let approved = self
             .capability
             .take_approved_agent_target(&origin.tool_call_id);
+        // A lookup failure is final for this call, even if an alias or owner
+        // became available while the gate or the operator was deciding.
+        if let Some(ApprovedAgentTarget::Failed(fault)) = approved {
+            return Err(fault.into());
+        }
         match action {
             AgentAction::Create(a) => self.create(a, origin).await.map_err(Into::into),
             AgentAction::Delegate(a) => {
@@ -139,7 +150,7 @@ impl AgentTool {
                     model: a.model,
                     reasoning: a.reasoning,
                 };
-                let (accepted, snapshot) = self.capability.delegate_to_session(
+                let (accepted, snapshot) = self.capability.delegate_resolved(
                     target,
                     a.text,
                     a.alias,
@@ -152,21 +163,22 @@ impl AgentTool {
                 )
             }
             AgentAction::Send(a) => {
-                let send = |id: SessionId, text: String| {
+                let send = |target: &ResolvedTarget, text: String| {
                     let input = MessageInput {
                         message_id: MessageId::new().map_err(id_fault)?,
                         mode: a.mode,
                         text,
                         in_reply_to: a.in_reply_to.clone(),
                     };
-                    let accepted = self.capability.send_cross_session(id.clone(), input)?;
-                    self.collaboration.touch_memory_managed(&id);
+                    let accepted = self.capability.send_resolved(target, input)?;
+                    self.collaboration
+                        .touch_memory_managed(&target.session.session_id);
                     encoded(accepted)
                 };
                 if a.target == "children" {
-                    self.broadcast(approved, |id| send(id, a.text.clone()))
+                    self.broadcast(approved, |target| send(target, a.text.clone()))
                 } else {
-                    Ok(send(self.resolve(&a.target, approved)?, a.text)?)
+                    Ok(send(&self.resolve(&a.target, approved)?, a.text)?)
                 }
             }
             AgentAction::Inspect(a) => self.inspect(a, approved).await.map_err(Into::into),
@@ -176,17 +188,21 @@ impl AgentTool {
                 task_message_id,
             }) => {
                 if target == "children" {
-                    self.broadcast(approved, |id| self.capability.cancel_delegations(id, None))
+                    self.broadcast(approved, |target| {
+                        self.capability
+                            .cancel_delegations(target.session.session_id.clone(), None)
+                    })
                 } else {
-                    Ok(self
-                        .capability
-                        .cancel_delegations(self.resolve(&target, approved)?, task_message_id)?)
+                    let id = self.resolve(&target, approved)?.session.session_id;
+                    Ok(self.capability.cancel_delegations(id, task_message_id)?)
                 }
             }
-            AgentAction::Control(ControlAction::Close { target }) => Ok(encoded(
-                self.capability
-                    .close_session_for_collaboration(self.resolve(&target, approved)?)?,
-            )?),
+            AgentAction::Control(ControlAction::Close { target }) => {
+                let id = self.resolve(&target, approved)?.session.session_id;
+                Ok(encoded(
+                    self.capability.close_session_for_collaboration(id)?,
+                )?)
+            }
         }
     }
 
@@ -232,26 +248,33 @@ impl AgentTool {
     fn broadcast(
         &self,
         approved: Option<ApprovedAgentTarget>,
-        op: impl Fn(SessionId) -> Result<Value, Fault>,
+        op: impl Fn(&ResolvedTarget) -> Result<Value, Fault>,
     ) -> Result<Value, ToolFailure> {
         // Use exactly the snapshot checked here, even if another task starts
         // while individual deliveries are in progress.
-        let targets = self.collaboration.active_outgoing_targets(self.caller());
-        if let Some(approved) = approved {
-            let ApprovedAgentTarget::Children(ids) = approved else {
+        let current = self.collaboration.active_outgoing_targets(self.caller());
+        let targets = if let Some(approved) = approved {
+            let ApprovedAgentTarget::Children(targets) = approved else {
                 return Err(target_changed().into());
             };
-            let mut current: Vec<_> = targets.iter().map(|(_, s)| s.session_id.clone()).collect();
-            current.sort();
-            current.dedup();
-            if current != ids {
+            let ids: HashSet<_> = current.iter().map(|(_, s)| &s.session_id).collect();
+            if ids.len() != targets.len()
+                || targets.iter().any(|t| !ids.contains(&t.session.session_id))
+            {
                 return Err(target_changed().into());
             }
-        }
+            targets
+        } else {
+            current
+                .into_iter()
+                .map(|(_, s)| self.capability.resolve_target(&s.session_id))
+                .collect::<Result<_, _>>()?
+        };
         let mut deliveries = Vec::new();
         let mut failed = 0;
-        for (_, target) in targets {
-            deliveries.push(match op(target.session_id.clone()) {
+        for frozen in targets {
+            let target = &frozen.session;
+            deliveries.push(match op(&frozen) {
                 Ok(result) => json!({"target":target, "result":result}),
                 Err(error) => {
                     failed += 1;
@@ -308,8 +331,8 @@ impl AgentTool {
         let id = match req.target {
             InspectTarget::Overview => return self.overview(),
             InspectTarget::SelfSession => self.caller().clone(),
-            InspectTarget::Parent => self.resolve("parent", approved)?,
-            InspectTarget::Target(target) => self.resolve(&target, approved)?,
+            InspectTarget::Parent => self.resolve("parent", approved)?.session.session_id,
+            InspectTarget::Target(target) => self.resolve(&target, approved)?.session.session_id,
         };
         let snap = self.capability.session_state_by_id(&id)?;
         let info = self.capability.session_info_by_id(&id)?;
@@ -345,7 +368,7 @@ impl AgentTool {
             .map(|names| {
                 names
                     .iter()
-                    .map(|name| self.resolve(name, None))
+                    .map(|name| resolve_session(&self.capability, &self.collaboration, name))
                     .collect::<Result<HashSet<_>, _>>()
             })
             .transpose()?;

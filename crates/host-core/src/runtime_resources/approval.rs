@@ -119,13 +119,24 @@ impl Policy {
             "agent" if self.builtin_agent => {
                 let action =
                     AgentAction::parse(arguments).map_err(|error| error.message().to_owned())?;
-                match self.mode {
-                    ApprovalMode::Ask => classify_agent(
-                        action,
-                        self.turn.as_ref(),
-                        request.invocation.tool_call_id(),
-                    ),
-                    ApprovalMode::Auto => PolicyDecision::Allow,
+                let call = request.invocation.tool_call_id();
+                if self.mode == ApprovalMode::Auto {
+                    // A later hook can suspend execution or require approval.
+                    // Pin deliveries here, without rendering an unused prompt.
+                    let target = match &action {
+                        AgentAction::Delegate(a) => Some(&a.target),
+                        AgentAction::Send(a) => Some(&a.target),
+                        _ => None,
+                    };
+                    if let (Some(turn), Some(target)) = (&self.turn, target) {
+                        turn.record_approved_agent_target(
+                            call,
+                            ApprovedAgentTarget::capture(turn, target),
+                        );
+                    }
+                    PolicyDecision::Allow
+                } else {
+                    classify_agent(action, self.turn.as_ref(), call)
                 }
             }
             // Treat unknown external tools conservatively as mutating.
@@ -188,14 +199,20 @@ fn describe_target(target: &str, turn: Option<&TurnCapability>, call: &ToolCallI
     };
     let snapshot = ApprovedAgentTarget::capture(turn, target);
     let label = match &snapshot {
-        ApprovedAgentTarget::Single(id) if id.as_str() == target => target.to_owned(),
-        ApprovedAgentTarget::Single(id) => format!("{target} ({id})"),
-        ApprovedAgentTarget::Children(ids) if ids.is_empty() => "children (none active)".to_owned(),
-        ApprovedAgentTarget::Children(ids) => {
-            let ids = ids.iter().map(|id| id.as_str()).collect::<Vec<_>>();
+        ApprovedAgentTarget::Single(t) if t.session.session_id.as_str() == target => {
+            target.to_owned()
+        }
+        ApprovedAgentTarget::Single(t) => format!("{target} ({})", t.session.session_id),
+        ApprovedAgentTarget::Children(ts) if ts.is_empty() => "children (none active)".to_owned(),
+        ApprovedAgentTarget::Children(ts) => {
+            let mut ids = ts
+                .iter()
+                .map(|t| t.session.session_id.as_str())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
             format!("children ({})", ids.join(", "))
         }
-        ApprovedAgentTarget::Unresolved => format!("{target} (unresolved)"),
+        ApprovedAgentTarget::Failed(_) => format!("{target} (unresolved)"),
     };
     turn.record_approved_agent_target(call, snapshot);
     label

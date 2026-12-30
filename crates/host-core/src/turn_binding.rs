@@ -162,12 +162,17 @@ impl Drop for ActivationLease {
     }
 }
 
-/// The target shown in one approval request. This records no permission:
+pub(crate) struct ResolvedTarget {
+    pub(crate) session: SessionRef,
+    pub(crate) binding_revision: BindingRevision,
+}
+
+/// Frozen before the asynchronous gate, even when policy allows the call.
 /// Runtime still owns the decision, cancellation and invocation lifecycle.
 pub(crate) enum ApprovedAgentTarget {
-    Single(SessionId),
-    Children(Vec<SessionId>),
-    Unresolved,
+    Single(ResolvedTarget),
+    Children(Vec<ResolvedTarget>),
+    Failed(Fault),
 }
 
 struct TurnAuthority {
@@ -353,9 +358,37 @@ impl TurnCapability {
             .create_session_for_collaboration(self, req, alias, text, allow_delegation, origin)
             .await
     }
+    pub(crate) fn resolve_target(&self, id: &SessionId) -> Result<ResolvedTarget, Fault> {
+        let (session, binding_revision) = self
+            .host()?
+            .authorize_internal_target(self, id, InternalCollabOp::Inspect)?
+            .published_binding();
+        Ok(ResolvedTarget {
+            session,
+            binding_revision,
+        })
+    }
     pub fn delegate_to_session(
         &self,
         target: SessionId,
+        text: String,
+        alias: Option<String>,
+        turn_override: Option<TurnModelOverride>,
+        allow_delegation: Option<bool>,
+        origin: ToolCallRef,
+    ) -> Result<(MessageAccepted, DelegationSnapshot), Fault> {
+        self.delegate_resolved(
+            self.resolve_target(&target)?,
+            text,
+            alias,
+            turn_override,
+            allow_delegation,
+            origin,
+        )
+    }
+    pub(crate) fn delegate_resolved(
+        &self,
+        target: ResolvedTarget,
         text: String,
         alias: Option<String>,
         turn_override: Option<TurnModelOverride>,
@@ -380,7 +413,19 @@ impl TurnCapability {
         target: SessionId,
         input: MessageInput,
     ) -> Result<MessageAccepted, Fault> {
-        self.send(SendMessage::new(input, target))
+        self.send_resolved(&self.resolve_target(&target)?, input)
+    }
+    pub(crate) fn send_resolved(
+        &self,
+        target: &ResolvedTarget,
+        input: MessageInput,
+    ) -> Result<MessageAccepted, Fault> {
+        self.send(SendMessage {
+            binding: BindingExpectation::Revision {
+                binding_revision: target.binding_revision,
+            },
+            ..SendMessage::new(input, &target.session)
+        })
     }
     pub fn cancel_delegations(
         &self,
