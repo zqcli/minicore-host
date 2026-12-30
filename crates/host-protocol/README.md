@@ -1,7 +1,7 @@
 # MiniCore Host protocol foundation
 
 > - **Purpose**: Shared wire DTOs, IDs, Fault registry (`src/fault.rs`), and canonical 61-method RPC catalog (`src/catalog.rs`).
-> - **Baseline**: `0.27.1` · **Updated**: `2026-12-29`
+> - **Baseline**: `0.27.2` · **Updated**: `2026-12-30`
 > - **Update when**: Public wire DTOs, ID grammars, Fault kinds, or RPC catalog entries change.
 
 Shared value contracts for the design in [SPEC.md](../../SPEC.md).

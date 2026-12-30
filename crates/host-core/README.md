@@ -1,7 +1,7 @@
 # In-process owners
 
 > - **Purpose**: Internal architecture and contracts for `minicore-host-core` (`Host -> {AgentOwner, SessionController, CollaborationRegistry}`).
-> - **Baseline**: `0.27.1` · **Updated**: `2026-12-29`
+> - **Baseline**: `0.27.2` · **Updated**: `2026-12-30`
 > - **Update when**: Changing direct owner modules, extension/hook contracts, persistence/rollback rules, cross-Session collaboration, or usage ledger contracts.
 
 `minicore-host-core` implements Host-owned Agent and Session registries. The existing Session task drives a whole Turn and calls the internal `host-runtime` model and tool primitives directly. Memory and persistent Sessions share the same queues, configuration binding and result handling. A connection grants access; it never replaces the target's direct owner.
@@ -201,7 +201,11 @@ Dropping a handle or ending its connection never cancels Session work.
 `session.delegate` and `agent(delegate)` assign one task to an existing
 Session. `agent(create)` records `created_by_session_id` independently of
 historical delegation metadata. A supplied task gets first claim via
-`initial_task_id`; ordinary `send` messages use the batched Agent lane.
+`initial_task_id`, deferring `message.accepted` publication until after Session
+registration; ordinary `send` messages use the batched Agent lane. `agent(delegate)`
+and `agent(send)` freeze `ResolvedTarget` (`session` and `binding_revision`)
+before async approval or `before_toolcall` gates in both `ask` and `auto` modes
+and re-verify the frozen revision, alias and `children` membership before execution.
 `session.delegations` and `StateEvent::Delegation` expose separate `execution`
 and `delivery` facts. `DelegationTerminal::Executed` identifies the actual
 Turn and outcome; `NotExecuted` records a fault without inventing a Turn.

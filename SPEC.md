@@ -1,8 +1,8 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.27.1` · **Updated**: `2026-12-29`
+> - **Baseline**: `0.27.2` · **Updated**: `2026-12-30`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
-**设计基线：0.27.1｜2026-12-29。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。Host 原生支持跨 Session 通讯与单 Turn 委派，委派受理、执行和结果投递分别表达。所有 Session 遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
+**设计基线：0.27.2｜2026-12-30。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。Host 原生支持跨 Session 通讯与单 Turn 委派，委派受理、执行和结果投递分别表达。所有 Session 遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `agent_name`、`role`、`relation` 与 `message_kind`，Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
 
 阅读主线：先确定对象和直接所有者，再看创建、输入、执行、工具结果交接与关闭，最后核对接口、观察、错误和验收。每类规则在对应章节集中定义，接口目录只维护一份；验收章节保留用于验证这些规则的场景。
 
@@ -1172,7 +1172,7 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 
 进程通过 stdin/stdout 交换逐行 JSON-RPC 2.0，常规帧上限 4 MiB。协议 v4（`EXT_PROTOCOL_VERSION = 4`）的 `ext.initialize` 请求包含 `ext_protocol_version`、`extension_id`、进程实例 `instance_id`、`logging` 模式、`host_capabilities`、`settings` 和授权名称数组 `grants`。Host 能力声明不授予权限；Hook 授权使用点分名称，`driver_approval` 和 `model_provider` 分别映射为 `driver.approval` 和 `model.provider`。Host 先核对回复版本，再解码 `tools`、`hooks`、`commands` 和三个独立可选对象 `driver?: DriverCaps`、`model_provider?: ModelProviderCaps`、`automation?: AutomationCaps`。`driver` 下声明 `system_prompt_append`、`dynamic_prompt_fragments`、`compaction`、`approval`、`resume_capability`、`strict_recovery`、`idle_timeout` 和可选 `resume_domain`；`model_provider` 当前使用 `{}`。Host 发出的请求按数字 ID 对应唯一 `result` 或 `error`。取消发 `$/cancelRequest`，正常退出通知为 `ext.shutdown`。
 
-`host_capabilities` 是字符串数组，包含 `driver.strict_recovery`、`driver.idle_timeout`、`driver.host_tool_cancel`。v4 进程包若提供 `driver`，握手回复必须显式声明 `strict_recovery: true` 和 `resume_capability: "durable"`。`strict_recovery` 缺失或为 `false` 均拒绝初始化；`separate_session_prepare`、`structured_history_replay`、`chunked_history_import` 任一为 `true` 也拒绝。`idle_timeout` 仍可选，默认 `false`。此约束只适用于进程驱动。
+`host_capabilities` 是字符串数组，包含 `driver.strict_recovery`、`driver.idle_timeout`、`driver.host_tool_cancel`、`turn.task_message_id`。v4 进程包若提供 `driver`，握手回复必须显式声明 `strict_recovery: true` 和 `resume_capability: "durable"`。`strict_recovery` 缺失或为 `false` 均拒绝初始化；`separate_session_prepare`、`structured_history_replay`、`chunked_history_import` 任一为 `true` 也拒绝。`idle_timeout` 仍可选，默认 `false`。此约束只适用于进程驱动。
 
 常规帧按完整 JSON 编码（含信封和转义，不含行尾 LF）计量。发送方须将流式文本、推理和观察工具输出按 UTF-8 字符边界有序分片；不可拆的当前输入、工具参数、最终结果等超限须显式失败，禁止截断或发出半帧。正常关闭、异常退出和强制终止均须确认进程树回收：Unix 检查独立进程组消失，Windows 检查 Job Object 活动进程归零。仅根进程退出或管道 EOF 不足以确认，无法确认须报告清理失败。
 
@@ -1182,7 +1182,7 @@ Automation 分两阶段激活：经授权的进程在 `ext.initialize` 结果中
 
 Automation 请求 ID 为非空字符串（最多 128 字节），双向帧各限 1 MiB。每连接最多 8 个在途请求和 4 个订阅，出站事件队列满时终止受影响的订阅并通知 `events.resync_required`。
 
-允许的方法仅为 `agent.get`、`session.list`、`session.get`、`session.state`、`session.context`、`session.history.read`、`turn.result`、`session.create`、`message.send`、`turn.cancel`、`session.close`、`events.subscribe`、`events.unsubscribe`。事件允许状态与完成，消息与输出须分别授权，禁止交互事件。Host 以扩展 ID 填写 `MessageSource::Automation`，输入与 User 共用队列，受 Session 输入限额约束；`steer` 须单独授权。
+允许的方法仅为 `agent.get`、`session.list`、`session.get`、`session.state`、`session.context`、`session.history.read`、`session.delegations`、`turn.result`、`session.create`、`message.send`、`turn.cancel`、`session.close`、`events.subscribe`、`events.unsubscribe`。可见会话覆盖授权 Agent 下的 `user`/`agent`/`automation` 创建来源（Automation 投影省略 `created_by_session_id`，仍排除已有 `delegated_by`、发生过重绑、`forked_from`、带继承历史、待对账或已回收会话）；`agent(create)` 初始任务的消息受理事件延迟至会话注册后发布。事件允许状态（含 `StateEvent::Delegation`）与完成，支持 `SubscriptionScope::Host` 与授权 `Agent` 作用域（`Host` 作用域按授权 Agent 集合做来源过滤并纳入重同步）；消息与输出须分别授权，禁止交互事件。结构化委派 DTO（`DelegationSnapshot`、`DelegationAssociation` 与 `StateEvent::Delegation`）按整条记录冻结端点全部落在授权 Agent 内判定放行或隐藏，并按投影后内容计入出站字节预算；获授权会话自身的历史正文、消息来源（`MessageSource::Agent`）及内置 `agent` 工具输出属于会话原始内容，不因端点过滤而被重写。Host 以扩展 ID 填写 `MessageSource::Automation`，输入与 User 共用队列，受 Session 输入限额约束；`steer` 须单独授权。
 
 仅运行可信程序：进程继承宿主账号权限，Host 排除已知凭据环境变量并禁止经 `env` 重注入，不提供 OS 沙箱。`backend.process.logging` 为对象，`kind` 取 `none`（默认关闭）、`own`（插件自管）或 `host`；三者的子进程 stderr 均接 null。仅 `host` 模式接受限速的 `ext.log` 通知，参数限标准 `level`、有符号 64 位整数 `event_code` 与可选同类型 `detail_code`。Host 补齐包和实例身份后复用标准诊断管线，非法或超额日志丢弃。
 
@@ -1190,8 +1190,8 @@ Automation 请求 ID 为非空字符串（最多 128 字节），双向帧各限
 
 Host 按调用场景校验 `error.data.fault_kind`，上游详情和重试提示按叶子定义接纳。`driver.config.inspect` 可报告 `HOST_CONFIG_INVALID`、`AGENT_CONFIG_INVALID`、`SESSION_CONFIG_INVALID`、`SESSION_CONFIG_CONFLICT`；缺失或越界时，`validate` 默认 `AGENT_CONFIG_INVALID`，`runtime` 默认 `SESSION_CONFIG_INVALID`。Driver Turn 允许上述四种配置错误、`FaultClass::TurnModel` 下的错误及 `TURN_EXTERNAL_SESSION_NOT_FOUND`，其他情况回落到 `TurnModelRequestFailed`。远端压缩错误固定为 `SessionCompactionFailed`（`3702`）。
 
-- `tools.call` 接收 `call_id`、`name`、`arguments`、`workspace` 和只读 `context`（`host_id`、`agent_id`、`session_id`、`turn_id`），返回 `status`（`completed` 或 `failed`）与 `output`。身份投影不授予调用权。`tool.output` 通知以本次 RPC 请求 ID 作为 `invocation_id`，附 `stream` 和 `chunk`；跨 Turn 可重复的模型 `call_id` 不能用于路由。
-- `hook.before_prompt`、`hook.before_toolcall` 和 `hook.observe` 按声明的 `scope` 匹配：`"all"`（默认）、`{"agent":"..."}` 或 `{"session":"..."}`。不得以局部作用域满足 `backend.required` 中全局要求的 Hook ID。`turn.finished` 观察包含 `outcome`；观察负载另行授权。
+- `tools.call` 接收 `call_id`、`name`、`arguments`、`workspace` 和只读 `context`（`host_id`、`agent_id`、`session_id`、`turn_id`，委派 Turn 额外携带不可变 `task_message_id`，普通 Turn 省略该键），返回 `status`（`completed` 或 `failed`）与 `output`。身份投影不授予调用权。`tool.output` 通知以本次 RPC 请求 ID 作为 `invocation_id`，附 `stream` 和 `chunk`；跨 Turn 可重复的模型 `call_id` 不能用于路由。
+- `hook.before_prompt`、`hook.before_toolcall` 和 `hook.observe` 按声明的 `scope` 匹配：`"all"`（默认）、`{"agent":"..."}` 或 `{"session":"..."}`。`hook.before_toolcall` 在委派 Turn 携带可选 `task_message_id`（普通 Turn 省略）。不得以局部作用域满足 `backend.required` 中全局要求的 Hook ID。`turn.finished` 观察包含 `outcome`；观察负载另行授权。
 - `command.call` 只接收获准命令的上下文，无通用 Host 调用权限。`scope` 为 `host` 时省略 `session` 键；为 `session` 时仅投影 `session`（`SessionRef`）、`session_config_revision` 与 `workspace_root`（无工作区时为 `null`）。Agent ID 仅在会话引用中提供。命令结果对象只接受 `data`；业务结果见第 8 章。
 
 #### 扩展模型提供商
@@ -1352,7 +1352,7 @@ Host 按调用场景校验 `error.data.fault_kind`，上游详情和重试提示
 | session.rebind | C | 依预览校验运行实例、配置、绑定、路线和历史位置；预览未加载历史时，提交前加载并复核容量，估算超限则要求重新预览 |
 | session.reconcile | C | 对账尚未确认的绑定变更 |
 | session.delegate | C，带 D | 指定 `target`、`binding`、`operation_id`、非空 `text`，可传 `message_id`、`model`、`reasoning`；返回 `task_message_id`、受理事实和快照 |
-| session.delegations | Q | 用 `target` 查询 `outgoing`／`incoming`，或按 `task_message_id`、`operation_id` 二选一查找，可同时指定目标。`not_retained` 只表示未保留 |
+| session.delegations | Q | 用 `target` 查询 `outgoing`／`incoming`，或按 `task_message_id`、`operation_id` 二选一查找，可同时指定目标。`not_retained` 表示在调用方可见的保留记录中未找到（对 Automation 连接不区分未保留与无权查看，防止探测越权记录） |
 | session.get | Q | 身份、归属、mode、元数据与仍可读取的有效配置 |
 | session.list | Q | 查询指定 Agent 的会话摘要，提供实际需要的简单筛选与分页 |
 | session.update | C | 更新允许的标题、本会话 Role 及其他配置；Role 与执行配置供下一 Turn 使用，保留历史 |
@@ -2306,7 +2306,7 @@ duration_ms 用单调时钟计算。attempt、retry_after_ms、next_step_len、n
 | Host／Agent／接入 | 启动与就绪、启动恢复单条失败、配置热重载、网络选路、连接开关与鉴权拒绝、操作控制权变更、创建/停止/删除与关闭失败、实际资源拒绝，记录身份、mode 和阶段 |
 | Session | 输入接受与绑定、实际队列、暂停/恢复状态迁移与调度变化、配置更新/派生/分支切换/模型迁移、关闭、准备失败及历史读写失败，关联 message_id、turn_id 与 Controller revision |
 | Turn 与交互 | started（含规范模型名、reasoning 与工具数）、步边界暂停/恢复、交互请求与结算、取消认领、finalizing 问题、finished，关联 outcome、耗时与 Fault |
-| 模型与工具 | 传输尝试（API、流方式、规范模型、provider、网络档位、首字耗时与 HTTP 响应头请求编号）、有限重试、恢复、最终失败和调用完成摘要；工具按原 turn_id、tool_call_id 记录启停、耗时及进程退出状态 |
+| 模型与工具 | 传输尝试（API、流方式、规范模型、provider、网络档位、首字耗时、HTTP 响应头请求编号及 Responses WebSocket 的 `reused`/`connection_age_ms`/`idle_ms`/`error_stage`/`received_app_frame`/`close_code` 标量）、有限重试、恢复、最终失败和调用完成摘要；工具按原 turn_id、tool_call_id 记录启停、耗时及进程退出状态 |
 | 委派、观察与用量 | 委派启动/续派/结算/容量拒绝/临时会话 LRU 回收与等待（关联 delegation_name 与 delegated_by）、消息与结果移交、RPC 异常帧与订阅重同步、用量查询及保留落盘重试 |
 
 采用 host.started、host.ready、host.reload_applied、transport.connection_opened、agent.created、session.input_accepted、session.input_bound、session.paused、session.scheduling_changed、model.transport_finished、model.retry_scheduled、tool.started、interaction.requested、turn.finished、session.history_write_failed、delegation.started、delegation.settled、message.send_error、observation.resync_required、session.closed 等稳定名称。日志可描述与业务事件相同的事实，但不成为 events.subscribe 的新增通道，不复制完整业务事件对象。

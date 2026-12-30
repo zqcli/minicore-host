@@ -1,7 +1,7 @@
 # MiniCore Host executable and transports
 
 > - **Purpose**: Standalone Host startup, built-ins and transport ownership.
-> - **Baseline**: `0.27.1` · **Updated**: `2026-12-29`
+> - **Baseline**: `0.27.2` · **Updated**: `2026-12-30`
 > - **Update when**: Changing the executable, built-ins or transport behavior.
 
 `minicore-host` assembles the existing Host owners, canonical persistent storage,
@@ -273,7 +273,9 @@ original transport ID and does not execute another request.
   `HostClient::session_delegations(SessionDelegationsRequest, options)` also supports
   exact lookup by `task_message_id` or `operation_id`, optionally scoped to a Session.
   `session.delegate` requires operation rights; `session.delegations` permits reads.
-  Neither RPC is available to Automation.
+  `session.delegate` is unavailable to Automation; `session.delegations` is
+  available read-only to Automation, filtered to records whose frozen endpoints
+  all belong to the extension's authorized Agents.
 - `HostClient::wait_delegation(task_message_id, target, options)` returns
   `NotRetained` or `Found` with a terminal execution snapshot. Check `execution`
   for the outcome; `delivery` can still be `pending` when execution ends.

@@ -1,7 +1,7 @@
 # minicore-host-provider
 
 > - **Purpose**: OpenAI-compatible provider transport, streaming and history projection contracts.
-> - **Baseline**: `0.26.3` · **Updated**: `2026-12-19`
+> - **Baseline**: `0.27.2` · **Updated**: `2026-12-30`
 > - **Update when**: Provider wire behavior, replay formats or model request boundaries change.
 
 A `minicore_host_runtime::model::Model` adapter for OpenAI-compatible
@@ -180,8 +180,12 @@ matching `pi`), requests align with `pi`'s caching and affinity conventions:
   OpenAI's 60-minute forced close, ephemeral socket fallback if the session's
   primary socket is busy, pre-send non-blocking liveness probe for idle server
   Close/Ping frames, and immediate eviction on any error, cancellation,
-  timeout, or mid-stream drop). `with_outbound` creates an isolated pool so
-  sockets are never shared across distinct outbound profiles.
+  timeout, or mid-stream drop). Send/flush errors on reused sockets classify
+  strictly as `RequestOutcomeUnknown` (`Unknown` delivery, never retried) and
+  evict the socket; `model.transport_finished` records WS scalar diagnostics
+  (`reused`, `connection_age_ms`, `idle_ms`, `error_stage`,
+  `received_app_frame`, `close_code`). `with_outbound` creates an isolated pool
+  so sockets are never shared across distinct outbound profiles.
 
 SSE sends `stream: true`; WS sends `type: "response.create"` over the session's
 pooled socket (or an ephemeral socket when no `session_id` is provided). Both

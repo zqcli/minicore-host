@@ -1,12 +1,57 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.27.1` · **Updated**: `2026-12-29`
+> - **Baseline**: `0.27.2` · **Updated**: `2026-12-30`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## [Unreleased]
+
+## [0.27.2] - 2026-12-30
+
+### Automation observation and cross-Session visibility
+
+- Allow Automation connections to observe and control `origin: agent` Sessions
+  bound to their authorized Agents while omitting `created_by_session_id` in
+  Automation `SessionSummary` and `SessionInfo` projections and keeping the
+  remaining six visibility guards (`delegated_by`, `binding_revision == 0`,
+  `forked_from`, `inherited_len == 0`, `pending_reconcile_op`, `!reclaimed`).
+- Defer `agent(create)` initial-task `message.accepted` publication until after
+  Session registration so subscribers do not receive message events before the
+  Session is registered.
+- Open read-only `session.delegations` (14 allowed Automation methods),
+  `StateEvent::Delegation`, and `SubscriptionScope::Host` for Automation.
+  `Host` subscriptions enforce per-event source-agent filtering against
+  `policy.agents`, cover Host scopes on `resync_automation_agent`, apply
+  whole-record frozen-endpoint authorization to delegation snapshots and
+  associations, and charge outbound queue byte budgets on the projected event.
+
+### Extension v4 protocol and collaboration fencing
+
+- Advertise `turn.task_message_id` in v4 `ext.initialize` `host_capabilities`
+  and pass immutable `task_message_id` (omitted when absent) from
+  `TurnPreparation` to v4 `tools.call.params.context` and
+  `hook.before_toolcall.params`. Rust SPI note: `TurnSource`,
+  `ToolBindContext`, and `ToolcallHookContext` in `minicore-host-core` add
+  `pub task_message_id: Option<MessageId>` (wire-optional in protocol v4;
+  Rust struct-literal callers pass `None` for ordinary Turns or the bound
+  delegation task ID).
+- Freeze `ResolvedTarget` (`session` and `binding_revision`) before async
+  approval and `before_toolcall` gates in both `ask` and `auto` modes for
+  `agent(delegate)` and `agent(send)` (unicast and `children` broadcast), and
+  re-verify frozen `BindingExpectation::Revision`, `alias` and `children`
+  membership before enqueueing.
+
+### Responses WebSocket transport and diagnostics
+
+- Remove reused-connection send-error retry classification in
+  `minicore-host-provider`; send/flush errors now report
+  `RequestOutcomeUnknown` with `Unknown` delivery and no retry, evicting the
+  socket cleanly. Deduplicate WebSocket dial/lease construction and add
+  structured scalar diagnostics (`reused`, `connection_age_ms`, `idle_ms`,
+  `error_stage`, `received_app_frame`, `close_code`) to
+  `model.transport_finished`.
 
 ## [0.27.1] - 2026-12-29
 

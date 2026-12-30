@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.27.1` · **Updated**: `2026-12-29`
+> - **Baseline**: `0.27.2` · **Updated**: `2026-12-30`
 > - **Update when**: Changing `host.json`/`extensions.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -187,8 +187,11 @@ For a trusted process, set `backend.grants.automation` in `extensions.json` to
 The process declares `"automation": {}` in its `ext.initialize` result and waits
 for the `ext.host_ready` notification before calling [allowed methods](../SPEC.md#本机进程协议与权限).
 This shares direct RPC access to the listed Agents' Sessions, including those
-created by others. Use a dedicated Agent to limit sharing. The grant does not
-sandbox the process, tools or delegated work.
+created by users, Agents (`created_by_session_id` omitted in Automation
+projections) or other Automations, plus read-only `session.delegations` and
+`SubscriptionScope::Host` state/delegation streams filtered to the listed
+Agents. Use a dedicated Agent to limit sharing. The grant does not sandbox the
+process, tools or delegated work.
 
 Apply changes with `host.reload`. Existing Turns keep their bindings; new work
 uses the published generation. Disabled drivers cannot run. Tool registration

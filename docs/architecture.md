@@ -1,7 +1,7 @@
 # Architecture
 
 > - **Purpose**: Workspace module overview, direct ownership hierarchy, crate layering, concurrency boundaries, and core execution invariants.
-> - **Baseline**: `0.27.1` · **Updated**: `2026-12-29`
+> - **Baseline**: `0.27.2` · **Updated**: `2026-12-30`
 > - **Update when**: Adding/splitting crates or major modules, changing lock/ownership boundaries, storage schema, or execution/compaction/usage architecture.
 
 ## Table of Contents
@@ -117,7 +117,12 @@ active registry.
 `ext.initialize` negotiates capability; only a published generation can activate
 it via `ext.host_ready`. The connection registry binds authority to the generation
 and process instance without taking the Operator slot. Access is shared by Agent
-binding, independent of Session creator. It provides no transitive tool or OS
+binding across `user`, `agent` and `automation` Session origins (omitting
+`created_by_session_id` in Automation projections while retaining the remaining
+six visibility guards). Automation supports read-only `session.delegations`,
+`StateEvent::Delegation`, and `SubscriptionScope::Host` filtered by authorized
+Agents (whole-record frozen-endpoint matching for delegations, with projected
+queue byte budgets and Host-scope resync). It provides no transitive tool or OS
 sandbox. Revocation closes subscriptions independently of in-flight Turn leases.
 
 `ExtensionRuntimeSupervisor` reserves one slot per generation, with its own
@@ -246,10 +251,15 @@ Consult each crate's `crates/<crate>/README.md` for module-level contracts and
 - `agent` exposes six actions across Sessions in one Host trust domain:
   - `create` records `created_by_session_id`. Without `text` the Session is
     idle; with `text`, `AgentOwner` initializes it in the background and
-    `initial_task_id` gives the task first claim on the first Turn.
+    `initial_task_id` gives the task first claim on the first Turn, deferring
+    initial `message.accepted` publication until after registration.
   - `delegate` targets an existing Session without changing its Agent profile.
-    Native model/reasoning overrides last one Turn; ACP rejects overrides.
+    Native model/reasoning overrides last one Turn; ACP rejects overrides. Both
+    `delegate` and `send` freeze target `SessionRef` and `binding_revision`
+    before async approval and `before_toolcall` gates in `ask` and `auto` modes.
   - `send` uses the ordinary batched Agent input lane without a result hook.
+  - Delegated Turns pass immutable `task_message_id` to v4 `tools.call` context
+    and `hook.before_toolcall` (`turn.task_message_id` capability).
   - `inspect` defaults to the caller's collaboration overview. Reading another
     Session's history requires approval in `ask` mode.
   - `wait` observes input or delegation settlement; a wakeup is not success.
