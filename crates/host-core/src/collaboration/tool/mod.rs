@@ -338,6 +338,7 @@ impl AgentTool {
         let info = self.capability.session_info_by_id(&id)?;
         let default_page = req.cursor.is_none() && req.limit.is_none();
         let page = HistoryReadRequest {
+            anchor_turn_id: None,
             direction: HistoryDirection::Backward,
             cursor: req.cursor,
             limit: req.limit.unwrap_or(DEFAULT_INSPECT_HISTORY_LIMIT),

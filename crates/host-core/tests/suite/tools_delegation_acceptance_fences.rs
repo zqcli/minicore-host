@@ -716,6 +716,7 @@ async fn nested_task_preserves_original_recipient_after_memory_caller_is_reclaim
     );
     let (root_call, intermediate_call) = f.delegated_calls(&root).await;
     let intermediate = intermediate_call.source.session.clone();
+    let parent_task = intermediate_call.source.task_message_id.clone().unwrap();
     let created = root_call.last_tool_result();
     assert_eq!(created["session_id"], json!(intermediate.session_id));
     assert_eq!(created["result"]["accepted"]["delivery"], "accepted");
@@ -785,7 +786,8 @@ async fn nested_task_preserves_original_recipient_after_memory_caller_is_reclaim
         .unwrap();
     assert_eq!(active.parent, intermediate);
     assert_eq!(active.origin, origin);
-    assert!(active.outcome.is_none());
+    assert_eq!(active.parent_task_message_id.as_ref(), Some(&parent_task));
+    assert!(active.terminal.is_none());
 
     root_call.tool(
         "supplement-after-retirement",
@@ -840,6 +842,7 @@ async fn nested_task_preserves_original_recipient_after_memory_caller_is_reclaim
             &f.connection.caller(),
             &SessionTarget::from(&root),
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 cursor: None,
                 limit: 100,
                 direction: HistoryDirection::Forward,
@@ -1378,9 +1381,7 @@ async fn agent_inbox_separates_from_user_queue_and_batches_blocked_steers_before
         )
         .unwrap();
     assert_eq!(
-        delegation.data.state.delegations[0]
-            .terminal_turn_id
-            .as_ref(),
+        delegation.data.state.delegations[0].terminal_turn_id(),
         Some(&child_call.source.turn.turn_id),
         "the delegation must end with its own Turn, before ordinary follow-ups"
     );

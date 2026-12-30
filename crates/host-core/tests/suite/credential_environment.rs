@@ -314,6 +314,7 @@ async fn publication_scenario() {
             &connection.caller(),
             &SessionTarget::from(&target),
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 direction: minicore_host_protocol::HistoryDirection::Forward,
                 cursor: None,
                 limit: 100,

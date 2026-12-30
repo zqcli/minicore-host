@@ -1,7 +1,7 @@
 //! Record projection DTOs and cold saved turn snapshot reads.
 use super::*;
 use crate::extensions::MAX_AUTOMATION_OUTBOUND_BYTES;
-use crate::session::history_projection::JsonByteBudget;
+use crate::session::history_projection::LimitedByteCounter;
 use crate::{
     HistoryItemData, HistoryRecordData, SavedTurnTerminal, TurnHistoryItemData, TurnPartialData,
     TurnRecordData, TurnResultOrigin, TurnResultSnapshot, TurnTerminalData,
@@ -250,7 +250,7 @@ pub(in crate::session) struct TurnProjection {
     agent_id: Option<AgentId>,
     terminal: Option<SavedTurnTerminal>,
     records: Vec<TurnRecordData>,
-    budget: Option<JsonByteBudget>,
+    budget: Option<LimitedByteCounter>,
 }
 
 impl TurnProjection {
@@ -292,7 +292,7 @@ pub(in crate::session) fn project_records(
         agent_id: None,
         terminal: None,
         records: Vec::new(),
-        budget: policy.map(|_| JsonByteBudget(MAX_AUTOMATION_OUTBOUND_BYTES)),
+        budget: policy.map(|_| LimitedByteCounter::new(MAX_AUTOMATION_OUTBOUND_BYTES)),
     };
     for record in rows.iter().filter(|r| r.entry.turn_id() == Some(id)) {
         let mut row = route_record(record, tree)?;
@@ -328,9 +328,11 @@ pub(in crate::session) fn project_records(
             }),
         };
         if let Some(budget) = &mut projection.budget {
-            budget.0 = budget
-                .0
-                .saturating_sub(usize::from(!projection.records.is_empty()));
+            if !projection.records.is_empty() {
+                std::io::Write::write_all(budget, b",")
+                    .map_err(serde_json::Error::io)
+                    .map_err(turn_encoding_failed)?;
+            }
             serde_json::to_writer(budget, &item).map_err(turn_encoding_failed)?;
         }
         projection.records.push(item);

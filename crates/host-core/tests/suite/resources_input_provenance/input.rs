@@ -186,6 +186,7 @@ async fn same_text_user_and_peer_keep_actual_source_reply_and_bytes_across_resta
             &caller,
             &SessionTarget::from(&target),
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 direction: minicore_host_protocol::HistoryDirection::Forward,
                 cursor: None,
                 limit: 100,
@@ -248,6 +249,7 @@ async fn same_text_user_and_peer_keep_actual_source_reply_and_bytes_across_resta
             &caller,
             &SessionTarget::from(&target),
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 direction: minicore_host_protocol::HistoryDirection::Forward,
                 cursor: None,
                 limit: 100,
@@ -266,8 +268,6 @@ async fn same_text_user_and_peer_keep_actual_source_reply_and_bytes_across_resta
         }) && let Some(delegations) = launch["delegations"].as_array_mut()
         {
             for d in delegations {
-                d["outcome"] = Value::Null;
-                d["terminal_turn_id"] = Value::Null;
                 if let Some(obj) = d.as_object_mut() {
                     obj.remove("terminal");
                 }
@@ -350,8 +350,6 @@ async fn same_text_user_and_peer_keep_actual_source_reply_and_bytes_across_resta
                     if tool_call_id.as_str() == "create-peer"
             ) {
                 for d in &mut row.delegations {
-                    d.outcome = None;
-                    d.terminal_turn_id = None;
                     d.terminal = None;
                 }
             }

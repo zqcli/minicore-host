@@ -58,6 +58,7 @@ async fn inspect_budget_continuations_return_every_record_in_requested_order() {
             &f.connection.caller(),
             &SessionTarget::from(&target),
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 direction: HistoryDirection::Backward,
                 cursor: None,
                 limit: 1,

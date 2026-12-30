@@ -385,8 +385,6 @@ async fn manual_utility_and_uncovered_inputs_keep_provenance_and_persistent_mark
                     if tool_call_id.as_str() == "create-peer"
             ) {
                 for d in &mut row.delegations {
-                    d.outcome = None;
-                    d.terminal_turn_id = None;
                     d.terminal = None;
                 }
             }

@@ -98,7 +98,6 @@ impl SessionController {
                 } else {
                     state.info.created_by_session_id.clone()
                 },
-                delegated_by: state.info.delegated_by.clone(),
             }))
         })
     }

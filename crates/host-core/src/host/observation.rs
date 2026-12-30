@@ -3,6 +3,8 @@ use crate::control::AutomationPolicy;
 use crate::control::subscription::matches_delegation;
 use crate::extensions::MAX_AUTOMATION_OUTBOUND_BYTES;
 use crate::observation::*;
+use crate::session::history_projection::LimitedByteCounter;
+use std::io::Write;
 
 impl Host {
     pub(crate) fn publish_delegation_event(&self, snapshot: DelegationSnapshot) {
@@ -52,7 +54,9 @@ impl Host {
             }
             hub.register(c, &self.access, req)
         })?;
+        let needs_baseline = states || outputs;
         let sessions = match &scope {
+            SubscriptionScope::Host { .. } if !needs_baseline => Vec::new(),
             SubscriptionScope::Host { .. } => {
                 if states && policy.is_none() {
                     let i = self.info(c)?;
@@ -72,7 +76,9 @@ impl Host {
             }
             SubscriptionScope::Agent { agent_id, .. } => {
                 let agent = self.agent_allowed(c, method, agent_id)?;
-                if policy.is_some() {
+                if !needs_baseline {
+                    Vec::new()
+                } else if policy.is_some() {
                     self.bound_sessions(agent_id)
                 } else {
                     agent.list_sessions(c)?
@@ -92,7 +98,7 @@ impl Host {
             SubscriptionScope::Host { .. } | SubscriptionScope::Agent { .. }
         );
         // EventSubscription::drop unsubscribes on every error, including budget overflow.
-        let mut budget = BaselineBudget(MAX_AUTOMATION_OUTBOUND_BYTES);
+        let mut budget = BaselineBudget(LimitedByteCounter::new(MAX_AUTOMATION_OUTBOUND_BYTES));
         if policy.is_some() {
             budget.charge(&sub.result, false)?;
         }
@@ -157,28 +163,19 @@ impl Host {
 
 // The empty result accounts for the envelope and both pairs of array brackets.
 // Stream each subsequent item into the remaining budget without a second buffer.
-struct BaselineBudget(usize);
-impl std::io::Write for BaselineBudget {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_sub(bytes.len())
-            .ok_or(std::io::ErrorKind::FileTooLarge)?;
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
+struct BaselineBudget(LimitedByteCounter);
 impl BaselineBudget {
     fn charge(&mut self, value: &impl serde::Serialize, comma: bool) -> Result<(), Fault> {
-        self.0 = self.0.saturating_sub(usize::from(comma));
-        serde_json::to_writer(self, value).map_err(|_| {
+        let invalid = || {
             Fault::new(
                 FaultKind::HostObservationInvalid,
                 "automation baseline cannot be encoded within the outbound frame limit",
             )
-        })
+        };
+        if comma {
+            self.0.write_all(b",").map_err(|_| invalid())?;
+        }
+        serde_json::to_writer(&mut self.0, value).map_err(|_| invalid())
     }
 }
 

@@ -188,6 +188,73 @@ async fn settled(mut updates: SessionSubscription) {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn message_and_completion_subscriptions_skip_retained_history_but_validate_turns() {
+    let (host, connection, target) = host_fixture(Arc::new(Resources {
+        model: model(vec![final_events("done")]),
+        tools: ToolSet::default(),
+    }))
+    .await;
+    let caller = connection.caller();
+    let updates = host.session_states(&caller, &target).unwrap();
+    host.session_delegate(&caller, delegate(&target, "work"))
+        .unwrap();
+    settled(updates).await;
+    let session = host.session(&caller, &target).unwrap();
+    let turn_id = {
+        let mut s = session.lock();
+        let turn = s.runner.completed.values_mut().next().unwrap();
+        // Keep the Turn, but make its retained identity unavailable. Only a
+        // subscription that actually needs this projection should fail.
+        turn.records = 0..0;
+        turn.info.id.clone()
+    };
+    let subscribe = |scope, category| {
+        host.events_subscribe(
+            &caller,
+            SubscribeRequest {
+                scope,
+                categories: [category].into(),
+            },
+        )
+    };
+    let turn = |turn_id| SubscriptionScope::Turn {
+        session_id: session.id.clone(),
+        turn_id,
+    };
+    for scope in [
+        SubscriptionScope::Host {
+            host_id: session.host_id.clone(),
+        },
+        SubscriptionScope::Agent {
+            host_id: session.host_id.clone(),
+            agent_id: session.agent_id(),
+        },
+        SubscriptionScope::Session {
+            session_id: session.id.clone(),
+        },
+        turn(turn_id),
+    ] {
+        for category in [EventCategory::Message, EventCategory::Completion] {
+            let sub = subscribe(scope.clone(), category).unwrap();
+            assert!(sub.result().initial_states.is_empty());
+            assert!(sub.result().output_positions.is_empty());
+        }
+        assert_eq!(
+            subscribe(scope, EventCategory::State).err().unwrap().kind(),
+            Some(FaultKind::SessionHistoryLoadFailed)
+        );
+    }
+    for category in [EventCategory::Message, EventCategory::Completion] {
+        let missing = turn(TurnId::new().unwrap());
+        assert_eq!(
+            subscribe(missing, category).err().unwrap().kind(),
+            Some(FaultKind::SessionTurnNotFound)
+        );
+    }
+}
+
 #[tokio::test]
 async fn cancellation_separates_running_turn_from_unclaimed_tasks() {
     let consumed_delta = Arc::new(Semaphore::new(0));
@@ -256,7 +323,6 @@ async fn cancellation_separates_running_turn_from_unclaimed_tasks() {
     assert_eq!(info.config, original.config);
     assert_eq!(info.origin, original.origin);
     assert!(info.created_by_session_id.is_none());
-    assert!(info.delegated_by.is_none());
     assert_eq!(host.collaboration.inflight_work(), 0);
 }
 
@@ -564,7 +630,6 @@ async fn internal_create_installs_single_task_and_reports_to_live_caller() {
     assert!(matches!(
         notification.source,
         MessageSource::Agent {
-            member: None,
             message_kind: Some(AgentMessageKind::Result),
             ..
         }

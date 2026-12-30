@@ -338,11 +338,8 @@ impl SessionController {
             session_id: state.info.id.clone(),
             title: state.info.title.clone(),
             preview: state.info.first_user_preview.clone(),
-            is_delegated: state.info.created_by_session_id.is_some()
-                || state.info.delegated_by.is_some(),
             ephemeral: state.info.mode == StorageMode::Memory,
             created_by_session_id: state.info.created_by_session_id.clone(),
-            delegated_by: state.info.delegated_by.clone(),
             last_activity_ms: state.info.last_activity_at.unix_milliseconds(),
         })
     }

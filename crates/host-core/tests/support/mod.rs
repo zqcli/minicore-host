@@ -76,6 +76,7 @@ pub async fn all_history(
                 caller,
                 &SessionTarget::from(target),
                 &HistoryReadRequest {
+                    anchor_turn_id: None,
                     cursor,
                     limit: 500,
                     direction: HistoryDirection::Forward,

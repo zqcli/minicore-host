@@ -1289,6 +1289,7 @@ async fn history_pages_read_real_saved_content_without_recreating_old_execution(
             &caller,
             &SessionTarget::from(&target),
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 direction: minicore_host_protocol::HistoryDirection::Forward,
                 cursor: None,
                 limit: 1,
@@ -1305,6 +1306,7 @@ async fn history_pages_read_real_saved_content_without_recreating_old_execution(
             &caller,
             &SessionTarget::from(&target),
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 direction: minicore_host_protocol::HistoryDirection::Forward,
                 cursor: Some(old_cursor.clone()),
                 limit: 1,
@@ -1320,6 +1322,7 @@ async fn history_pages_read_real_saved_content_without_recreating_old_execution(
             &caller,
             &SessionTarget::from(&target),
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 direction: HistoryDirection::Forward,
                 cursor: second.data.next_cursor,
                 limit: 1,
@@ -1385,6 +1388,7 @@ async fn history_pages_read_real_saved_content_without_recreating_old_execution(
                 &caller,
                 &SessionTarget::from(&target),
                 &HistoryReadRequest {
+                    anchor_turn_id: None,
                     direction: minicore_host_protocol::HistoryDirection::Forward,
                     cursor: Some(old_cursor),
                     limit: 1
@@ -1400,6 +1404,7 @@ async fn history_pages_read_real_saved_content_without_recreating_old_execution(
             &caller,
             &SessionTarget::from(&target),
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 direction: minicore_host_protocol::HistoryDirection::Forward,
                 cursor: None,
                 limit: 20,

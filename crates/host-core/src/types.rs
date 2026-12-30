@@ -59,8 +59,6 @@ pub struct SessionInfo {
     pub config_revision: ConfigRevision,
     pub config: SessionConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegated_by: Option<SessionRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_session_id: Option<SessionId>,
 }
 

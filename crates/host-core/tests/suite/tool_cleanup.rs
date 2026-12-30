@@ -909,6 +909,7 @@ async fn memory_close_cannot_reclaim_while_actual_tool_worker_is_still_running()
             &caller,
             &SessionTarget::from(&target),
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 cursor: None,
                 limit: 20,
                 direction: HistoryDirection::Forward,

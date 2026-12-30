@@ -1,6 +1,6 @@
 //! Paginated history read (live and cold read-ahead).
 use super::*;
-use crate::session::history_projection::JsonByteBudget;
+use crate::session::history_projection::{LimitedByteCounter, measure_json_bounded};
 use crate::{HistoryPageCursor, HistoryRecordData, SessionHistorySnapshot};
 
 type HistoryReadPage = (SessionHistorySnapshot, HistoryPageCursor);
@@ -173,9 +173,30 @@ impl SessionController {
         request: &HistoryReadRequest,
         policy: Option<&AutomationPolicy>,
     ) -> Result<HistoryReadPage, Fault> {
-        let cursor = self.history_range(tree.route().len(), tree.generation(), window, request)?;
+        let route = tree.route();
+        let window = if let Some(turn) = &request.anchor_turn_id {
+            let matches = |&index: &usize| history[index].entry.turn_id() == Some(turn);
+            let boundary = match request.direction {
+                HistoryDirection::Forward => route.iter().position(matches),
+                HistoryDirection::Backward => route.iter().rposition(matches).map(|i| i + 1),
+            }
+            .ok_or_else(|| {
+                err(
+                    FaultKind::SessionTurnNotFound,
+                    "Turn is not on the active history route",
+                )
+            })?;
+            Some(HistoryWindow {
+                boundary,
+                upper: route.len(),
+                generation: tree.generation(),
+            })
+        } else {
+            window
+        };
+        let cursor = self.history_range(route.len(), tree.generation(), window, request)?;
         self.history_snapshot(cursor, policy, |i| {
-            saved::route_record(&history[tree.route()[i]], tree)
+            saved::route_record(&history[route[i]], tree)
         })
     }
 
@@ -194,7 +215,7 @@ impl SessionController {
             },
         };
         if let Some(policy) = policy {
-            let mut budget = JsonByteBudget(MAX_AUTOMATION_HISTORY_BYTES);
+            let mut budget = LimitedByteCounter::new(MAX_AUTOMATION_HISTORY_BYTES);
             serde_json::to_writer(&mut budget, &snapshot).map_err(history_encoding_failed)?;
             let items = &mut snapshot.data.items;
             let backward = cursor.direction == HistoryDirection::Backward;
@@ -211,7 +232,7 @@ impl SessionController {
                 // is ASCII without escapes, replacing null with a quoted string.
                 let cursor_bytes = cursor.after(offset + 1)?.map_or(0, |s| s.len() - 2);
                 let fits = match serde_json::to_writer(&mut budget, &item) {
-                    Ok(()) => budget.0 >= cursor_bytes + offset,
+                    Ok(()) => budget.remaining() >= cursor_bytes + offset,
                     Err(e) if e.is_io() => false,
                     Err(e) => return Err(history_encoding_failed(e)),
                 };
@@ -355,7 +376,7 @@ impl ColdHistoryCache {
         } else {
             (page.range.end, page.upper - page.range.end)
         };
-        let (mut budget, mut items) = (JsonByteBudget(Self::MAX_BYTES), Vec::new());
+        let (mut remaining, mut items) = (Self::MAX_BYTES, Vec::new());
         for offset in 0..available.min(Self::MAX_RECORDS) {
             let index = if backward {
                 edge - offset - 1
@@ -363,9 +384,10 @@ impl ColdHistoryCache {
                 edge + offset
             };
             let record = &history[tree.route()[index]];
-            if serde_json::to_writer(&mut budget, record).is_err() {
+            let Ok(Some(size)) = measure_json_bounded(record, remaining) else {
                 break;
-            }
+            };
+            remaining -= size;
             items.push(saved::route_record(record, tree).ok()?);
         }
         if items.is_empty() {

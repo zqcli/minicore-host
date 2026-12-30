@@ -185,7 +185,6 @@ fn fixture(rounds: usize, persistent: bool) -> Fixture {
                     config_revision: 0,
                     effective_config: config.clone(),
                     prompt_inheritance: Default::default(),
-                    parent: None,
                     created_by_session_id: None,
                     closed: None,
                     binding_revision: 0,
@@ -420,6 +419,7 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
         .history_read(
             &caller,
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 cursor: None,
                 limit: 100,
                 direction: HistoryDirection::Forward,

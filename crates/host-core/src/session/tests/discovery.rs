@@ -167,6 +167,51 @@ async fn task071_owned_compaction_reports_only_actual_active_operation() {
     );
 }
 
+#[tokio::test]
+async fn missing_delegation_origin_keeps_shared_history_intact() {
+    let f = setup(
+        Arc::new(Resources {
+            model: model(vec![final_events("no tool was invoked")]),
+            tools: ToolSet::default(),
+        }),
+        |inner| inner,
+    );
+    send(&f, "ordinary request");
+    until(&f, |s| s.runner.completed.len() == 1).await;
+    let (turn_id, records, revision) = {
+        let s = f.session.lock();
+        (
+            s.runner.last_visible_result.clone().unwrap(),
+            s.transcript.records.clone().unwrap(),
+            s.runner_revision,
+        )
+    };
+    assert!(!records.is_empty());
+    let association = DelegationAssociation {
+        parent: f.session.session_ref(),
+        origin: ToolCallRef {
+            turn_id,
+            tool_call_id: "missing".parse().unwrap(),
+        },
+        child: SessionRef {
+            agent_id: f.session.agent_id(),
+            session_id: SessionId::new().unwrap(),
+        },
+        name: None,
+        task_message_id: MessageId::new().unwrap(),
+        parent_task_message_id: None,
+        terminal: None,
+    };
+    f.session
+        .record_delegation_owned(&association.origin, &association);
+    let s = f.session.lock();
+    assert!(Arc::ptr_eq(
+        &records,
+        s.transcript.records.as_ref().unwrap()
+    ));
+    assert_eq!(s.runner_revision, revision);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn settled_delegation_updates_outcome_and_saves_typed_notice() {
     let call = "delayed-start";
@@ -234,23 +279,19 @@ async fn settled_delegation_updates_outcome_and_saves_typed_notice() {
     };
     let task_message_id = MessageId::new().unwrap();
     let initial = crate::DelegationAssociation {
-        root: None,
         parent: parent_ref,
         origin: origin.clone(),
         child: child_ref.clone(),
         name: Some("worker".into()),
         task_message_id: task_message_id.clone(),
-        outcome: None,
-        terminal_turn_id: None,
+        parent_task_message_id: None,
         terminal: None,
     };
     parent.session.record_delegation_owned(&origin, &initial);
     let id = TurnId::new().unwrap();
     let terminal = crate::DelegationAssociation {
-        outcome: Some(TurnOutcome::Completed),
-        terminal_turn_id: Some(id.clone()),
         terminal: Some(DelegationTerminal::Executed {
-            turn_id: id,
+            turn_id: id.clone(),
             outcome: TurnOutcome::Completed,
         }),
         ..initial.clone()
@@ -259,20 +300,17 @@ async fn settled_delegation_updates_outcome_and_saves_typed_notice() {
     // A delayed admission confirmation cannot retract the terminal result.
     parent.session.record_delegation_owned(&origin, &initial);
     let conflicting = crate::DelegationAssociation {
-        terminal_turn_id: Some(TurnId::new().unwrap()),
+        terminal: Some(DelegationTerminal::Executed {
+            turn_id: TurnId::new().unwrap(),
+            outcome: TurnOutcome::Failed,
+        }),
         ..initial
     };
     parent
         .session
         .record_delegation_owned(&origin, &conflicting);
-    let mut legacy = serde_json::to_value(&terminal).unwrap();
-    legacy.as_object_mut().unwrap().remove("terminal_turn_id");
-    assert!(
-        serde_json::from_value::<crate::DelegationAssociation>(legacy)
-            .unwrap()
-            .terminal_turn_id
-            .is_none()
-    );
+    assert_eq!(terminal.terminal_turn_id(), Some(&id));
+    assert_eq!(terminal.outcome(), Some(TurnOutcome::Completed));
     assert_eq!(
         parent
             .session

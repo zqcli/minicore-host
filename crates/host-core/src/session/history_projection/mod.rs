@@ -30,19 +30,60 @@ use std::{
     sync::Arc,
 };
 
-/// Count serialized bytes without building a second copy of the response.
-pub(crate) struct JsonByteBudget(pub(crate) usize);
-impl std::io::Write for JsonByteBudget {
+/// Count encoded bytes without allocating a second response buffer.
+pub(crate) struct LimitedByteCounter {
+    limit: usize,
+    used: usize,
+}
+
+impl LimitedByteCounter {
+    pub(crate) const fn new(limit: usize) -> Self {
+        Self { limit, used: 0 }
+    }
+
+    pub(crate) const fn used(&self) -> usize {
+        self.used
+    }
+
+    pub(crate) const fn remaining(&self) -> usize {
+        self.limit - self.used
+    }
+}
+
+impl std::io::Write for LimitedByteCounter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_sub(bytes.len())
-            .ok_or(std::io::ErrorKind::FileTooLarge)?;
+        if bytes.len() > self.remaining() {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        self.used += bytes.len();
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// `None` means the byte limit was exceeded; preserve serialization failures.
+pub(crate) fn measure_json_bounded<T: serde::Serialize>(
+    value: &T,
+    limit: usize,
+) -> Result<Option<usize>, serde_json::Error> {
+    let mut counter = LimitedByteCounter::new(limit);
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => Ok(Some(counter.used())),
+        Err(e) if e.io_error_kind() == Some(std::io::ErrorKind::WriteZero) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[test]
+fn bounded_json_counts_escaped_bytes_and_preserves_encoding_errors() {
+    let value = "中\n\"";
+    let bytes = serde_json::to_vec(value).unwrap().len();
+    assert_eq!(measure_json_bounded(&value, bytes).unwrap(), Some(bytes));
+    assert_eq!(measure_json_bounded(&value, bytes - 1).unwrap(), None);
+    let invalid_key = BTreeMap::from([((1, 2), true)]);
+    assert!(measure_json_bounded(&invalid_key, usize::MAX).is_err());
 }
 
 #[derive(Clone, Copy)]

@@ -569,6 +569,7 @@ async fn compaction_repeated_durable_coverage_reloads_without_touching_raw_histo
         .history_read(
             &fixture.connection.caller(),
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 cursor: None,
                 limit: 100,
                 direction: HistoryDirection::Forward,
@@ -2164,6 +2165,7 @@ async fn automatic_compaction_preserves_bound_input_positions_and_cold_snapshot(
     assert_eq!(model.utility_calls.load(Ordering::SeqCst), 1);
 
     let request = HistoryReadRequest {
+        anchor_turn_id: None,
         cursor: None,
         limit: 100,
         direction: HistoryDirection::Forward,

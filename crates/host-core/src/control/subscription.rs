@@ -6,6 +6,7 @@ use crate::observation::{
     ActivityEvent, MAX_AUTOMATION_FRAME_BYTES, MAX_AUTOMATION_SUB_BYTES, MAX_AUTOMATION_SUB_EVENTS,
     ObservationEvent, ObservationNotification, StateEvent,
 };
+use crate::session::history_projection::measure_json_bounded;
 use minicore_host_protocol::{
     DelegationAssociation, DelegationSnapshot, EventCategory, Fault, FaultKind, ResyncRequired,
     SubscribeRequest, SubscriptionId, SubscriptionPush, SubscriptionScope,
@@ -239,31 +240,17 @@ impl Receiver {
 
 /// Count the JSON push without allocating or copying oversized event bodies.
 fn event_bytes(id: &SubscriptionId, event: &ObservationEvent) -> Result<usize, Fault> {
-    struct Counter(usize);
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > MAX_AUTOMATION_FRAME_BYTES - self.0 {
-                return Err(std::io::ErrorKind::FileTooLarge.into());
-            }
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut size = Counter(0);
     let push = SubscriptionPush {
         subscription_id: id.clone(),
         event,
     };
-    serde_json::to_writer(&mut size, &push).map_err(|_| {
-        Fault::new(
+    match measure_json_bounded(&push, MAX_AUTOMATION_FRAME_BYTES) {
+        Ok(Some(bytes)) => Ok(bytes),
+        Ok(None) | Err(_) => Err(Fault::new(
             FaultKind::HostObservationResyncRequired,
             "automation event cannot be encoded within its frame limit",
-        )
-    })?;
-    Ok(size.0)
+        )),
+    }
 }
 
 #[derive(Default)]

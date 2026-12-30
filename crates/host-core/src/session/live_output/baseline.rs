@@ -23,6 +23,25 @@ impl SessionController {
             ));
         }
         let (mut initial, mut watermarks) = (Vec::new(), Vec::new());
+        let missing_turn = || {
+            err(
+                FaultKind::SessionTurnNotFound,
+                "Turn is not held by this Session",
+            )
+        };
+        if !states && !outputs {
+            if let Some(id) = turn
+                && !state.runner.completed.contains_key(id)
+                && state
+                    .runner
+                    .active
+                    .as_ref()
+                    .is_none_or(|a| &a.info.id != id)
+            {
+                return Err(missing_turn());
+            }
+            return Ok((initial, watermarks));
+        }
         if states && turn.is_none() {
             initial.push(StateEvent::Session {
                 source: self.identity(),
@@ -69,9 +88,7 @@ impl SessionController {
         // Only Turns whose live streams were evicted need a transcript projection.
         // Borrow their entries in append order for this subscription, never the bodies.
         let mut retained = HashMap::new();
-        if (states || outputs)
-            && let Some(records) = state.transcript.records.as_deref()
-        {
+        if let Some(records) = state.transcript.records.as_deref() {
             for info in turns.clone() {
                 if let Some(obs) = state.live_output.turns.get(&info.id)
                     && obs.tools.is_empty()
@@ -104,10 +121,7 @@ impl SessionController {
             )?;
         }
         if !found {
-            return Err(err(
-                FaultKind::SessionTurnNotFound,
-                "Turn is not held by this Session",
-            ));
+            return Err(missing_turn());
         }
         if let Some(policy) = policy {
             for state in &mut initial {

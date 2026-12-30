@@ -306,7 +306,6 @@ impl Host {
         MessageSource::agent_with(
             sender_ref.clone(),
             AgentSenderContext {
-                member: None,
                 agent_name,
                 role,
                 relation: Some(relation),
@@ -365,20 +364,20 @@ fn compute_agent_relation(
     receiver_facts: Option<&crate::session::SessionSenderFacts>,
 ) -> AgentMessageRelation {
     if receiver_facts
-        .and_then(|facts| facts.delegated_by.as_ref())
+        .and_then(|facts| facts.active_delegation_caller.as_ref())
         .is_some_and(|parent| parent == sender_ref)
     {
         return AgentMessageRelation::Parent;
     }
     if sender_facts
-        .and_then(|facts| facts.delegated_by.as_ref())
+        .and_then(|facts| facts.active_delegation_caller.as_ref())
         .is_some_and(|parent| parent == receiver_ref)
     {
         return AgentMessageRelation::Child;
     }
     if let (Some(left), Some(right)) = (
-        sender_facts.and_then(|s| s.delegated_by.as_ref()),
-        receiver_facts.and_then(|s| s.delegated_by.as_ref()),
+        sender_facts.and_then(|s| s.active_delegation_caller.as_ref()),
+        receiver_facts.and_then(|s| s.active_delegation_caller.as_ref()),
     ) && left == right
     {
         return AgentMessageRelation::Peer;

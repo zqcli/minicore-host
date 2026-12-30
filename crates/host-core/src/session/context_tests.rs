@@ -605,7 +605,6 @@ fn scripted_fixture(
             prompt_inheritance: Default::default(),
             effective_config: SessionConfig::from_agent(&config, &SessionOverrides::default())
                 .unwrap(),
-            parent: None,
             created_by_session_id: None,
             closed: None,
             binding_revision: 0,
@@ -1751,6 +1750,7 @@ async fn missing_driver_keeps_cold_history_readable_but_rejects_execution() {
         .history_read(
             &caller,
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 cursor: None,
                 limit: 32,
                 direction: HistoryDirection::Forward,
@@ -2465,6 +2465,7 @@ async fn external_occupancy_uses_only_reports_and_survives_reopen_until_model_ch
         .history_read(
             &caller,
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 cursor: None,
                 limit: 32,
                 direction: HistoryDirection::Forward,

@@ -41,12 +41,7 @@ impl AutomationPolicy {
                 .is_none_or(|c| self.allows_session_ref(c))
     }
     pub(crate) fn allows_association(&self, association: &DelegationAssociation) -> bool {
-        self.allows_session_ref(&association.child)
-            && self.allows_session_ref(&association.parent)
-            && association
-                .root
-                .as_ref()
-                .is_none_or(|r| self.allows_session_ref(r))
+        self.allows_session_ref(&association.child) && self.allows_session_ref(&association.parent)
     }
     pub(crate) fn project_delegation_option(&self, value: &mut Option<Box<DelegationAssociation>>) {
         if value.as_ref().is_some_and(|a| !self.allows_association(a)) {

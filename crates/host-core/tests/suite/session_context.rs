@@ -576,7 +576,6 @@ fn seed(path: &Path, pairs: usize, automatic: bool) -> (SessionRef, PathBuf) {
                     &SessionOverrides::default(),
                 )
                 .unwrap(),
-                parent: None,
                 created_by_session_id: None,
                 closed: None,
                 binding_revision: 0,
@@ -1404,6 +1403,7 @@ async fn incomplete_model_output_is_not_complete_context_history_and_reclaimed_i
             &caller,
             &SessionTarget::from(&target),
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 direction: minicore_host_protocol::HistoryDirection::Forward,
                 cursor: None,
                 limit: 100,

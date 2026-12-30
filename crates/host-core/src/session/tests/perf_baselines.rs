@@ -38,7 +38,7 @@ fn seed_session_with_messages(count: usize) -> Fixture {
     fixture
 }
 
-fn attach_active_turn(session: &Arc<SessionController>, turn_id: &TurnId) {
+fn attach_active_turn(session: &Arc<SessionController>, turn_id: &TurnId) -> crate::TurnCapability {
     let binding = crate::PreparedTurnBinding::new(
         session,
         crate::TurnSource {
@@ -112,6 +112,38 @@ fn attach_active_turn(session: &Arc<SessionController>, turn_id: &TurnId) {
         pending_interaction: None,
         approval_active: None,
     });
+    binding.capability()
+}
+
+#[tokio::test]
+async fn finished_discards_only_the_matching_target_and_turn_drop_releases_the_rest() {
+    use crate::turn_binding::ApprovedAgentTarget;
+    use minicore_host_runtime::tools::ToolResultOutcome;
+
+    let f = seed_session_with_messages(0);
+    let turn_id = TurnId::new().unwrap();
+    let capability = attach_active_turn(&f.session, &turn_id);
+    let ids = ["interrupted", "other", "unobserved"].map(|id| ToolCallId::new(id).unwrap());
+    for id in &ids {
+        capability.record_approved_agent_target(id, ApprovedAgentTarget::Children(Vec::new()));
+    }
+    let finish = |turn_id, call_id| {
+        runner::interaction::SessionToolHost {
+            session: f.session.clone(),
+            turn_id,
+        }
+        .observe(ToolBatchEvent::Finished {
+            call_id,
+            outcome: ToolResultOutcome::Cancelled,
+            output_bytes: 0,
+        });
+    };
+    finish(TurnId::new().unwrap(), ids[1].clone());
+    finish(turn_id, ids[0].clone());
+    assert!(capability.take_approved_agent_target(&ids[0]).is_none());
+    assert!(capability.take_approved_agent_target(&ids[1]).is_some());
+    drop(f.session.lock().runner.active.take());
+    assert!(capability.take_approved_agent_target(&ids[2]).is_none());
 }
 
 #[tokio::test]
@@ -279,7 +311,6 @@ async fn perf_request_preparation_and_provenance_baseline() {
                         agent_id: AgentId::new().unwrap(),
                         session_id: SessionId::new().unwrap(),
                     },
-                    member: Some("worker-1".into()),
                     agent_name: Some("Coder".into()),
                     role: Some("engineer".into()),
                     relation: Some(AgentMessageRelation::Child),

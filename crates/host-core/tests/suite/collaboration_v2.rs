@@ -334,7 +334,7 @@ async fn fixed_sessions_keep_identity_across_restart_and_close_authority_follows
             .session_info_by_id(&target.session_id)
             .unwrap();
         assert_eq!(after.origin, before.origin);
-        assert!(after.delegated_by.is_none() && after.created_by_session_id.is_none());
+        assert!(after.created_by_session_id.is_none());
         assert_eq!(
             next.capability
                 .close_session_for_collaboration(target.session_id.clone())

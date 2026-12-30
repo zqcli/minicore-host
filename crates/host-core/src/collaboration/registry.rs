@@ -78,6 +78,7 @@ impl Task {
                 host_id: registry.host_id.clone(),
                 host_incarnation: registry.host_incarnation.clone(),
                 task_message_id: ctx.task_message_id.clone(),
+                parent_task_message_id: ctx.parent_task_message_id(),
                 operation_id: ctx.operation_id.clone(),
                 revision: 0,
                 caller: ctx.caller.clone(),
@@ -207,6 +208,14 @@ impl CollaborationRegistry {
             .filter(|s| seen.insert(&s.target.session_id))
             .map(|s| (s.task_message_id.clone(), s.target.clone()))
             .collect()
+    }
+    pub(crate) fn has_active_edge_between(&self, a: &SessionId, b: &SessionId) -> bool {
+        self.lock().tasks.iter().any(|t| {
+            t.snapshot.is_some()
+                && t.active()
+                && ((t.caller() == Some(a) && t.target.as_ref() == Some(b))
+                    || (t.caller() == Some(b) && t.target.as_ref() == Some(a)))
+        })
     }
     pub fn active_outgoing_for_target(
         &self,
@@ -385,6 +394,57 @@ pub(super) mod tests {
             }
         }
         assert!(sub.recv().now_or_never().is_none());
+    }
+
+    #[test]
+    fn active_edge_requires_accepted_unsettled_work_and_matches_either_direction() {
+        let reg = registry();
+        let (a, b, c) = (session(), session(), session());
+        let edge = |from: &SessionRef, to: &SessionRef| {
+            reg.has_active_edge_between(&from.session_id, &to.session_id)
+        };
+        let reserved = reg.reserve(params(&a, &b)).unwrap();
+        assert!(!edge(&a, &b) && !edge(&b, &a));
+        let task = reg.confirm_queued(reserved, b.clone(), Timestamp::now());
+        assert!(edge(&a, &b) && edge(&b, &a));
+        assert!(!edge(&a, &c) && !edge(&c, &b));
+        reg.settle_dropped(vec![dropped(task.task_message_id, &b)]);
+        assert!(!edge(&a, &b) && !edge(&b, &a));
+    }
+
+    #[test]
+    fn nested_snapshots_keep_the_immediate_parent_task_through_settlement() {
+        let reg = registry();
+        let (a, b, c, d) = (session(), session(), session(), session());
+        let mut parent = None;
+        for (caller, target, grant) in [(&a, &b, true), (&b, &c, true), (&c, &d, false)] {
+            let mut request = params(caller, target);
+            request.caller_context = parent;
+            request.allow_delegation = Some(grant);
+            request.origin = Some(ToolCallRef {
+                turn_id: TurnId::new().unwrap(),
+                tool_call_id: "delegate".parse().unwrap(),
+            });
+            let expected = request
+                .caller_context
+                .as_ref()
+                .map(|ctx| ctx.task_message_id.clone());
+            let reservation = reg.reserve(request).unwrap();
+            parent = Some(reservation.context().clone());
+            let queued = reg.confirm_queued(reservation, target.clone(), Timestamp::now());
+            assert_eq!(queued.parent_task_message_id, expected);
+            let active = queued.to_association().unwrap();
+            assert_eq!(active.parent_task_message_id, expected);
+            assert!(active.terminal.is_none());
+            if !grant {
+                let task = queued.task_message_id;
+                reg.settle_dropped(vec![dropped(task.clone(), target)]);
+                let settled = reg.task_snapshot(&task).unwrap().to_association().unwrap();
+                assert_eq!(settled.parent_task_message_id, expected);
+                assert!(settled.fault().is_some());
+                assert!(settled.outcome().is_none() && settled.terminal_turn_id().is_none());
+            }
+        }
     }
 
     #[test]

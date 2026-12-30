@@ -6,7 +6,7 @@ use minicore_host_runtime::model::AssistantPart;
 
 pub(crate) struct SessionSenderFacts {
     pub(crate) role: String,
-    pub(crate) delegated_by: Option<SessionRef>,
+    pub(crate) active_delegation_caller: Option<SessionRef>,
 }
 
 impl SessionController {
@@ -15,7 +15,7 @@ impl SessionController {
         let context = s.runner.active.as_ref().and_then(|a| a.delegation.as_ref());
         SessionSenderFacts {
             role: s.info.config.role.name.clone(),
-            delegated_by: context.and_then(|d| d.caller.clone()),
+            active_delegation_caller: context.and_then(|d| d.caller.clone()),
         }
     }
     pub(crate) fn active_delegation_context(&self, turn_id: &TurnId) -> Option<DelegationContext> {
@@ -28,10 +28,8 @@ impl SessionController {
             .clone()
     }
     pub(super) fn projected_delegation(s: &SessionState) -> Option<Box<DelegationAssociation>> {
-        let active = s.runner.active.as_ref()?;
-        let d = active.delegation.as_ref()?;
+        let d = s.runner.active.as_ref()?.delegation.as_ref()?;
         Some(Box::new(DelegationAssociation {
-            root: None,
             parent: d.caller.clone()?,
             origin: d.origin.clone()?,
             child: SessionRef {
@@ -40,8 +38,7 @@ impl SessionController {
             },
             name: d.label.clone(),
             task_message_id: d.task_message_id.clone(),
-            outcome: active.info.outcome,
-            terminal_turn_id: None,
+            parent_task_message_id: d.parent_task_message_id(),
             terminal: None,
         }))
     }
@@ -184,22 +181,11 @@ impl SessionController {
             if let Some(cur) = delegations.iter_mut().find(|d| {
                 d.child == association.child && d.task_message_id == association.task_message_id
             }) {
-                if cur.terminal_turn_id.is_some()
-                    && association.terminal_turn_id.is_some()
-                    && cur.terminal_turn_id != association.terminal_turn_id
-                {
+                // A late admission or duplicate settlement cannot retract a terminal.
+                if cur.terminal.is_some() || association.terminal.is_none() {
                     return false;
                 }
-                let before = cur.clone();
-                cur.outcome = cur.outcome.or(association.outcome);
-                if cur.terminal_turn_id.is_none() {
-                    cur.terminal_turn_id
-                        .clone_from(&association.terminal_turn_id);
-                }
-                if cur.terminal.is_none() {
-                    cur.terminal.clone_from(&association.terminal);
-                }
-                return *cur != before;
+                cur.terminal.clone_from(&association.terminal);
             } else {
                 delegations.push(association.clone());
             }
@@ -228,28 +214,25 @@ impl SessionController {
                     .get(&origin.turn_id)
                     .map(|r| r.info.load_id.clone())
             });
+        let record_changed = s.transcript.records.as_mut().is_some_and(|rows| {
+            let pos = rows.iter().position(|r| {
+                matches!(
+                    &r.entry,
+                    HistoryEntry::Runtime {
+                        turn_id,
+                        item: HistoryItem::ToolResult(res),
+                        ..
+                    } if turn_id == &origin.turn_id
+                        && res.call_id.as_str() == origin.tool_call_id.as_str()
+                )
+            });
+            pos.is_some_and(|i| f(&mut Arc::make_mut(rows)[i].delegations))
+        });
         let mut data = if let Some(rec) = s
             .live_output
             .tool_mut(&origin.turn_id, &origin.tool_call_id)
         {
             let live_changed = f(&mut rec.data.state.delegations);
-            let record_pos = s.transcript.records.as_deref().and_then(|rows| {
-                rows.iter().position(|r| {
-                    matches!(
-                        &r.entry,
-                        HistoryEntry::Runtime {
-                            turn_id,
-                            item: HistoryItem::ToolResult(res),
-                            ..
-                        } if turn_id == &origin.turn_id
-                            && res.call_id.as_str() == origin.tool_call_id.as_str()
-                    )
-                })
-            });
-            let record_changed = record_pos.is_some_and(|pos| {
-                let rows = s.transcript.records.as_mut().expect("located row");
-                f(&mut Arc::make_mut(rows)[pos].delegations)
-            });
             if !live_changed && !record_changed {
                 return;
             }
@@ -262,11 +245,7 @@ impl SessionController {
             rec.data.state.runner_revision = rev;
             rec.data.state.clone()
         } else {
-            let Some(rows) = s.transcript.records.as_mut() else {
-                return;
-            };
-            let Some(row) = Arc::make_mut(rows).iter_mut().find(|r| matches!(&r.entry, HistoryEntry::Runtime { turn_id, item: HistoryItem::ToolResult(res), .. } if turn_id == &origin.turn_id && res.call_id.as_str() == origin.tool_call_id.as_str())) else { return; };
-            if !f(&mut row.delegations) {
+            if !record_changed {
                 return;
             }
             self.publish(&mut s);

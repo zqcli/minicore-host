@@ -1,5 +1,5 @@
 use super::*;
-use crate::session::history_projection::JsonByteBudget;
+use crate::session::history_projection::LimitedByteCounter;
 use crate::{AgentSummary, SessionListPage, SessionListRequest};
 
 const MAX_AUTOMATION_LIST_BYTES: usize = 768 * 1024;
@@ -67,7 +67,7 @@ impl AgentOwner {
         });
         let mut items = Vec::new();
         let mut next_cursor = None;
-        let mut budget = JsonByteBudget(MAX_AUTOMATION_LIST_BYTES);
+        let mut budget = LimitedByteCounter::new(MAX_AUTOMATION_LIST_BYTES);
         for child in children {
             let Some(summary) = child.summary_for(caller, method)? else {
                 continue;
@@ -94,7 +94,7 @@ impl AgentOwner {
                     .map_err(list_encoding_failed)?;
                 }
                 full = match serde_json::to_writer(&mut budget, &summary) {
-                    Ok(()) => budget.0 < items.len(), // one comma per preceding item
+                    Ok(()) => budget.remaining() < items.len(), // one comma per preceding item
                     Err(e) if e.is_io() => true,
                     Err(e) => return Err(list_encoding_failed(e)),
                 };

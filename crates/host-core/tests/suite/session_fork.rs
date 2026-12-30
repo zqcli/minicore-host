@@ -214,6 +214,7 @@ async fn history(
         caller,
         &SessionTarget::from(target),
         &HistoryReadRequest {
+            anchor_turn_id: None,
             cursor: None,
             limit: 1000,
             direction: HistoryDirection::Forward,
@@ -317,7 +318,7 @@ async fn memory_copy_keeps_selected_native_context_but_starts_fresh_execution_an
         }
     );
     assert_eq!(info.first_user_preview.as_deref(), Some("first path"));
-    assert!(info.delegated_by.is_none());
+    assert!(info.created_by_session_id.is_none());
     assert_eq!(
         info.config,
         host.session_info(&caller, &SessionTarget::from(&source))
@@ -470,7 +471,7 @@ async fn persistent_copy_survives_restart_and_source_deletion_without_recounting
     let record: SessionRecord =
         serde_json::from_slice(&std::fs::read(child_dir.join("session.json")).unwrap()).unwrap();
     assert!(record.data.inherited_history_len > 0);
-    assert!(record.data.parent.is_none());
+    assert!(record.data.created_by_session_id.is_none());
     assert!(
         serde_json::to_value(&record.data)
             .unwrap()
@@ -948,7 +949,7 @@ async fn retired_memory_usage_survives_without_an_earlier_query() {
         drop(host);
         let ledger = std::fs::read_to_string(usage_dir.join("index.json")).unwrap();
         let index: serde_json::Value = serde_json::from_str(&ledger).unwrap();
-        assert_eq!(index["schema_version"], 8);
+        assert_eq!(index["schema_version"], 9);
         assert!(!ledger.contains("private first") && !ledger.contains("private second"));
         assert!(!ledger.contains("private runtime-only title"));
         let reopened = open(directory.path(), resources).await;
@@ -1187,7 +1188,7 @@ async fn first_title_update_after_reopen_advances_the_persisted_usage_clock() {
         || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&index).unwrap()).unwrap();
     let mut saved = read();
     let key = target.session_id.to_string();
-    assert_eq!(saved["schema_version"], 8);
+    assert_eq!(saved["schema_version"], 9);
     saved["sessions"][&key]["metadata_revision"] = 90_000.into();
     std::fs::write(&index, serde_json::to_vec(&saved).unwrap()).unwrap();
 
@@ -1328,6 +1329,7 @@ async fn corrupt_and_unsupported_usage_index_fail_explicitly_without_overwriting
         b"{not valid json".as_slice(),
         br#"{"schema_version":4,"sessions":{},"model_rollups":[],"tool_rollups":[]}"#.as_slice(),
         br#"{"schema_version":5,"sessions":{},"model_rollups":[],"tool_rollups":[]}"#.as_slice(),
+        br#"{"schema_version":8,"sessions":{},"model_rollups":[],"tool_rollups":[]}"#.as_slice(),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let (resources, _) = resources();

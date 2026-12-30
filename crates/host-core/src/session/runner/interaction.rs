@@ -57,7 +57,20 @@ impl minicore_host_runtime::tools::ToolBatchHost for SessionToolHost {
         }))
     }
     fn observe(&self, event: minicore_host_runtime::tools::ToolBatchEvent) {
-        self.session.observe_tool_event(&self.turn_id, event);
+        use minicore_host_runtime::tools::ToolBatchEvent;
+        match event {
+            ToolBatchEvent::Started { .. } => self.session.observe_tool_event(&self.turn_id, event),
+            ToolBatchEvent::Finished { call_id, .. } => {
+                // Dispatch normally consumes the frozen target. Rejected calls skip it.
+                let state = self.session.lock();
+                if let Some(active) = state.runner.active.as_ref()
+                    && active.info.id == self.turn_id
+                    && active.binding_revision == state.binding.binding_revision
+                {
+                    active._activation.discard_agent_target(&call_id);
+                }
+            }
+        }
     }
     fn on_tool_decided(
         &self,

@@ -297,6 +297,7 @@ async fn exercise_approval(mode: ApprovalMode, round_trip: bool) {
                     (true, 5) => ("unchanged", "send", "children"),
                     (true, 6) => ("retry-alias", "send", "worker"),
                     (true, 7) => ("reordered", "send", "children"),
+                    (true, 8) => ("denied", "send", "children"),
                     _ => return Ok(Box::pin(futures_util::stream::pending()) as ModelStream),
                 };
                 let args = json!({"action":action,"target":target,"text":"private"});
@@ -506,7 +507,7 @@ async fn exercise_approval(mode: ApprovalMode, round_trip: bool) {
         .await
         .unwrap()
     };
-    let approve = |interaction_id| {
+    let answer = |interaction_id, decision| {
         host.answer_interaction(
             &caller,
             InteractionAnswerRequest {
@@ -514,11 +515,12 @@ async fn exercise_approval(mode: ApprovalMode, round_trip: bool) {
                 operation_id: OperationId::new().unwrap(),
                 binding: BindingExpectation::Current {},
                 interaction_id,
-                decision: ApprovalDecision::AllowOnce,
+                decision,
             },
         )
         .unwrap();
     };
+    let approve = |id| answer(id, ApprovalDecision::AllowOnce);
     let mut next_result = async |id: &str, expected: ToolResultOutcome| {
         let (turn, request) = timeout(Duration::from_secs(5), turns.recv())
             .await
@@ -698,6 +700,18 @@ async fn exercise_approval(mode: ApprovalMode, round_trip: bool) {
     assert_eq!(after_order, vec![other.clone(), worker.clone()]);
     approve(id);
     next_result("reordered", ToolResultOutcome::Success).await;
+    check_queues(3, 2);
+    // A denied broadcast never reaches dispatch. Its targets must already be
+    // gone by the next request, while this same capability is still active.
+    let (id, _) = pending("denied").await;
+    answer(id, ApprovalDecision::Deny);
+    next_result("denied", ToolResultOutcome::Denied).await;
+    lead_turn.check_active().unwrap();
+    assert!(
+        lead_turn
+            .take_approved_agent_target(&ToolCallId::new("denied").unwrap())
+            .is_none()
+    );
     check_queues(3, 2);
     let auto = crate::runtime_resources::approval_policy(
         ApprovalMode::Auto,

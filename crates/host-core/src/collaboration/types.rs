@@ -27,6 +27,12 @@ pub struct DelegationContext {
     pub allow_delegation: bool,
 }
 
+impl DelegationContext {
+    pub(crate) fn parent_task_message_id(&self) -> Option<MessageId> {
+        self.ancestor_tasks.last().map(|(id, _)| id.clone())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueuedDelegation {
     pub context: DelegationContext,

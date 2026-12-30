@@ -63,6 +63,7 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
         .history_read_with_cursor(
             &caller,
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 direction: HistoryDirection::Forward,
                 cursor: None,
                 limit: 100,
@@ -124,6 +125,7 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
         .history_read(
             &caller,
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 direction: HistoryDirection::Forward,
                 cursor,
                 limit: 1,
@@ -179,6 +181,7 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
         .history_read(
             &caller,
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 direction: HistoryDirection::Forward,
                 cursor: None,
                 limit: 100,

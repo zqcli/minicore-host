@@ -8,6 +8,7 @@ async fn read(fixture: &Fixture) -> Vec<HistoryItemData> {
         .history_read(
             &fixture.connection.caller(),
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 direction: minicore_host_protocol::HistoryDirection::Forward,
                 cursor: None,
                 limit: 100,
@@ -176,6 +177,7 @@ async fn cold_page(
         .history_read(
             &fixture.connection.caller(),
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 direction,
                 cursor,
                 limit,
@@ -187,12 +189,110 @@ async fn cold_page(
 }
 
 #[tokio::test]
+async fn turn_anchor_pages_from_each_edge_of_a_multi_record_turn() {
+    let fixture = setup(
+        Arc::new(Resources {
+            model: model(vec![
+                final_events("a"),
+                final_events("b"),
+                final_events("c"),
+            ]),
+            tools: ToolSet::default(),
+        }),
+        |journal| journal,
+    );
+    for (i, prompt) in ["first", "middle", "last"].into_iter().enumerate() {
+        send(&fixture, prompt);
+        until(&fixture, |s| {
+            s.runner.completed.len() == i + 1 && s.runner.active.is_none()
+        })
+        .await;
+    }
+    let caller = fixture.connection.caller();
+    let session = &fixture.session;
+    let rows = records(&fixture);
+    let turn = rows[3].entry.turn_id().unwrap();
+    for (direction, first, second) in [
+        (HistoryDirection::Forward, 3..5, 5..7),
+        (HistoryDirection::Backward, 4..6, 2..4),
+    ] {
+        let mut request = HistoryReadRequest {
+            anchor_turn_id: Some(turn.clone()),
+            direction,
+            cursor: None,
+            limit: 2,
+        };
+        let page = session.history_read(&caller, &request).await.unwrap().data;
+        assert_eq!(page.upper_bound, 9);
+        assert!(page.items.iter().map(|r| r.position).eq(first));
+        assert!(page.items.iter().all(|r| r.turn_id.as_ref() == Some(turn)));
+        request.cursor = Some(page.next_cursor.unwrap());
+        let error = session.history_read(&caller, &request).await.unwrap_err();
+        assert_eq!(error.kind(), Some(FaultKind::SessionHistoryCursorInvalid));
+        request.anchor_turn_id = None;
+        let page = session.history_read(&caller, &request).await.unwrap().data;
+        assert_eq!(page.upper_bound, 9);
+        assert!(page.items.iter().map(|r| r.position).eq(second));
+    }
+}
+
+#[tokio::test]
+async fn cold_turn_anchor_prefetches_and_rejects_an_inactive_turn_after_branch_selection() {
+    let (fixture, backend) = seed_cold_turns(8, None);
+    let caller = fixture.connection.caller();
+    let session = &fixture.session;
+    let rows = records(&fixture);
+    let request = HistoryReadRequest {
+        anchor_turn_id: rows[5].entry.turn_id().cloned(),
+        direction: HistoryDirection::Backward,
+        cursor: None,
+        limit: 2,
+    };
+    let page = session.history_read(&caller, &request).await.unwrap().data;
+    assert_eq!(page.upper_bound, 8);
+    assert!(page.items.iter().map(|r| r.position).eq(4..6));
+    let continuation = HistoryReadRequest {
+        cursor: Some(page.next_cursor.unwrap()),
+        anchor_turn_id: None,
+        ..request.clone()
+    };
+    let next = session.history_read(&caller, &continuation).await.unwrap();
+    assert_eq!(next.data.upper_bound, 8);
+    assert!(next.data.items.iter().map(|r| r.position).eq(2..4));
+    assert_eq!(backend.cold_native_reads(), 1);
+    session
+        .tree_select(
+            &caller,
+            SessionTreeSelectRequest {
+                binding: BindingExpectation::Current {},
+                anchor: rows[1]
+                    .entry
+                    .turn_id()
+                    .cloned()
+                    .map(minicore_host_protocol::SessionTreeAnchor::Turn),
+                edit_prompt: false,
+            },
+        )
+        .await
+        .unwrap();
+    let stale = session
+        .history_read(&caller, &continuation)
+        .await
+        .unwrap_err();
+    assert_eq!(stale.kind(), Some(FaultKind::SessionHistoryCursorInvalid));
+    let missing = session.history_read(&caller, &request).await.unwrap_err();
+    assert_eq!(missing.kind(), Some(FaultKind::SessionTurnNotFound));
+    assert_eq!(missing.message(), "Turn is not on the active history route");
+}
+
+#[tokio::test]
 async fn automation_history_bounds_encoded_bytes_from_each_edge_without_skipping_rows() {
     let (fixture, _) = seed_cold_turns(5, Some("\n".repeat(150 * 1024)));
     let connection = automation_connection(&fixture);
     let caller = connection.caller();
     for direction in [HistoryDirection::Forward, HistoryDirection::Backward] {
         let mut request = HistoryReadRequest {
+            anchor_turn_id: None,
             direction,
             cursor: None,
             limit: 5,
@@ -225,6 +325,7 @@ async fn oversized_history_record_is_an_explicit_error_only_for_automation() {
     let (fixture, _) = seed_cold_turns(1, Some("x".repeat(768 * 1024)));
     let connection = automation_connection(&fixture);
     let request = HistoryReadRequest {
+        anchor_turn_id: None,
         direction: HistoryDirection::Forward,
         cursor: None,
         limit: 1,
@@ -287,6 +388,7 @@ async fn cold_history_partial_consumption_keeps_its_cursor_and_route() {
     let (fixture, _) = seed_cold_turns(8, None);
     let caller = fixture.connection.caller();
     let read = |cursor| HistoryReadRequest {
+        anchor_turn_id: None,
         direction: HistoryDirection::Forward,
         cursor,
         limit: 4,

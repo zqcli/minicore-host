@@ -363,9 +363,8 @@ fn host_subscriptions_charge_their_own_projected_pushes() {
         "task_message_id":MessageId::new().unwrap()
     }))
     .unwrap();
-    let mut rooted = association.clone();
-    rooted.root = Some(association.child.clone());
-    rooted.child.agent_id = a.clone();
+    let mut reverse = association.clone();
+    std::mem::swap(&mut reverse.parent, &mut reverse.child);
     let mut event: ObservationEvent = serde_json::from_value(json!({
         "kind":"message.accepted", "host_id":access.host_id, "host_incarnation":access.incarnation,
         "agent_id":a, "session_id":association.parent.session_id, "message_id":MessageId::new().unwrap(),
@@ -386,7 +385,7 @@ fn host_subscriptions_charge_their_own_projected_pushes() {
         unreachable!()
     };
     data.text = "x".repeat(padding);
-    data.delegations = vec![association, rooted];
+    data.delegations = vec![association, reverse];
     assert!(push_bytes(&event) * 3 > MAX_AUTOMATION_SUB_BYTES);
     for _ in 0..3 {
         hub.publish_scoped(event.clone(), true);

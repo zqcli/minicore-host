@@ -87,6 +87,9 @@ impl Model for FixtureModel {
                 } else {
                     "received child result"
                 }),
+                ModelEvent::Usage {
+                    usage: minicore_host_runtime::model::Usage::new(10, 2, 0),
+                },
                 ModelEvent::Finish {
                     reason: ModelFinishReason::Stop,
                 },
@@ -498,6 +501,7 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
             &replacement.caller(),
             &SessionTarget::from(&root),
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 cursor: None,
                 limit: 100,
                 direction: HistoryDirection::Forward,
@@ -516,14 +520,26 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
         minicore_host_core::HistoryItemData::User { in_reply_to: Some(id), .. } if id == &launch_row.delegations[0].task_message_id)).unwrap();
     let terminal = notice_row.delegations[0].clone();
     assert_eq!(terminal.origin, launch_row.delegations[0].origin);
-    assert_eq!(terminal.outcome, Some(TurnOutcome::Completed));
+    assert_eq!(terminal.outcome(), Some(TurnOutcome::Completed));
     assert_eq!(
         terminal.terminal,
         Some(DelegationTerminal::Executed {
-            turn_id: terminal.terminal_turn_id.clone().unwrap(),
+            turn_id: terminal.terminal_turn_id().unwrap().clone(),
             outcome: TurnOutcome::Completed,
         })
     );
+    let usage = host
+        .usage_query(
+            &replacement.caller(),
+            UsageQueryRequest {
+                session: Some(root.session_id.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(usage.top_sessions.len(), 1);
+    assert_eq!(usage.top_sessions[0].delegated_tasks, 1);
     let projection = host
         .toolcall_get(
             &replacement.caller(),
@@ -578,6 +594,7 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
                 &replacement.caller(),
                 &SessionTarget::from(&child),
                 &HistoryReadRequest {
+                    anchor_turn_id: None,
                     cursor: None,
                     limit: 60,
                     direction: HistoryDirection::Backward,
@@ -653,6 +670,7 @@ async fn run_host_delegation(delete_persistent: bool, delete_root: bool) {
                 &reader.caller(),
                 &SessionTarget::from(&root),
                 &HistoryReadRequest {
+                    anchor_turn_id: None,
                     cursor: None,
                     limit: 100,
                     direction: HistoryDirection::Forward,

@@ -22,36 +22,6 @@ fn task_input(id: Option<MessageId>, text: String) -> Result<MessageInput, Fault
         in_reply_to: None,
     })
 }
-fn association(snapshot: &DelegationSnapshot) -> Option<DelegationAssociation> {
-    let outcome = snapshot.execution.outcome();
-    let terminal_turn_id = outcome.and_then(|_| snapshot.execution.turn_id().cloned());
-    let terminal = if let (Some(turn_id), Some(outcome)) = (&terminal_turn_id, outcome) {
-        Some(DelegationTerminal::Executed {
-            turn_id: turn_id.clone(),
-            outcome,
-        })
-    } else if matches!(
-        snapshot.execution,
-        DelegationExecutionStatus::NotExecuted {}
-    ) {
-        Some(DelegationTerminal::NotExecuted {
-            fault: snapshot.fault.clone()?,
-        })
-    } else {
-        None
-    };
-    Some(DelegationAssociation {
-        root: None,
-        parent: snapshot.caller.clone()?,
-        origin: snapshot.origin.clone()?,
-        child: snapshot.target.clone(),
-        name: snapshot.label.clone(),
-        task_message_id: snapshot.task_message_id.clone(),
-        outcome,
-        terminal_turn_id,
-        terminal,
-    })
-}
 
 impl Host {
     pub fn session_delegate(
@@ -197,7 +167,7 @@ impl Host {
         let snapshot = self
             .collaboration
             .confirm_queued(reservation, target, accepted_at);
-        if let Some(assoc) = association(&snapshot)
+        if let Some(assoc) = snapshot.to_association()
             && let Some(parent) = self.session_owned(&assoc.parent)
         {
             parent.record_delegation_owned(&assoc.origin, &assoc);
@@ -412,13 +382,7 @@ impl Host {
         use std::ops::ControlFlow::{Break, Continue};
         loop {
             let epoch = self.collaboration.handoff_epoch();
-            let active = |from, to| {
-                !self
-                    .collaboration
-                    .active_outgoing_for_target(from, to)
-                    .is_empty()
-            };
-            if !active(sender, target) && !active(target, sender) {
+            if !self.collaboration.has_active_edge_between(sender, target) {
                 return self.access.accept_business(caller, accept);
             }
             // Settlement advances the epoch before retiring the edge. Recheck
@@ -489,7 +453,8 @@ impl Host {
         snapshot: &DelegationSnapshot,
         input: MessageInput,
     ) -> Result<MessageAccepted, Fault> {
-        let assoc = association(snapshot)
+        let assoc = snapshot
+            .to_association()
             .ok_or_else(|| invalid("delegation has no caller or terminal facts"))?;
         let parent = self.session_owned(&assoc.parent).ok_or_else(|| {
             Fault::new(

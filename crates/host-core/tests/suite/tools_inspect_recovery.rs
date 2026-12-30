@@ -129,6 +129,7 @@ async fn history_rows(f: &Fixture, target: &SessionRef) -> Vec<Value> {
             &f.connection.caller(),
             &SessionTarget::from(target),
             &HistoryReadRequest {
+                anchor_turn_id: None,
                 direction: HistoryDirection::Forward,
                 cursor: None,
                 limit: 100,
@@ -216,7 +217,6 @@ async fn actual_child_input_and_completion_notification_keep_sources_after_resta
         &context.source,
         MessageSource::Agent {
             source,
-            member: None,
             relation: Some(AgentMessageRelation::Child),
             message_kind: Some(AgentMessageKind::Result),
             ..
@@ -257,7 +257,7 @@ async fn actual_child_input_and_completion_notification_keep_sources_after_resta
         &parent.agent_id,
     );
     notification_expected["delegations"] = json!([DelegationAssociation {
-        root: None,
+        parent_task_message_id: None,
         parent: parent.clone(),
         origin: ToolCallRef {
             turn_id: start.source.turn.turn_id.clone(),
@@ -266,8 +266,6 @@ async fn actual_child_input_and_completion_notification_keep_sources_after_resta
         child: child.clone(),
         name: Some("persistent-child".into()),
         task_message_id: child_input.message_id.clone(),
-        outcome: Some(TurnOutcome::Completed),
-        terminal_turn_id: Some(child_call.source.turn.turn_id.clone()),
         terminal: Some(DelegationTerminal::Executed {
             turn_id: child_call.source.turn.turn_id.clone(),
             outcome: TurnOutcome::Completed,

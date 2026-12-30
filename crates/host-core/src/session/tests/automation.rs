@@ -172,7 +172,7 @@ async fn agent_origin_preserves_visibility_guards_and_hides_creator() {
     let connection = automation_connection(&fixture);
     let caller = connection.caller();
     let human = session.info(&fixture.connection.caller()).unwrap();
-    assert!(human.origin.is_agent() && human.delegated_by.is_none());
+    assert!(human.origin.is_agent());
     assert_eq!(
         human.created_by_session_id.as_ref(),
         Some(&creator.session_id)
@@ -186,9 +186,6 @@ async fn agent_origin_preserves_visibility_guards_and_hides_creator() {
     }
     {
         let mut s = session.lock();
-        s.info.delegated_by = Some(creator.clone());
-        assert!(!SessionController::is_automation_visible_locked(&s));
-        s.info.delegated_by = None;
         s.binding.binding_revision = 1;
         assert!(!SessionController::is_automation_visible_locked(&s));
         s.binding.binding_revision = 0;
@@ -243,6 +240,7 @@ async fn agent_origin_preserves_visibility_guards_and_hides_creator() {
             .history_read(
                 &caller,
                 &HistoryReadRequest {
+                    anchor_turn_id: None,
                     direction: HistoryDirection::Forward,
                     cursor: None,
                     limit: 1

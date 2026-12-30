@@ -94,6 +94,7 @@ async fn duplicate_input_positions_and_received_times_match_retained_and_cold_re
     until(&fixture, |state| !state.runner.completed.is_empty()).await;
     let turn = fixture.session.turns(&caller).unwrap().remove(0).id;
     let request = HistoryReadRequest {
+        anchor_turn_id: None,
         cursor: None,
         limit: 100,
         direction: HistoryDirection::Forward,

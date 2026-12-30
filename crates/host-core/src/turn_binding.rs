@@ -155,10 +155,19 @@ impl ActivationLease {
     pub(crate) fn expire(&self) {
         self.authority.active.store(false, Ordering::SeqCst);
     }
+    pub(crate) fn discard_agent_target(&self, call_id: &ToolCallId) {
+        self.authority.discard_agent_target(call_id);
+    }
 }
 impl Drop for ActivationLease {
     fn drop(&mut self) {
         self.expire();
+        // A resolver can retain its capability after a batch is interrupted.
+        self.authority
+            .agent_targets
+            .lock()
+            .expect("agent approval mutex poisoned")
+            .clear();
     }
 }
 
@@ -181,6 +190,17 @@ struct TurnAuthority {
     owner: Weak<SessionController>,
     active: AtomicBool,
     agent_targets: Mutex<HashMap<ToolCallId, ApprovedAgentTarget>>,
+}
+impl TurnAuthority {
+    fn take_agent_target(&self, call_id: &ToolCallId) -> Option<ApprovedAgentTarget> {
+        self.agent_targets
+            .lock()
+            .expect("agent approval mutex poisoned")
+            .remove(call_id)
+    }
+    pub(crate) fn discard_agent_target(&self, call_id: &ToolCallId) {
+        let _ = self.take_agent_target(call_id);
+    }
 }
 impl InternalAuthority for TurnAuthority {
     fn check(&self) -> Result<(), Fault> {
@@ -223,11 +243,7 @@ impl TurnCapability {
         &self,
         call: &ToolCallId,
     ) -> Option<ApprovedAgentTarget> {
-        self.authority
-            .agent_targets
-            .lock()
-            .expect("agent approval mutex poisoned")
-            .remove(call)
+        self.authority.take_agent_target(call)
     }
     pub fn source(&self) -> &TurnSource {
         &self.authority.source
