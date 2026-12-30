@@ -1,7 +1,10 @@
 use std::{
     collections::BTreeSet,
+    io,
     net::SocketAddr,
-    sync::atomic::{AtomicUsize, Ordering},
+    pin::Pin,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    task::{Context, Poll},
 };
 
 use futures_util::{SinkExt, StreamExt};
@@ -15,8 +18,8 @@ use minicore_host_runtime::{
 };
 use serde_json::{Value, json};
 use tokio::{
-    io::AsyncReadExt,
-    net::{TcpListener, TcpSocket, TcpStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+    net::{TcpListener, TcpStream},
 };
 use tokio_tungstenite::{
     WebSocketStream, accept_async, client_async,
@@ -184,14 +187,62 @@ fn pool_socket(pool: &Arc<SessionPool>, socket: Socket) {
     SocketLease::new(socket, error::ResponseContext::fixture(101), Some(slot)).return_to_pool();
 }
 
+struct PartialWriteResetStream {
+    inner: TcpStream,
+    armed: Arc<AtomicBool>,
+    allow_bytes: usize,
+}
+
+impl AsyncRead for PartialWriteResetStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PartialWriteResetStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if !self.armed.load(Ordering::Acquire) {
+            return Pin::new(&mut self.inner).poll_write(cx, buf);
+        }
+        if self.allow_bytes == 0 {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "connection reset after partial frame write",
+            )));
+        }
+        let limit = buf.len().min(self.allow_bytes);
+        match Pin::new(&mut self.inner).poll_write(cx, &buf[..limit]) {
+            Poll::Ready(Ok(n)) => {
+                self.allow_bytes -= n;
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 #[tokio::test]
 async fn reset_during_reused_payload_write_has_unknown_delivery() {
-    // Bound both TCP buffers so the complete request cannot fit while the
-    // peer reads only the beginning of the frame and resets the connection.
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.set_recv_buffer_size(4096).unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let listener = socket.listen(1).unwrap();
+    // Deliver a real 128-byte WebSocket frame prefix to the peer and then
+    // deterministically fail the next write with ConnectionReset regardless of
+    // platform loopback socket buffer sizing (Windows ignores small SO_SNDBUF).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let model = model(addr);
     let server = tokio::spawn(async move {
@@ -201,22 +252,22 @@ async fn reset_during_reused_payload_write_has_unknown_delivery() {
         let mut prefix = [0; 128];
         ws.get_mut().read_exact(&mut prefix).await.unwrap();
         assert_eq!(prefix[0], 0x81); // FIN + text
-        ws.get_ref().set_zero_linger().unwrap();
         drop(ws);
     });
-    let client = TcpSocket::new_v4().unwrap();
-    client.set_send_buffer_size(4096).unwrap();
-    let tcp: BoxStream = Box::new(client.connect(addr).await.unwrap());
-    let (socket, _) = client_async(format!("ws://{addr}/v1/responses"), tcp)
+    let armed = Arc::new(AtomicBool::new(false));
+    let stream: BoxStream = Box::new(PartialWriteResetStream {
+        inner: TcpStream::connect(addr).await.unwrap(),
+        armed: Arc::clone(&armed),
+        allow_bytes: 128,
+    });
+    let (socket, _) = client_async(format!("ws://{addr}/v1/responses"), stream)
         .await
         .unwrap();
     pool_socket(&model.websocket_pool, socket);
     call(&model, "warmup").await.outcome.unwrap();
+    armed.store(true, Ordering::Release);
     let logs = transport_logs(async {
-        let failure = call(&model, &"x".repeat(1024 * 1024))
-            .await
-            .outcome
-            .unwrap_err();
+        let failure = call(&model, &"x".repeat(4096)).await.outcome.unwrap_err();
         assert_eq!(
             failure.error().kind(),
             ModelErrorKind::RequestOutcomeUnknown
