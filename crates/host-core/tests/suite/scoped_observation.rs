@@ -1497,7 +1497,14 @@ async fn agent_scope_covers_later_direct_sessions_without_rebuilding() {
         },
         &[EventCategory::State],
     );
-    assert!(sub.result().initial_states.iter().any(|state|matches!(state,StateEvent::Session {source,..} if source.session_id==first.session_id)));
+    assert!(sub.result().initial_states.is_empty());
+    assert_eq!(
+        host.session_state(&caller, &SessionTarget::from(&first))
+            .unwrap()
+            .data
+            .status,
+        SessionStatus::Idle,
+    );
     let receipt = host
         .create_session_async(
             &caller,

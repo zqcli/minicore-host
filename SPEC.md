@@ -1,8 +1,8 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.28.1` · **Updated**: `2027-01-01`
+> - **Baseline**: `0.28.2` · **Updated**: `2027-01-01`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
-**设计基线：0.28.1｜2027-01-01。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。Host 原生支持跨 Session 通讯与单 Turn 委派，委派受理、执行和结果投递分别表达。所有 Session 遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `agent_name`、`role`、`relation` 与 `message_kind`（不再包含已废弃的 `member` 字段），Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
+**设计基线：0.28.2｜2027-01-01。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。Host 原生支持跨 Session 通讯与单 Turn 委派，委派受理、执行和结果投递分别表达。所有 Session 遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `agent_name`、`role`、`relation` 与 `message_kind`（不再包含已废弃的 `member` 字段），Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
 
 阅读主线：先确定对象和直接所有者，再看创建、输入、执行、工具结果交接与关闭，最后核对接口、观察、错误和验收。每类规则在对应章节集中定义，接口目录只维护一份；验收章节保留用于验证这些规则的场景。
 
@@ -1702,6 +1702,8 @@ type UnsubscribeRequest = {
 | output_positions | 所需输出来源的固定水位列表；每项复用原来源身份与适用关联，并提供 channel 与 end |
 
 initial_states 的混合列表使用既有 host.state、session.state、turn.state、toolcall.state 分支区分对象；这些条目是初始快照，不表示业务变化重新发生。Agent 是可选订阅范围，其所属对象按已有分支提供状态，Agent 自身基础查询仍使用 agent.get，不为此新增 agent.state。类别只选择所需观察内容；返回某个状态时仍返回完整适用载荷，不建立字段补丁。initial_states 随 state 类别返回，未选择 state 时为 []；output_positions 随 output 类别返回，未选择 output 时为 []。两者一旦返回，仍使用既有完整状态载荷和实际输出来源关联；没有对应内容的列表为 []，不夹带长历史或正文。仅订阅其他类别时观察其后续事件，需要当前状态时明确选择 state。
+
+Host 与 Agent 广域订阅的初始基线只描述当前工作：返回正在准备、运行、等待交互、暂停、阻塞、压缩、收尾等状态，或仍有排队输入／未交接结果的 Session；附实际活动 Turn、尚未完成工具状态与适用模型／未完成工具输出位置。普通空闲、已关闭且无待处理工作的 Session 及往期已完成 Turn／工具不纳入广域初始基线；未完成执行或尚待交付的委派仍按既有所有者与权限规则返回。Session 与 Turn 精确订阅保持既有留存状态和输出位置，目录及历史按既有列表和读取接口取得。初始基线中缺席不代表删除、结果成功或业务任务已结算。以上只缩小广域初始基线，不过滤后续实时匹配事件（包括进入空闲、关闭及完成的事实），也不改变授权、原先注册后采样顺序和资源限制。Automation 广域初始基线若当前工作本身仍超过单帧上限，以既有错误明确失败，不截断冒充完整。
 
 output_positions 的每项以原输出的模型／工具来源分支区分：模型沿用原 Turn 和 response_index，工具沿用原 Turn 和 tool_call_id，均保留原来源的 Host 运行与 Agent／Session 关联。LoadId 只按原来源的适用规则携带，不为历史来源补造当前驻留身份。channel 与 end 沿用 OutputDelta 的定义，end 是源端登记时的 UTF-8 字节位置，不是正文、执行结束或保存确认，也不承诺此前全部内容仍可读取；不增加另一套正文 cursor 或 StreamId。
 

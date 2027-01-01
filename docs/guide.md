@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.28.1` · **Updated**: `2027-01-01`
+> - **Baseline**: `0.28.2` · **Updated**: `2027-01-01`
 > - **Update when**: Changing `host.json`/`extensions.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -199,6 +199,15 @@ projections) or other Automations, plus read-only `session.delegations` and
 `SubscriptionScope::Host` state/delegation streams filtered to the listed
 Agents. Use a dedicated Agent to limit sharing. The grant does not sandbox the
 process, tools or delegated work.
+
+Host/Agent subscription baselines describe current work only: non-idle or
+still queued/unsettled Sessions, their active Turns, and unfinished/unsettled
+delegations. Completed history and idle Session catalogs are not replayed in
+broad subscriptions. All later matching events still arrive normally; use
+`session.list`, `session.state`, `session.delegations`, `turn.result` and
+`session.history.read` for explicit reads. The baseline remains bounded by
+1 MiB; a subscription whose push capacity is exceeded terminates and emits
+`events.resync_required`. Neither gap nor absence proves a task completed.
 
 Apply changes with `host.reload`. Existing Turns keep their bindings; new work
 uses the published generation. Disabled drivers cannot run. Tool registration

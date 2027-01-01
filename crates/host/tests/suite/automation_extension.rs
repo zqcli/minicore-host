@@ -180,9 +180,11 @@ def exercise(setup):
         forbidden('events.subscribe', scope=scope, categories=[category])
     sub = rpc('events.subscribe', scope=scope, categories=['state','message','completion'])
     subscription = sub['subscription_id']
-    assert all(s['kind'] != 'delegation.state' for s in sub['initial_states'])
-    assert {s['session_id'] for s in sub['initial_states']} == {
-        visible, setup['orphan'], memory['session_id'], saved['session_id']}
+    # Idle Sessions remain discoverable by explicit reads (checked above and
+    # below), not in a broad current-work baseline.
+    assert sub['initial_states'] == [], sub
+    for sid in (visible, setup['orphan'], memory['session_id'], saved['session_id']):
+        assert rpc('session.state', target=dict(session_id=sid))['data']['status'] == 'idle'
 
     mid = start(saved)
     accepted = event('message.accepted')
@@ -292,7 +294,8 @@ def projection(setup):
                 pass
     sub = subscribe()
     subscription = sub['subscription_id']
-    assert {s['session_id'] for s in sub['initial_states']} == ({visible, hidden[1]} if both else {visible})
+    assert sub['initial_states'] == [], sub
+    assert state()['status'] == 'idle'
     active, task = advance('listening', 'session.state', lambda s: s['data']['active_turn_id'] is not None)
     incoming = task['turn_id']
     assert active['data']['active_turn_id'] == incoming, active
@@ -315,10 +318,20 @@ def projection(setup):
     assert state()['active_turn_id'] == origin['turn_id']
     initial = baseline()
     check_task(outgoing, 'outgoing', initial)
-    assert any(finished(s) for s in initial)
+    # A is running while B has a real queued delegation. A broad
+    # Automation observer must include both only when both Agents are granted.
+    sessions = {row['session_id']: row['data'] for row in initial
+                if row['kind'] == 'session.state'}
+    assert set(sessions) == ({visible, hidden[1]} if both else {visible}), sessions
+    assert sessions[visible]['active_turn_id'] == origin['turn_id']
+    if both:
+        assert sessions[hidden[1]]['status'] == 'paused'
+        assert sessions[hidden[1]]['agent_next_turn'] or sessions[hidden[1]]['next_turn']
+    # A completed tool is not current work. Verify its authorized association
+    # on the live event and later positioned history instead.
+    assert not any(finished(s) for s in initial)
     if both:
         assert live['data']['delegations'][0]['task_message_id'] == outgoing, live
-        assert any(finished(s) and s['data']['delegations'] == live['data']['delegations'] for s in initial)
     forbidden('toolcall.get', target=target, tool=origin)
 
     _, expected = advance('outgoing_checked', 'session.state',

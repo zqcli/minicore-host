@@ -187,7 +187,7 @@ fn descendant_baseline(
     broad: bool,
     policy: Option<&AutomationPolicy>,
 ) -> Result<(Vec<StateEvent>, Vec<OutputPosition>), Fault> {
-    match s.observation_baseline(turn, states, outputs, policy) {
+    match s.observation_baseline(turn, states, outputs, policy, broad) {
         Err(f)
             if broad
                 && (f.kind() == Some(FaultKind::AgentSessionNotFound)

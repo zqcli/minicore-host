@@ -1,6 +1,7 @@
 //! Real Session owners, Runtime and (for save failure) the actual journal.
 //! Only model events and the journal acknowledgement failure are test fixtures.
 use super::*;
+use crate::StateEvent;
 use crate::backend::{JournalHistory, TestAppendFault};
 use crate::storage::testing::read_history_bytes;
 use crate::storage::{AgentData, AgentRecord, DataRoot, HostRecord, SessionData};
@@ -339,6 +340,32 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
         })
         .unwrap();
     started(&mut fixture).await;
+    // A still-running Turn whose earlier tool round finished must not expand
+    // a broad baseline by replaying its finished tools. Precise reads still do.
+    let (current, positions) = fixture
+        .session
+        .observation_baseline(None, true, true, None, true)
+        .unwrap();
+    assert!(
+        current
+            .iter()
+            .any(|item| matches!(item, StateEvent::Turn { source, .. } if source.turn_id == first))
+    );
+    assert!(
+        current
+            .iter()
+            .all(|item| !matches!(item, StateEvent::Toolcall { .. }))
+    );
+    assert!(
+        positions
+            .iter()
+            .all(|item| !matches!(item.source, OutputSource::Toolcall { .. }))
+    );
+    let (retained, _) = fixture
+        .session
+        .observation_baseline(None, true, true, None, false)
+        .unwrap();
+    assert_eq!(retained.iter().filter(|item| matches!(item, StateEvent::Toolcall { data, .. } if data.state == crate::ToolCallState::Finished)).count(), 2);
     // Inputs queued during the final response are taken by the next internal
     // Loop, after this complete empty response ends the first Runtime Loop.
     send(&fixture, MessageMode::Steer);
@@ -490,7 +517,7 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
     assert!(reasoning.has_more);
     let (states, positions) = fixture
         .session
-        .observation_baseline(Some(&first), true, true, None)
+        .observation_baseline(Some(&first), true, true, None, false)
         .unwrap();
     let model_positions: BTreeMap<_, _> = positions
         .into_iter()
@@ -545,6 +572,24 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
     started(&mut fixture).await;
     let second = fixture.session.turns(&caller).unwrap().pop().unwrap().id;
     assert_ne!(second, first);
+    let (current, positions) = fixture
+        .session
+        .observation_baseline(None, true, true, None, true)
+        .unwrap();
+    assert!(
+        current.iter().any(
+            |item| matches!(item, StateEvent::Turn { source, .. } if source.turn_id == second)
+        )
+    );
+    assert!(
+        !current
+            .iter()
+            .any(|item| matches!(item, StateEvent::Turn { source, .. } if source.turn_id == first))
+    );
+    assert!(positions.iter().all(|item| match &item.source {
+        OutputSource::Toolcall { source } => source.turn.turn_id == second,
+        OutputSource::Model { source } => source.turn.turn_id == second,
+    }));
     fixture.events[2]
         .send(ModelEvent::text_delta("new Turn complete response"))
         .unwrap();
@@ -580,8 +625,18 @@ async fn original_config_and_actual_indexes_survive_tool_only_empty_response_and
     );
     let (states, _) = fixture
         .session
-        .observation_baseline(None, true, false, None)
+        .observation_baseline(None, true, false, None, false)
         .unwrap();
+    let (current, positions) = fixture
+        .session
+        .observation_baseline(None, true, true, None, true)
+        .unwrap();
+    assert!(
+        current
+            .iter()
+            .all(|item| matches!(item, StateEvent::Session { .. }))
+    );
+    assert!(positions.is_empty());
     for state in states {
         let wire = serde_json::to_value(state).unwrap();
         assert!(wire["data"].get("config").is_none());

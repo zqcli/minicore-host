@@ -11,6 +11,7 @@ impl SessionController {
         states: bool,
         outputs: bool,
         policy: Option<&AutomationPolicy>,
+        broad: bool,
     ) -> Result<(Vec<StateEvent>, Vec<OutputPosition>), Fault> {
         let state = self.lock();
         if let Some(policy) = policy {
@@ -43,19 +44,51 @@ impl SessionController {
             return Ok((initial, watermarks));
         }
         if states && turn.is_none() {
-            initial.push(StateEvent::Session {
-                source: self.identity(),
-                data: Box::new(
-                    Self::make_snapshot(
-                        &state,
-                        &self.host_id,
-                        &self.incarnation,
-                        &state.binding.agent_id,
-                        &self.id,
-                    )
-                    .data,
-                ),
-            });
+            let data = Self::make_snapshot(
+                &state,
+                &self.host_id,
+                &self.incarnation,
+                &state.binding.agent_id,
+                &self.id,
+            )
+            .data;
+            // Broad observations describe current work. An idle-looking
+            // Session with queued input or unsettled results still matters.
+            if !broad
+                || !matches!(data.status, SessionStatus::Idle | SessionStatus::Closed)
+                || data.active_turn_id.is_some()
+                || !data.next_step.is_empty()
+                || !data.next_turn.is_empty()
+                || !data.agent_next_step.is_empty()
+                || !data.agent_next_turn.is_empty()
+                || !data.pending_interactions.is_empty()
+                || data.owned_work.result_handoff
+            {
+                initial.push(StateEvent::Session {
+                    source: self.identity(),
+                    data: Box::new(data),
+                });
+            }
+        }
+        if broad {
+            // Active Turn output and tool positions retain their usual
+            // meaning. Completed Turns belong to precise history reads.
+            if let Some(active) = &state.runner.active {
+                self.collect_turn_baseline(
+                    &state,
+                    &active.info,
+                    None,
+                    (states, outputs, true),
+                    &mut initial,
+                    &mut watermarks,
+                )?;
+            }
+            if let Some(policy) = policy {
+                for state in &mut initial {
+                    state.project_associations(policy);
+                }
+            }
+            return Ok((initial, watermarks));
         }
         let visible = (turn.is_none() && state.transcript.tree.generation() != 0).then(|| {
             let records = state
@@ -115,7 +148,7 @@ impl SessionController {
                 &state,
                 info,
                 retained.get(&info.id).map(Vec::as_slice),
-                (states, outputs),
+                (states, outputs, false),
                 &mut initial,
                 &mut watermarks,
             )?;
@@ -136,7 +169,7 @@ impl SessionController {
         state: &SessionState,
         info: &TurnInfo,
         records: Option<&[&HistoryRecord]>,
-        (states, outputs): (bool, bool),
+        (states, outputs, broad): (bool, bool, bool),
         initial: &mut Vec<StateEvent>,
         watermarks: &mut Vec<OutputPosition>,
     ) -> Result<(), Fault> {
@@ -194,6 +227,9 @@ impl SessionController {
             }
         } else {
             for (id, rec) in &obs.tools {
+                if broad && rec.data.state.state == ToolCallState::Finished {
+                    continue;
+                }
                 let t = tool_id(source.clone(), id.clone());
                 if states {
                     initial.push(StateEvent::Toolcall {

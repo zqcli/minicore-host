@@ -1,12 +1,20 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.28.1` · **Updated**: `2027-01-01`
+> - **Baseline**: `0.28.2` · **Updated**: `2027-01-01`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## [Unreleased]
+
+## [0.28.2] - 2027-01-01
+
+- Restrict Host/Agent observation baselines to current work and active Turn
+  output positions, retaining unsettled delegations. Read completed history
+  and idle Session catalogs explicitly. This intentionally changes the broad
+  initial snapshot; precise Session/Turn observations and later live pushes
+  keep their existing contract. All frame and queue limits remain unchanged.
 
 ## [0.28.1] - 2027-01-01
 

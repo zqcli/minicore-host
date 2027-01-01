@@ -100,7 +100,7 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
     assert_eq!(selection.draft.as_deref(), Some(exact.as_str()));
     let (baseline, output) = fixture
         .session
-        .observation_baseline(None, true, true, None)
+        .observation_baseline(None, true, true, None, false)
         .unwrap();
     assert!(baseline.iter().any(
         |item| matches!(item, crate::StateEvent::Turn { source, .. } if source.turn_id == first)
@@ -114,7 +114,7 @@ async fn branch_selection_changes_actual_requests_without_replaying_work() {
     }));
     let audit = fixture
         .session
-        .observation_baseline(Some(&second), true, true, None)
+        .observation_baseline(Some(&second), true, true, None, false)
         .unwrap();
     assert!(audit.0.iter().any(
         |item| matches!(item, crate::StateEvent::Turn { source, .. } if source.turn_id == second)
