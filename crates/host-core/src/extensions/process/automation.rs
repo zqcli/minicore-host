@@ -6,7 +6,7 @@ pub const MAX_AUTOMATION_OUTBOUND_BYTES: usize = 1024 * 1024;
 pub const MAX_AUTOMATION_IN_FLIGHT_REQUESTS: usize = 8;
 pub const MAX_AUTOMATION_SUBSCRIPTIONS: usize = 4;
 pub const MAX_AUTOMATION_PRE_ADMISSION_ERRORS: usize = 16;
-pub const MAX_AUTOMATION_OUTBOUND_EVENTS: usize = 64;
+pub const MAX_AUTOMATION_OUTBOUND_EVENTS: usize = 128;
 pub const AUTOMATION_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub type AutomationRpcFuture = BoxFuture<'static, AutomationRpcOutcome>;

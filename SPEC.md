@@ -1180,7 +1180,7 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 
 Automation 分两阶段激活：经授权的进程在 `ext.initialize` 结果中声明 `automation: {}`；配置发布后，须等到 `ext.host_ready` 通知才可发起控制请求。通知参数含 `host_id`、`host_incarnation` 和 `automation: {id, agents, permissions}`，其中 `permissions` 给出上述四个布尔开关。Host 为该代进程实例分配独立受限连接，不占用人工 Operator。授权按 Agent 共享，覆盖其绑定的会话，不按创建来源隔离；仅约束直接 RPC，不提供传递性的工具、委派或 OS 沙箱。越权返回 `1004 / HOST_ACCESS_FORBIDDEN`。
 
-Automation 请求 ID 为非空字符串（最多 128 字节），双向帧各限 1 MiB。每连接最多 8 个在途请求和 4 个订阅，出站事件队列满时终止受影响的订阅并通知 `events.resync_required`。
+Automation 请求 ID 为非空字符串（最多 128 字节），双向帧各限 1 MiB。每连接最多 8 个在途请求和 4 个订阅；每个订阅待处理队列上限 128 项／2 MiB，每个进程共享出站事件队列上限 128 项。出站事件队列满时终止受影响的订阅并通知 `events.resync_required`。
 
 允许的方法仅为 `agent.get`、`session.list`、`session.get`、`session.state`、`session.context`、`session.history.read`、`session.delegations`、`turn.result`、`session.create`、`message.send`、`turn.cancel`、`session.close`、`events.subscribe`、`events.unsubscribe`；另外 `turn.delegate` 仅允许下述受限的工具调用内派发。可见会话覆盖授权 Agent 下的 `user`/`agent`/`automation` 创建来源（Automation 投影省略 `created_by_session_id`，保留五项可见性护栏：排除发生过重绑、`forked_from`、带继承历史、待对账或已回收会话）；`agent(create)` 初始任务的消息受理事件延迟至会话注册后发布。事件允许状态（含 `StateEvent::Delegation`）与完成，支持 `SubscriptionScope::Host` 与授权 `Agent` 作用域（`Host` 作用域按授权 Agent 集合做来源过滤并纳入重同步）；消息与输出须分别授权，禁止交互事件。结构化委派 DTO（`DelegationSnapshot`、`DelegationAssociation` 与 `StateEvent::Delegation`）按整条记录冻结端点全部落在授权 Agent 内判定放行或隐藏，并按投影后内容计入出站字节预算；获授权会话自身的历史正文、消息来源（`MessageSource::Agent`）及内置 `agent` 工具输出属于会话原始内容，不因端点过滤而被重写。Host 以扩展 ID 填写 `MessageSource::Automation`，输入与 User 共用队列，受 Session 输入限额约束；`steer` 须单独授权。
 

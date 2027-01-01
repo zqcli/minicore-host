@@ -206,8 +206,9 @@ delegations. Completed history and idle Session catalogs are not replayed in
 broad subscriptions. All later matching events still arrive normally; use
 `session.list`, `session.state`, `session.delegations`, `turn.result` and
 `session.history.read` for explicit reads. The baseline remains bounded by
-1 MiB; a subscription whose push capacity is exceeded terminates and emits
-`events.resync_required`. Neither gap nor absence proves a task completed.
+1 MiB; each subscription's pending queue is limited to 128 events and 2 MiB,
+and each process shares a 128-event outbound queue. A subscription whose push
+capacity is exceeded terminates and emits `events.resync_required`. Neither gap nor absence proves a task completed.
 Use the optional `push_kinds` array of exact registered event kinds (for
 example `["session.state", "delegation.state", "turn.finished"]` within
 `["state", "completion"]`) to narrow live pushes before they are queued. The
