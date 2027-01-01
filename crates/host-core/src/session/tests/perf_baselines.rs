@@ -476,6 +476,7 @@ async fn perf_observation_fanout_baseline() {
                         &caller,
                         &registry,
                         SubscribeRequest {
+                            push_kinds: None,
                             scope: SubscriptionScope::Session {
                                 session_id: session_id.clone(),
                             },

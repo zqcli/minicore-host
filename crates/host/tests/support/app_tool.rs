@@ -214,6 +214,7 @@ pub async fn subscribe(observer: &HostClient, target: &Value) -> ClientSubscript
     observer
         .subscribe(
             SubscribeRequest {
+                push_kinds: None,
                 scope: SubscriptionScope::Session {
                     session_id: serde_json::from_value(target["session_id"].clone()).unwrap(),
                 },

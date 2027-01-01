@@ -440,30 +440,42 @@ impl Automation {
         }
     }
 
-    fn try_event(&self, id: SubscriptionId, bytes: Vec<u8>) -> bool {
+    fn try_event(&self, id: SubscriptionId, bytes: Vec<u8>) -> Result<(), Fault> {
         let mut events = self.events.lock().unwrap();
-        if self.binding_cancel.is_cancelled() || events.len() >= MAX_AUTOMATION_OUTBOUND_EVENTS {
-            return false;
+        if self.binding_cancel.is_cancelled() {
+            return Err(Fault::new(
+                FaultKind::HostObservationResyncRequired,
+                "automation binding no longer active",
+            ));
+        }
+        if events.len() >= MAX_AUTOMATION_OUTBOUND_EVENTS {
+            return Err(Fault::new(
+                FaultKind::HostObservationResyncRequired,
+                format!(
+                    "automation outbound event count limit exceeded (queued events={})",
+                    events.len()
+                ),
+            ));
         }
         events.push_back((id, bytes));
         drop(events);
         self.available.notify_one();
-        true
+        Ok(())
     }
 
     async fn forward(&self, mut subscription: EventSubscription) {
         let note = loop {
             match subscription.recv().await {
                 Ok(Some(ObservationNotification::Event(push))) => {
-                    if let Ok(bytes) = notification("events.push", &push)
-                        && self.try_event(push.subscription_id, bytes)
-                    {
-                        continue;
+                    let delivered = notification("events.push", &push)
+                        .map_err(|_| Fault::new(
+                            FaultKind::HostObservationResyncRequired,
+                            "automation outbound event cannot be encoded within its frame limit",
+                        ))
+                        .and_then(|bytes| self.try_event(push.subscription_id, bytes));
+                    if let Err(fault) = delivered {
+                        subscription.end_after_delivery_failure(fault);
                     }
-                    subscription.end_after_delivery_failure(Fault::new(
-                        FaultKind::HostObservationResyncRequired,
-                        "automation event exceeds delivery capacity",
-                    ));
                 }
                 Ok(Some(ObservationNotification::ResyncRequired(note))) => break note,
                 Ok(None) | Err(_) => return,

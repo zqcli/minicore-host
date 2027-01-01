@@ -121,6 +121,7 @@ pub fn scope(target: &SessionTarget) -> SubscriptionScope {
 }
 pub fn request(scope: SubscriptionScope, categories: &[EventCategory]) -> SubscribeRequest {
     SubscribeRequest {
+        push_kinds: None,
         scope,
         categories: categories.iter().copied().collect(),
     }

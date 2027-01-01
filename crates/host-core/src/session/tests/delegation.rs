@@ -214,6 +214,7 @@ async fn message_and_completion_subscriptions_skip_retained_history_but_validate
         host.events_subscribe(
             &caller,
             SubscribeRequest {
+                push_kinds: None,
                 scope,
                 categories: [category].into(),
             },

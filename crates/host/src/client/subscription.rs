@@ -81,6 +81,7 @@ impl HostClient {
                     let mut stream = self
                         .subscribe(
                             SubscribeRequest {
+                                push_kinds: None,
                                 scope: scope.clone(),
                                 categories: [EventCategory::State].into(),
                             },

@@ -783,6 +783,7 @@ async fn hosted_web_search_streams_output_activity_and_persists_without_tool_rou
             &fixture.connection.caller(),
             &fixture.access,
             SubscribeRequest {
+                push_kinds: None,
                 scope: SubscriptionScope::Session {
                     session_id: fixture.session.id.clone(),
                 },

@@ -680,6 +680,7 @@ async fn persistent_reopen_keeps_native_history_but_not_old_edit_or_process_obse
         .events_subscribe(
             &caller,
             SubscribeRequest {
+                push_kinds: None,
                 scope: SubscriptionScope::Host {
                     host_id: old_identity.host_id.clone(),
                 },

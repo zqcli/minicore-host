@@ -13,6 +13,69 @@ pub enum EventCategory {
     Interaction,
 }
 
+/// Exact live push kinds. A subscription can narrow its existing categories,
+/// but this selector does not change its initial baseline or resync control.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum ObservationEventKind {
+    #[serde(rename = "host.state")]
+    HostState,
+    #[serde(rename = "session.membership_changed")]
+    SessionMembershipChanged,
+    #[serde(rename = "session.state")]
+    SessionState,
+    #[serde(rename = "turn.state")]
+    TurnState,
+    #[serde(rename = "toolcall.state")]
+    ToolcallState,
+    #[serde(rename = "delegation.state")]
+    DelegationState,
+    #[serde(rename = "interaction.requested")]
+    InteractionRequested,
+    #[serde(rename = "interaction.resolved")]
+    InteractionResolved,
+    #[serde(rename = "toolcall.started")]
+    ToolcallStarted,
+    #[serde(rename = "model.output.delta")]
+    ModelOutputDelta,
+    #[serde(rename = "model.web_search")]
+    ModelWebSearch,
+    #[serde(rename = "toolcall.output.delta")]
+    ToolcallOutputDelta,
+    #[serde(rename = "model.response.finished")]
+    ModelResponseFinished,
+    #[serde(rename = "toolcall.finished")]
+    ToolcallFinished,
+    #[serde(rename = "turn.finished")]
+    TurnFinished,
+    #[serde(rename = "session.closed")]
+    SessionClosed,
+    #[serde(rename = "message.accepted")]
+    MessageAccepted,
+    #[serde(rename = "message.bound")]
+    MessageBound,
+}
+impl ObservationEventKind {
+    pub const fn category(self) -> EventCategory {
+        use ObservationEventKind::*;
+        match self {
+            HostState
+            | SessionMembershipChanged
+            | SessionState
+            | TurnState
+            | ToolcallState
+            | DelegationState => EventCategory::State,
+            ToolcallStarted | ModelOutputDelta | ModelWebSearch | ToolcallOutputDelta => {
+                EventCategory::Output
+            }
+            MessageAccepted | MessageBound => EventCategory::Message,
+            ModelResponseFinished | ToolcallFinished | TurnFinished | SessionClosed => {
+                EventCategory::Completion
+            }
+            InteractionRequested | InteractionResolved => EventCategory::Interaction,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SubscriptionScope {
@@ -52,11 +115,24 @@ pub struct SessionMembershipChanged {
 validated_dto!(SubscribeRequest, SubscribeRequestWire {
     scope: SubscriptionScope,
     categories: BTreeSet<EventCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    push_kinds: Option<BTreeSet<ObservationEventKind>>,
 });
 impl SubscribeRequest {
     pub fn validate(&self) -> Result<(), ValidationError> {
         if self.categories.is_empty() {
             return Err(invalid("categories must not be empty"));
+        }
+        if let Some(kinds) = &self.push_kinds {
+            if kinds.is_empty() {
+                return Err(invalid("push_kinds must not be empty when supplied"));
+            }
+            if kinds
+                .iter()
+                .any(|&kind| !self.categories.contains(&kind.category()))
+            {
+                return Err(invalid("push_kinds must belong to selected categories"));
+            }
         }
         Ok(())
     }
@@ -452,6 +528,45 @@ impl ModelRetryProgress {
 #[cfg(test)]
 mod history_contract_tests {
     use super::*;
+
+    #[test]
+    fn live_push_kinds_are_optional_strict_and_within_categories() {
+        use serde_json::json;
+        let base = json!({
+            "scope": {"kind": "host", "host_id": HostId::new().unwrap()},
+            "categories": ["state", "completion", "message"],
+        });
+        let original: SubscribeRequest = serde_json::from_value(base.clone()).unwrap();
+        assert!(original.push_kinds.is_none());
+        assert!(
+            serde_json::to_value(&original)
+                .unwrap()
+                .get("push_kinds")
+                .is_none()
+        );
+        let mut filtered = base.clone();
+        filtered["push_kinds"] = json!([
+            "session.state",
+            "delegation.state",
+            "turn.finished",
+            "message.bound"
+        ]);
+        let request: SubscribeRequest = serde_json::from_value(filtered.clone()).unwrap();
+        assert_eq!(request.push_kinds.as_ref().unwrap().len(), 4);
+        let encoded = serde_json::to_value(request).unwrap();
+        assert_eq!(encoded["push_kinds"].as_array().unwrap().len(), 4);
+        for invalid in [
+            json!([]),
+            json!(["unknown.kind"]),
+            json!(["model.output.delta"]),
+            json!(["interaction.requested"]),
+            json!("session.state"),
+        ] {
+            let mut bad = base.clone();
+            bad["push_kinds"] = invalid;
+            assert!(serde_json::from_value::<SubscribeRequest>(bad).is_err());
+        }
+    }
 
     #[test]
     fn timestamps_compare_instants_and_serialize_in_utc() {

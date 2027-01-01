@@ -278,6 +278,7 @@ mod baseline_race_tests {
                 .events_subscribe(
                     caller,
                     SubscribeRequest {
+                        push_kinds: None,
                         scope: SubscriptionScope::Agent {
                             host_id: host.id.clone(),
                             agent_id: agent_id.clone(),
@@ -374,6 +375,7 @@ mod baseline_race_tests {
             host.events_subscribe(
                 &caller,
                 SubscribeRequest {
+                    push_kinds: None,
                     scope: SubscriptionScope::Session {
                         session_id: target.session_id
                     },

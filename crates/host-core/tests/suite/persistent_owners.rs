@@ -2277,6 +2277,7 @@ async fn review_meta_check_confirmed_update_does_not_rebind_active_turn() {
         .events_subscribe(
             &caller,
             SubscribeRequest {
+                push_kinds: None,
                 scope: SubscriptionScope::Session {
                     session_id: target.session_id.clone(),
                 },

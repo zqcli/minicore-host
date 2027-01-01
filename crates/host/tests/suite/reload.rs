@@ -264,6 +264,7 @@ impl Drop for HttpFixture {
 
 fn subscription(client: &HostClient) -> SubscribeRequest {
     SubscribeRequest {
+        push_kinds: None,
         scope: SubscriptionScope::Host {
             host_id: client.initial_info().host_id.clone(),
         },

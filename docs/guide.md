@@ -208,6 +208,11 @@ broad subscriptions. All later matching events still arrive normally; use
 `session.history.read` for explicit reads. The baseline remains bounded by
 1 MiB; a subscription whose push capacity is exceeded terminates and emits
 `events.resync_required`. Neither gap nor absence proves a task completed.
+Use the optional `push_kinds` array of exact registered event kinds (for
+example `["session.state", "delegation.state", "turn.finished"]` within
+`["state", "completion"]`) to narrow live pushes before they are queued. The
+initial baseline, output positions, and resync control remain independent.
+Omitting the selector preserves the normal category stream.
 
 Apply changes with `host.reload`. Existing Turns keep their bindings; new work
 uses the published generation. Disabled drivers cannot run. Tool registration

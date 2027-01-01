@@ -19,6 +19,7 @@ use tokio::{io::AsyncWrite, sync::oneshot};
 
 fn subscription(session: &SessionClient, turn: &TurnId) -> SubscribeRequest {
     SubscribeRequest {
+        push_kinds: None,
         scope: SubscriptionScope::Turn {
             session_id: session.session_id().clone(),
             turn_id: turn.clone(),
@@ -155,6 +156,7 @@ async fn assert_saved(client: &HostClient, session: &SessionClient, expected: &T
     let baseline = client
         .subscribe(
             SubscribeRequest {
+                push_kinds: None,
                 scope: SubscriptionScope::Session {
                     session_id: session.session_id().clone(),
                 },

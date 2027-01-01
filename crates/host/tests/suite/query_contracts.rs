@@ -174,6 +174,7 @@ async fn query_identity_and_values_match_over_real_pipes_for_readonly_and_replac
     let states = reader
         .subscribe(
             SubscribeRequest {
+                push_kinds: None,
                 scope: SubscriptionScope::Session {
                     session_id: target.session_id.clone(),
                 },
@@ -270,6 +271,7 @@ async fn raw_result_keeps_complete_and_partial_indexes_within_one_turn() {
     let mut outputs = client
         .subscribe(
             SubscribeRequest {
+                push_kinds: None,
                 scope: SubscriptionScope::Session {
                     session_id: session.session_id().clone(),
                 },
@@ -433,6 +435,7 @@ async fn sdk_drop_cleanup_reply_proves_both_pipe_close_orders() {
         let subscription = client
             .subscribe(
                 SubscribeRequest {
+                    push_kinds: None,
                     scope: SubscriptionScope::Turn {
                         session_id: session.session_id().clone(),
                         turn_id: turn.clone(),

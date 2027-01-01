@@ -54,6 +54,7 @@ async fn real_host_early_resync_stays_ended_and_old_control_cannot_end_a_new_sub
     let connection = host.connect().unwrap();
     let caller = connection.caller();
     let request = SubscribeRequest {
+        push_kinds: None,
         scope: SubscriptionScope::Host {
             host_id: connection.initial_info().host_id.clone(),
         },
@@ -111,6 +112,7 @@ async fn cancelling_setup_after_reader_registers_it_still_releases_only_that_obs
         .events_subscribe(
             &connection.caller(),
             SubscribeRequest {
+                push_kinds: None,
                 scope: SubscriptionScope::Host {
                     host_id: connection.initial_info().host_id.clone(),
                 },

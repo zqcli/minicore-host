@@ -703,6 +703,7 @@ fn force_keeps_owned_save_and_directory_after_callers_and_host_handle_drop() {
             .events_subscribe(
                 &caller,
                 SubscribeRequest {
+                    push_kinds: None,
                     scope: SubscriptionScope::Session {
                         session_id: target.session_id.clone(),
                     },

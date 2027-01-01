@@ -252,9 +252,10 @@ def projection(setup):
     target = dict(session_id=visible)
     if not both:
         forbidden('session.state', target=dict(session_id=hidden[1]))
-    def subscribe():
+    def subscribe(push_kinds=None):
         scope = dict(kind='host', host_id=agent['host_id']) if both else dict(kind='agent', **agent)
-        sub = rpc('events.subscribe', scope=scope, categories=['state'])
+        selectors = dict(push_kinds=push_kinds) if push_kinds is not None else {}
+        sub = rpc('events.subscribe', scope=scope, categories=['state'], **selectors)
         projection_subs.add(sub['subscription_id'])
         for state in sub['initial_states']:
             check_state(state)
@@ -263,7 +264,7 @@ def projection(setup):
         # Only the original subscription needs to span both delegations. Stop
         # duplicate fan-out before releasing the next model gate. Any pushes
         # already in transit still go through check_state in dispatch().
-        sub = subscribe()
+        sub = subscribe(['session.state'])
         ended = rpc('events.unsubscribe', subscription_id=sub['subscription_id'])
         assert ended == dict(ended=True), ended
         return sub['initial_states']
@@ -593,6 +594,7 @@ async fn scenario() {
     let sub = human
         .subscribe(
             SubscribeRequest {
+                push_kinds: None,
                 scope: SubscriptionScope::Agent {
                     host_id: a.host_id.clone(),
                     agent_id: a.agent_id.clone(),

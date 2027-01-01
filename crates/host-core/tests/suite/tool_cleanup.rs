@@ -478,6 +478,7 @@ async fn cancelled_runtime_future_is_not_actual_tool_completion() {
         .events_subscribe(
             &caller,
             SubscribeRequest {
+                push_kinds: None,
                 scope: SubscriptionScope::Session {
                     session_id: target.session_id.clone(),
                 },
@@ -718,6 +719,7 @@ async fn unconfirmed_cleanup_and_panics_remain_visible_without_false_finished_or
             .events_subscribe(
                 &caller,
                 SubscribeRequest {
+                    push_kinds: None,
                     scope: SubscriptionScope::Session {
                         session_id: target.session_id.clone(),
                     },

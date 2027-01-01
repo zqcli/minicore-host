@@ -310,6 +310,7 @@ pub async fn history(session: &SessionClient) -> Value {
 }
 pub fn subscription(target: &SessionTarget) -> SubscribeRequest {
     SubscribeRequest {
+        push_kinds: None,
         scope: SubscriptionScope::Session {
             session_id: target.session_id.clone(),
         },

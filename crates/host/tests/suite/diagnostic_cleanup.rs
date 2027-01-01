@@ -133,6 +133,7 @@ async fn independent_cleanup_failures_do_not_replace_primary_or_falsely_finish_o
             let mut sub = client
                 .subscribe(
                     SubscribeRequest {
+                        push_kinds: None,
                         scope: SubscriptionScope::Session {
                             session_id: target.session_id.clone(),
                         },

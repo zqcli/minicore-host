@@ -2124,6 +2124,7 @@ async fn automatic_compaction_preserves_bound_input_positions_and_cold_snapshot(
             &caller,
             &fixture.access,
             SubscribeRequest {
+                push_kinds: None,
                 scope: SubscriptionScope::Session {
                     session_id: fixture.session.id.clone(),
                 },

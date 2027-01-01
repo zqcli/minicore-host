@@ -305,6 +305,7 @@ pub(super) mod tests {
             .events_subscribe(
                 &connection.caller(),
                 SubscribeRequest {
+                    push_kinds: None,
                     scope: SubscriptionScope::Host {
                         host_id: reg.host_id.clone(),
                     },

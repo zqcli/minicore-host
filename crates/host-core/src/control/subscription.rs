@@ -8,8 +8,9 @@ use crate::observation::{
 };
 use crate::session::history_projection::measure_json_bounded;
 use minicore_host_protocol::{
-    DelegationAssociation, DelegationSnapshot, EventCategory, Fault, FaultKind, ResyncRequired,
-    SubscribeRequest, SubscriptionId, SubscriptionPush, SubscriptionScope,
+    DelegationAssociation, DelegationSnapshot, EventCategory, Fault, FaultKind,
+    ObservationEventKind, ResyncRequired, SubscribeRequest, SubscriptionId, SubscriptionPush,
+    SubscriptionScope,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeSet, VecDeque};
@@ -99,6 +100,7 @@ pub(crate) struct Registration {
     pub scope: SubscriptionScope,
     pub automation_policy: Option<Arc<AutomationPolicy>>,
     categories: BTreeSet<EventCategory>,
+    push_kinds: Option<BTreeSet<ObservationEventKind>>,
     sender: Sender,
 }
 
@@ -142,6 +144,7 @@ impl Registration {
             scope: request.scope,
             automation_policy: policy.cloned(),
             categories: request.categories,
+            push_kinds: request.push_kinds,
             sender,
         };
         Ok((reg, receiver))
@@ -155,8 +158,15 @@ impl Registration {
         original_bytes: &mut Option<Result<usize, Fault>>,
         resync_record: impl FnOnce(&Fault) -> Record,
     ) -> bool {
-        let category = event.category();
-        if !self.categories.contains(&category) || !event.matches(&self.scope) {
+        let kind = event.kind();
+        let category = kind.category();
+        if !self.categories.contains(&category)
+            || self
+                .push_kinds
+                .as_ref()
+                .is_some_and(|kinds| !kinds.contains(&kind))
+            || !event.matches(&self.scope)
+        {
             return true;
         }
         let notification = |event| {
@@ -290,9 +300,17 @@ impl BoundedSubChannel {
             }
             other => {
                 let fault = other.err().unwrap_or_else(|| {
+                    let limit = if state.queue.len() >= MAX_AUTOMATION_SUB_EVENTS {
+                        "event count"
+                    } else {
+                        "byte"
+                    };
                     Fault::new(
                         FaultKind::HostObservationResyncRequired,
-                        "automation subscription queue limit exceeded",
+                        format!(
+                            "automation subscription {limit} limit exceeded (queued events={}, queued bytes={})",
+                            state.queue.len(), state.queued_bytes
+                        ),
                     )
                 });
                 state.pending_log = Some(Box::new(resync_record(&fault)));

@@ -333,19 +333,35 @@ pub enum ActivityEvent {
     },
 }
 impl ObservationEvent {
-    pub fn category(&self) -> EventCategory {
-        use ActivityEvent::*;
+    pub fn kind(&self) -> ObservationEventKind {
+        use ObservationEventKind as Kind;
         match self {
-            Self::State(_) => EventCategory::State,
-            Self::Activity(
-                ModelOutput { .. } | WebSearch { .. } | ToolOutput { .. } | ToolStarted { .. },
-            ) => EventCategory::Output,
-            Self::Activity(MessageAccepted { .. } | MessageBound { .. }) => EventCategory::Message,
-            Self::Activity(InteractionRequested { .. } | InteractionResolved { .. }) => {
-                EventCategory::Interaction
-            }
-            Self::Activity(_) => EventCategory::Completion,
+            Self::State(state) => match state {
+                StateEvent::Membership(_) => Kind::SessionMembershipChanged,
+                StateEvent::Delegation(_) => Kind::DelegationState,
+                StateEvent::Host { .. } => Kind::HostState,
+                StateEvent::Session { .. } => Kind::SessionState,
+                StateEvent::Turn { .. } => Kind::TurnState,
+                StateEvent::Toolcall { .. } => Kind::ToolcallState,
+            },
+            Self::Activity(activity) => match activity {
+                ActivityEvent::InteractionRequested { .. } => Kind::InteractionRequested,
+                ActivityEvent::InteractionResolved { .. } => Kind::InteractionResolved,
+                ActivityEvent::ToolStarted { .. } => Kind::ToolcallStarted,
+                ActivityEvent::ModelOutput { .. } => Kind::ModelOutputDelta,
+                ActivityEvent::WebSearch { .. } => Kind::ModelWebSearch,
+                ActivityEvent::ToolOutput { .. } => Kind::ToolcallOutputDelta,
+                ActivityEvent::ModelFinished { .. } => Kind::ModelResponseFinished,
+                ActivityEvent::ToolFinished { .. } => Kind::ToolcallFinished,
+                ActivityEvent::TurnFinished { .. } => Kind::TurnFinished,
+                ActivityEvent::SessionClosed { .. } => Kind::SessionClosed,
+                ActivityEvent::MessageAccepted { .. } => Kind::MessageAccepted,
+                ActivityEvent::MessageBound { .. } => Kind::MessageBound,
+            },
         }
+    }
+    pub fn category(&self) -> EventCategory {
+        self.kind().category()
     }
     pub(crate) fn session_source(&self) -> Option<(&SessionIdentity, Option<&TurnId>)> {
         use ActivityEvent::*;
@@ -550,13 +566,14 @@ impl ObservationHub {
                 "host.observation",
                 "observation.resync_required",
                 "Observation subscription ended and requires resync",
-                &["subscription_id", "connection_number"],
+                &["subscription_id", "connection_number", "reason"],
             ),
             EventData::default()
                 .context(ctx)
                 .fault(fault)
                 .attribute("subscription_id", id.as_str())
-                .attribute("connection_number", connection),
+                .attribute("connection_number", connection)
+                .attribute("reason", fault.message()),
         )
     }
 }

@@ -174,6 +174,7 @@ fn subscribe(
     host.events_subscribe(
         caller,
         SubscribeRequest {
+            push_kinds: None,
             scope,
             categories: categories.iter().copied().collect(),
         },

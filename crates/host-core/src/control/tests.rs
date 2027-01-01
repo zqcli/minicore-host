@@ -166,6 +166,7 @@ fn delegation_events_require_all_recorded_endpoints_for_automation() {
             &conn.caller(),
             &access,
             SubscribeRequest {
+                push_kinds: None,
                 scope,
                 categories: [EventCategory::State].into(),
             },
@@ -345,6 +346,7 @@ fn host_subscriptions_charge_their_own_projected_pushes() {
                 &conn.caller(),
                 &access,
                 SubscribeRequest {
+                    push_kinds: None,
                     scope: SubscriptionScope::Host {
                         host_id: access.host_id.clone(),
                     },

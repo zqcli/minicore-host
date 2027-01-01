@@ -559,6 +559,7 @@ async fn persisted_title_and_name_are_confirmed_with_the_same_config_candidate()
         .events_subscribe(
             &f.connection.caller(),
             SubscribeRequest {
+                push_kinds: None,
                 scope: SubscriptionScope::Host {
                     host_id: target.host_id.clone(),
                 },

@@ -134,8 +134,8 @@ async fn ready_and_subscription_require_write_completion_before_delivery() {
     assert!(!auto.in_flight_ids.lock().unwrap().contains("sub"));
     // Simulate frames queued before a terminal notice. Purge only this stream.
     let other = SubscriptionId::new().unwrap();
-    assert!(auto.try_event(id.clone(), vec![1]));
-    assert!(auto.try_event(other, vec![2]));
+    assert!(auto.try_event(id.clone(), vec![1]).is_ok());
+    assert!(auto.try_event(other, vec![2]).is_ok());
     let permit = auto
         .sub_slots
         .acquire_many(MAX_AUTOMATION_SUBSCRIPTIONS as u32)
@@ -147,6 +147,23 @@ async fn ready_and_subscription_require_write_completion_before_delivery() {
     assert_eq!(out.recv(&auto).await.unwrap().bytes, [2]);
     drop(permit);
     auto.deactivate();
+}
+
+#[tokio::test]
+async fn outbound_event_limit_reports_its_own_capacity_reason() {
+    let (_host, _registry, auto, _out) = activated();
+    let id = SubscriptionId::new().unwrap();
+    for _ in 0..MAX_AUTOMATION_OUTBOUND_EVENTS {
+        auto.try_event(id.clone(), vec![1]).unwrap();
+    }
+    let fault = auto.try_event(id, vec![2]).unwrap_err();
+    assert_eq!(fault.kind(), Some(FaultKind::HostObservationResyncRequired));
+    assert_eq!(
+        fault.message(),
+        format!(
+            "automation outbound event count limit exceeded (queued events={MAX_AUTOMATION_OUTBOUND_EVENTS})"
+        )
+    );
 }
 
 #[tokio::test]

@@ -1683,6 +1683,7 @@ type SubscriptionScope =
 type SubscribeRequest = {
   scope: SubscriptionScope;
   categories: EventCategory[];
+  push_kinds?: string[]; // 非空，使用已登记的 event.kind 精确名称，仅筛选实时推送
 };
 
 type SubscriptionPush<E> = {
@@ -1706,6 +1707,8 @@ initial_states 的混合列表使用既有 host.state、session.state、turn.sta
 Host 与 Agent 广域订阅的初始基线只描述当前工作：返回正在准备、运行、等待交互、暂停、阻塞、压缩、收尾等状态，或仍有排队输入／未交接结果的 Session；附实际活动 Turn、尚未完成工具状态与适用模型／未完成工具输出位置。普通空闲、已关闭且无待处理工作的 Session 及往期已完成 Turn／工具不纳入广域初始基线；未完成执行或尚待交付的委派仍按既有所有者与权限规则返回。Session 与 Turn 精确订阅保持既有留存状态和输出位置，目录及历史按既有列表和读取接口取得。初始基线中缺席不代表删除、结果成功或业务任务已结算。以上只缩小广域初始基线，不过滤后续实时匹配事件（包括进入空闲、关闭及完成的事实），也不改变授权、原先注册后采样顺序和资源限制。Automation 广域初始基线若当前工作本身仍超过单帧上限，以既有错误明确失败，不截断冒充完整。
 
 output_positions 的每项以原输出的模型／工具来源分支区分：模型沿用原 Turn 和 response_index，工具沿用原 Turn 和 tool_call_id，均保留原来源的 Host 运行与 Agent／Session 关联。LoadId 只按原来源的适用规则携带，不为历史来源补造当前驻留身份。channel 与 end 沿用 OutputDelta 的定义，end 是源端登记时的 UTF-8 字节位置，不是正文、执行结束或保存确认，也不承诺此前全部内容仍可读取；不增加另一套正文 cursor 或 StreamId。
+
+可选 `push_kinds` 进一步收窄实时事件，使用已登记的 `event.kind` 精确名称；未知名称、空列表或不属于已选 categories 的名称为无效请求。省略时与原 categories 选择语义相同。范围、类别及 Automation 授权仍是上界；从注册开始过滤（包括首次响应前的在途推送），在事件投影、计量和入队前排除未选择的 kind。不改变 initial_states、output_positions 或 events.resync_required 控制通知；未订阅 kind 的初始状态不保证有后续对应推送。现有容量保护不变，1503 诊断区分单帧编码失败、订阅条数／字节超限、进程出站队列超限及可见性变化，并记录实际失败原因，不记录事件正文。
 
 后续普通业务事件通过 SubscriptionPush 关联到对应订阅：subscription_id 位于传输外层，event 使用原已登记类型与完整业务关联，不把订阅编号加入 EventBase 或 event.data。stdio、WSS 和同进程适配共用这组语义；共享通道上多个订阅和多个 Session 仍分别按订阅编号及原业务身份处理，订阅编号本身不授予权限或代替业务对象身份。
 

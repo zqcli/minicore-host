@@ -285,6 +285,7 @@ async fn initial_task_acceptance_is_published_once_at_session_publication() {
             &f.connection.caller(),
             &f.access,
             SubscribeRequest {
+                push_kinds: None,
                 scope: SubscriptionScope::Host {
                     host_id: session.host_id.clone(),
                 },
@@ -359,6 +360,7 @@ async fn pending_reconcile_invalidates_host_and_agent_subscriptions() {
                 &connection.caller(),
                 &f.access,
                 SubscribeRequest {
+                    push_kinds: None,
                     scope,
                     categories: [EventCategory::State].into(),
                 },

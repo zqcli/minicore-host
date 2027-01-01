@@ -1211,6 +1211,7 @@ async fn automatic_compaction_on_continuation_uses_public_response_index_everywh
         .events_subscribe(
             &caller,
             SubscribeRequest {
+                push_kinds: None,
                 scope: SubscriptionScope::Session {
                     session_id: target.session_id.clone(),
                 },
@@ -1295,6 +1296,7 @@ async fn accepted_history_and_save_are_published_together(mode: StorageMode) {
         .events_subscribe(
             &caller,
             SubscribeRequest {
+                push_kinds: None,
                 scope: SubscriptionScope::Session {
                     session_id: target.session_id.clone(),
                 },
