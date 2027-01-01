@@ -2,6 +2,7 @@
 //! registry -> hub -> queue; the receiver releases its queue lock before waiting.
 use super::{AutomationPolicy, CallerContext, forbidden};
 use crate::diagnostics::Record;
+use crate::observation::pending;
 use crate::observation::{
     ActivityEvent, MAX_AUTOMATION_FRAME_BYTES, MAX_AUTOMATION_SUB_BYTES, MAX_AUTOMATION_SUB_EVENTS,
     ObservationEvent, ObservationNotification, StateEvent,
@@ -203,12 +204,7 @@ impl Registration {
                         .clone(),
                     Cow::Owned(value) => event_bytes(id, value),
                 };
-                channel.try_push_event(
-                    id,
-                    size,
-                    || notification(projected.into_owned()),
-                    resync_record,
-                )
+                channel.try_push_event(id, size, projected, resync_record)
             }
         }
     }
@@ -270,7 +266,7 @@ pub(crate) struct BoundedSubChannel {
 }
 #[derive(Default)]
 struct BoundedQueue {
-    queue: VecDeque<(ObservationNotification, usize)>,
+    queue: VecDeque<(Box<SubscriptionPush<ObservationEvent>>, usize)>,
     queued_bytes: usize,
     terminal: Option<ResyncRequired>,
     // An overflow is detected under owner locks. Only recv may emit its record.
@@ -282,25 +278,43 @@ impl BoundedSubChannel {
         &self,
         id: &SubscriptionId,
         size: Result<usize, Fault>,
-        notification: impl FnOnce() -> ObservationNotification,
+        event: Cow<'_, ObservationEvent>,
         resync_record: impl FnOnce(&Fault) -> Record,
     ) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.closed {
             return false;
         }
+        let replaced = pending::superseded(
+            size.as_ref().ok().and_then(|_| pending::running(&event)),
+            state
+                .queue
+                .iter()
+                .map(|(push, _)| pending::running(&push.event)),
+        );
+        let old_bytes = replaced.map_or(0, |i| state.queue[i].1);
         let result = match size {
             Ok(bytes)
-                if state.queue.len() < MAX_AUTOMATION_SUB_EVENTS
-                    && state.queued_bytes + bytes <= MAX_AUTOMATION_SUB_BYTES =>
+                if (replaced.is_some() || state.queue.len() < MAX_AUTOMATION_SUB_EVENTS)
+                    && state.queued_bytes - old_bytes + bytes <= MAX_AUTOMATION_SUB_BYTES =>
             {
-                state.queue.push_back((notification(), bytes));
+                if let Some(index) = replaced {
+                    state.queue.remove(index);
+                    state.queued_bytes -= old_bytes;
+                }
+                state.queue.push_back((
+                    Box::new(SubscriptionPush {
+                        subscription_id: id.clone(),
+                        event: event.into_owned(),
+                    }),
+                    bytes,
+                ));
                 state.queued_bytes += bytes;
                 true
             }
             other => {
                 let fault = other.err().unwrap_or_else(|| {
-                    let limit = if state.queue.len() >= MAX_AUTOMATION_SUB_EVENTS {
+                    let limit = if replaced.is_none() && state.queue.len() >= MAX_AUTOMATION_SUB_EVENTS {
                         "event count"
                     } else {
                         "byte"
@@ -346,7 +360,7 @@ impl BoundedSubChannel {
                 }
                 if let Some((message, size)) = state.queue.pop_front() {
                     state.queued_bytes -= size;
-                    return (Some(message), None);
+                    return (Some(ObservationNotification::Event(message)), None);
                 }
                 if state.closed {
                     return (None, None);

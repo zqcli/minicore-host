@@ -1,5 +1,6 @@
 //! Reverse RPC is independent of driver callback windows and forward call slots.
 use super::{Failure, ProcessTransport, Shared, delegate, encode, fault};
+use crate::observation::pending::{self, EncodedRunning};
 use crate::{
     CallerContext, ConnectionHandle, EventSubscription, Host, ObservationNotification,
     extensions::process::{automation::*, protocol::RpcId},
@@ -44,8 +45,14 @@ pub(super) struct Automation {
     replies: mpsc::Sender<Frame>,
     errors: mpsc::Sender<Vec<u8>>,
     // Unlike mpsc, this bounded FIFO can purge a single subscription on resync.
-    events: Mutex<VecDeque<(SubscriptionId, Vec<u8>)>>,
+    events: Mutex<VecDeque<PendingEvent>>,
     available: Notify,
+}
+
+struct PendingEvent {
+    id: SubscriptionId,
+    bytes: Vec<u8>,
+    running: Option<EncodedRunning>,
 }
 
 pub(super) struct Frame {
@@ -65,7 +72,7 @@ impl Outbound {
             biased;
             Some((purge, frame)) = self.control.recv() => {
                 if let Some(id) = purge {
-                    auto.events.lock().unwrap().retain(|(key, _)| *key != id);
+                    auto.events.lock().unwrap().retain(|e| e.id != id);
                 }
                 frame
             }
@@ -74,7 +81,7 @@ impl Outbound {
             _ = auto.event_available() => {
                 // A terminal notice may have arrived between the select polls.
                 if !self.control.is_empty() { return None; }
-                let (_, bytes) = auto.events.lock().unwrap().pop_front()?;
+                let bytes = auto.events.lock().unwrap().pop_front()?.bytes;
                 Frame { bytes, on_written: None }
             }
         };
@@ -440,13 +447,31 @@ impl Automation {
         }
     }
 
-    fn try_event(&self, id: SubscriptionId, bytes: Vec<u8>) -> Result<(), Fault> {
+    fn try_event(
+        &self,
+        id: SubscriptionId,
+        bytes: Vec<u8>,
+        running: Option<EncodedRunning>,
+    ) -> Result<(), Fault> {
         let mut events = self.events.lock().unwrap();
         if self.binding_cancel.is_cancelled() {
             return Err(Fault::new(
                 FaultKind::HostObservationResyncRequired,
                 "automation binding no longer active",
             ));
+        }
+        let replaced = pending::superseded(
+            running.as_ref().map(EncodedRunning::borrowed),
+            events.iter().map(|e| {
+                // A different subscription is an ordering fence, not a match.
+                e.running
+                    .as_ref()
+                    .filter(|_| e.id == id)
+                    .map(EncodedRunning::borrowed)
+            }),
+        );
+        if let Some(index) = replaced {
+            events.remove(index);
         }
         if events.len() >= MAX_AUTOMATION_OUTBOUND_EVENTS {
             return Err(Fault::new(
@@ -457,7 +482,7 @@ impl Automation {
                 ),
             ));
         }
-        events.push_back((id, bytes));
+        events.push_back(PendingEvent { id, bytes, running });
         drop(events);
         self.available.notify_one();
         Ok(())
@@ -472,7 +497,10 @@ impl Automation {
                             FaultKind::HostObservationResyncRequired,
                             "automation outbound event cannot be encoded within its frame limit",
                         ))
-                        .and_then(|bytes| self.try_event(push.subscription_id, bytes));
+                        .and_then(|bytes| {
+                            let running = pending::running(&push.event).map(|stamp| stamp.owned());
+                            self.try_event(push.subscription_id, bytes, running)
+                        });
                     if let Err(fault) = delivered {
                         subscription.end_after_delivery_failure(fault);
                     }

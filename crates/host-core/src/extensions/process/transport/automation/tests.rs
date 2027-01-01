@@ -134,8 +134,8 @@ async fn ready_and_subscription_require_write_completion_before_delivery() {
     assert!(!auto.in_flight_ids.lock().unwrap().contains("sub"));
     // Simulate frames queued before a terminal notice. Purge only this stream.
     let other = SubscriptionId::new().unwrap();
-    assert!(auto.try_event(id.clone(), vec![1]).is_ok());
-    assert!(auto.try_event(other, vec![2]).is_ok());
+    assert!(auto.try_event(id.clone(), vec![1], None).is_ok());
+    assert!(auto.try_event(other, vec![2], None).is_ok());
     let permit = auto
         .sub_slots
         .acquire_many(MAX_AUTOMATION_SUBSCRIPTIONS as u32)
@@ -154,9 +154,9 @@ async fn outbound_event_limit_reports_its_own_capacity_reason() {
     let (_host, _registry, auto, _out) = activated();
     let id = SubscriptionId::new().unwrap();
     for _ in 0..MAX_AUTOMATION_OUTBOUND_EVENTS {
-        auto.try_event(id.clone(), vec![1]).unwrap();
+        auto.try_event(id.clone(), vec![1], None).unwrap();
     }
-    let fault = auto.try_event(id, vec![2]).unwrap_err();
+    let fault = auto.try_event(id, vec![2], None).unwrap_err();
     assert_eq!(fault.kind(), Some(FaultKind::HostObservationResyncRequired));
     assert_eq!(
         fault.message(),
@@ -288,4 +288,66 @@ async fn delegation_cannot_be_requested_by_an_autonomous_automation() {
     assert_eq!(value["result"]["fault"]["code"], 1004);
     assert!(value["result"].get("snapshot").is_none());
     assert!(value["result"]["fault"]["diagnostic_id"].is_string());
+}
+
+#[tokio::test]
+async fn queued_outbound_replaces_only_matching_ordinary_snapshots_before_write() {
+    use minicore_host_protocol::{SessionId, SessionIdentity};
+    let (_host, registry, auto, mut out) = activated();
+    let ready = out.recv(&auto).await.unwrap();
+    ready.on_written.unwrap()();
+    let (one, two) = (
+        SubscriptionId::new().unwrap(),
+        SubscriptionId::new().unwrap(),
+    );
+    let source = SessionIdentity {
+        host_id: HostId::new().unwrap(),
+        host_incarnation: HostIncarnation::new().unwrap(),
+        agent_id: AgentId::new().unwrap(),
+        session_id: SessionId::new().unwrap(),
+    };
+    let mut a = pending::test_running(source.clone());
+    let b = pending::test_running(SessionIdentity {
+        session_id: SessionId::new().unwrap(),
+        ..source.clone()
+    });
+    let enqueue = |id: &SubscriptionId, label: u8, e: &crate::ObservationEvent| {
+        auto.try_event(
+            id.clone(),
+            vec![label],
+            pending::running(e).map(|s| s.owned()),
+        )
+        .unwrap()
+    };
+    enqueue(&one, 1, &a);
+    enqueue(&one, 2, &b);
+    enqueue(&one, 3, &a);
+    auto.try_event(one.clone(), vec![4], None).unwrap(); // irrevocable fact
+    enqueue(&one, 5, &a);
+    enqueue(&two, 6, &a); // same Session, separate stream
+    enqueue(&one, 7, &a);
+    let crate::ObservationEvent::State(crate::StateEvent::Session { data, .. }) = &mut a else {
+        unreachable!()
+    };
+    data.binding_revision += 1;
+    enqueue(&one, 8, &a);
+    for expected in [2, 3, 4, 5, 6, 7, 8] {
+        assert_eq!(out.recv(&auto).await.unwrap().bytes, [expected]);
+    }
+    assert!(auto.events.lock().unwrap().is_empty());
+    // Distinct running Sessions cannot free a slot for each other.
+    for _ in 0..MAX_AUTOMATION_OUTBOUND_EVENTS {
+        let e = pending::test_running(SessionIdentity {
+            session_id: SessionId::new().unwrap(),
+            ..source.clone()
+        });
+        enqueue(&one, 9, &e);
+    }
+    assert_eq!(
+        auto.try_event(one, vec![10], pending::running(&b).map(|s| s.owned()))
+            .unwrap_err()
+            .kind(),
+        Some(FaultKind::HostObservationResyncRequired)
+    );
+    drop(registry);
 }

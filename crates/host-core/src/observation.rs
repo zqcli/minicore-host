@@ -1,4 +1,5 @@
 //! Connection-bound dispatch. Source owners retain bodies; this facility never does.
+pub(crate) mod pending;
 use crate::context::{UsageScope, usage_generated_tokens, usage_prompt_tokens};
 use crate::control::subscription::{Receiver, Registration, matches_delegation};
 use crate::control::{CallerContext, ConnectionRegistry};

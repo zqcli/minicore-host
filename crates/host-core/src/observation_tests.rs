@@ -567,3 +567,122 @@ async fn bounded_unsubscribe_and_revocation_drop_pending_output() {
         Some(FaultKind::HostAccessInvalid)
     );
 }
+
+#[tokio::test]
+async fn pending_running_snapshots_keep_fact_order_operator_stream_and_versions() {
+    let registry = ConnectionRegistry::new(HostId::new().unwrap(), HostIncarnation::new().unwrap());
+    let agent = AgentId::new().unwrap();
+    let auto = automation(&registry, &agent);
+    let operator = registry.connect().unwrap();
+    let mut a = subscribe_output(&registry, &auto.caller(), &agent);
+    let mut o = subscribe_output(&registry, &operator.caller(), &agent);
+    let hub = &registry.observation;
+    let event = pending::test_running(SessionIdentity {
+        host_id: hub.host_id.clone(),
+        host_incarnation: hub.incarnation.clone(),
+        agent_id: agent.clone(),
+        session_id: SessionId::new().unwrap(),
+    });
+    let second_turn = TurnId::new().unwrap();
+    let snap = |revision, runner_revision, waiting, other_turn| {
+        let mut e = event.clone();
+        let ObservationEvent::State(StateEvent::Session { data, .. }) = &mut e else {
+            unreachable!()
+        };
+        data.controller_revision = revision;
+        data.runner_revision = runner_revision;
+        if waiting {
+            data.status = SessionStatus::WaitingInput;
+        }
+        if other_turn {
+            data.active_turn_id = Some(second_turn.clone());
+        }
+        data.agent_next_step.push(InputSummary {
+            message_id: MessageId::new().unwrap(),
+            mode: MessageMode::Steer,
+            queue: InputQueue::NextStep,
+            order: revision,
+        });
+        e
+    };
+    let fact = output(hub, &agent, "actual output".into());
+    let events = [
+        snap(1, 1, false, false),
+        snap(2, 2, false, false),
+        fact,
+        snap(3, 3, false, false),
+        snap(4, 4, true, false),
+        snap(5, 5, false, false),
+        snap(6, 6, false, true),
+        snap(7, 7, false, false),
+        snap(8, 6, false, false),
+    ];
+    for e in &events {
+        hub.publish_scoped(e.clone(), true);
+    }
+    async fn expect(sub: &mut EventSubscription, e: &ObservationEvent) {
+        let Some(ObservationNotification::Event(push)) = sub.recv().await.unwrap() else {
+            panic!("missing event")
+        };
+        assert_eq!(
+            serde_json::to_value(push.event).unwrap(),
+            serde_json::to_value(e).unwrap()
+        );
+    }
+    for e in &events[1..] {
+        expect(&mut a, e).await;
+    }
+    for e in &events {
+        expect(&mut o, e).await;
+    }
+}
+
+#[tokio::test]
+async fn pending_running_replacement_charges_actual_bytes_and_rejects_true_overflow() {
+    let registry = ConnectionRegistry::new(HostId::new().unwrap(), HostIncarnation::new().unwrap());
+    let agent = AgentId::new().unwrap();
+    let conn = automation(&registry, &agent);
+    let mut sub = subscribe_output(&registry, &conn.caller(), &agent);
+    let hub = &registry.observation;
+    let id = SessionIdentity {
+        host_id: hub.host_id.clone(),
+        host_incarnation: hub.incarnation.clone(),
+        agent_id: agent.clone(),
+        session_id: SessionId::new().unwrap(),
+    };
+    let small = pending::test_running(id.clone());
+    let mut other = pending::test_running(SessionIdentity {
+        session_id: SessionId::new().unwrap(),
+        ..id.clone()
+    });
+    let large = |event: &mut ObservationEvent, n, revision| {
+        let ObservationEvent::State(StateEvent::Session { data, .. }) = event else {
+            unreachable!()
+        };
+        data.owned_work.tools = vec![crate::OwnedToolWork {
+            tool_call_id: ToolCallId::new("real-tool").unwrap(),
+            name: "x".repeat(n),
+            state: ToolCallState::Running,
+        }];
+        data.controller_revision = revision;
+        data.runner_revision = revision;
+    };
+    let mut first = small.clone();
+    large(&mut first, 600_000, 1);
+    large(&mut other, 600_000, 1);
+    hub.publish_scoped(first.clone(), true);
+    hub.publish_scoped(other, true);
+    large(&mut first, 950_000, 2);
+    hub.publish_scoped(first, true);
+    assert!(hub.is_subscription_active(&sub.result().subscription_id));
+    let mut third = pending::test_running(SessionIdentity {
+        session_id: SessionId::new().unwrap(),
+        ..id
+    });
+    large(&mut third, 650_000, 3);
+    hub.publish_scoped(third, true);
+    let Some(ObservationNotification::ResyncRequired(note)) = sub.recv().await.unwrap() else {
+        panic!("real byte overflow must resync");
+    };
+    assert!(note.fault.message().contains("byte limit"));
+}
