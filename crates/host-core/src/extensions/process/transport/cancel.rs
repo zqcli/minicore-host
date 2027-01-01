@@ -155,6 +155,7 @@ impl ProcessTransport {
         // its ID reserved until then, with a hard bound on unresponsive peers.
         let output = entry.output.take();
         entry.model.take();
+        entry.delegation.take();
         entry.cancel_deadline = Some(Instant::now() + grace);
         drop(state);
         if self.cancel.try_send(id).is_err() {

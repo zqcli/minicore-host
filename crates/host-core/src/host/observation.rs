@@ -265,6 +265,7 @@ mod baseline_race_tests {
                     id: "fixture".parse().unwrap(),
                     agents: [agent_id.clone()].into(),
                     allow_steer: false,
+                    allow_delegate: false,
                     allow_message_events: false,
                     allow_output_events: false,
                 }),

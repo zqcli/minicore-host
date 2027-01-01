@@ -46,6 +46,7 @@ impl Host {
                         "agents": grant.agents,
                         "permissions": {
                             "allow_steer": grant.allow_steer,
+                            "allow_delegate": grant.allow_delegate,
                             "allow_message_events": grant.allow_message_events,
                             "allow_output_events": grant.allow_output_events,
                         }
@@ -78,7 +79,7 @@ impl Host {
         self.check_host(host_id)
     }
 
-    pub(super) fn agent_allowed(
+    pub(crate) fn agent_allowed(
         &self,
         c: &CallerContext,
         method: AutomationMethod,
@@ -97,7 +98,7 @@ impl Host {
         })
     }
 
-    pub(super) fn session_allowed(
+    pub(crate) fn session_allowed(
         &self,
         c: &CallerContext,
         method: AutomationMethod,

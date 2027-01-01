@@ -237,6 +237,7 @@ pub(super) fn automation_connection(fixture: &Fixture) -> crate::ConnectionHandl
                 id: "fixture".parse().unwrap(),
                 agents: BTreeSet::from([fixture.session.agent_id()]),
                 allow_steer: false,
+                allow_delegate: false,
                 allow_message_events: false,
                 allow_output_events: false,
             }),

@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.28.0` · **Updated**: `2026-12-30`
+> - **Baseline**: `0.28.0` · **Updated**: `2027-01-01`
 > - **Update when**: Changing `host.json`/`extensions.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -183,7 +183,12 @@ candidate. Remove requirements when disabling a package.
 
 For a trusted process, set `backend.grants.automation` in `extensions.json` to
 `{"agents":["<AgentId>"]}` using real, distinct Agent IDs. Omit it to deny access.
-`allow_steer`, `allow_message_events` and `allow_output_events` default to `false`.
+`allow_steer`, `allow_delegate`, `allow_message_events` and `allow_output_events`
+default to `false`. Opt in to `allow_delegate: true` only for a trusted tool
+which needs to delegate while handling an approved `tools.call`. Both the
+source and target Agents must be granted. This performs one native delegation
+using a live forward invocation, not arbitrary Session impersonation or a
+second tool approval. See the [wire contract](../SPEC.md#本机进程协议与权限).
 The process declares `"automation": {}` in its `ext.initialize` result and waits
 for the `ext.host_ready` notification before calling [allowed methods](../SPEC.md#本机进程协议与权限).
 This shares direct RPC access to the listed Agents' Sessions, including those

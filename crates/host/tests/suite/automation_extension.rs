@@ -167,6 +167,8 @@ def exercise(setup):
         return target
     memory, saved = create('memory'), create('persistent')
     forbidden('session.delegate', target=saved, binding=revision, operation_id=uid(), text='task')
+    rejected = rpc('turn.delegate', invocation_id=12345, action='delegate', target=saved, binding=revision, text='task')
+    assert rejected['status'] == 'rejected' and rejected['fault']['code'] == 1004, rejected
     empty = rpc('session.delegations', target=saved)
     assert not empty.get('incoming') and not empty.get('outgoing'), empty
     for patch in [dict(mode='steer'), dict(history_scope='full_raw_route'),
@@ -424,7 +426,7 @@ impl Child {
 }
 
 fn permissions() -> Value {
-    json!({"allow_steer":false,"allow_message_events":true,"allow_output_events":false})
+    json!({"allow_steer":false,"allow_delegate":false,"allow_message_events":true,"allow_output_events":false})
 }
 
 fn write(path: impl AsRef<Path>, value: &Value) {

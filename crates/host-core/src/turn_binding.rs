@@ -88,6 +88,7 @@ impl PreparedTurnBinding {
             capability: TurnCapability {
                 access: Arc::downgrade(access),
                 authority,
+                invocation: None,
             },
         }
     }
@@ -225,9 +226,37 @@ impl InternalAuthority for TurnAuthority {
 pub struct TurnCapability {
     access: Weak<ConnectionRegistry>,
     authority: Arc<TurnAuthority>,
+    invocation: Option<Arc<dyn InternalAuthority>>,
+}
+
+struct InvocationAuthority {
+    turn: Arc<TurnAuthority>,
+    check: Box<dyn Fn() -> Result<(), Fault> + Send + Sync>,
+}
+impl InternalAuthority for InvocationAuthority {
+    fn check(&self) -> Result<(), Fault> {
+        self.turn.check()?;
+        (self.check)()
+    }
+    fn source(&self) -> MessageSource {
+        self.turn.source()
+    }
 }
 
 impl TurnCapability {
+    pub(crate) fn for_invocation(
+        &self,
+        check: impl Fn() -> Result<(), Fault> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            access: self.access.clone(),
+            authority: self.authority.clone(),
+            invocation: Some(Arc::new(InvocationAuthority {
+                turn: self.authority.clone(),
+                check: Box::new(check),
+            })),
+        }
+    }
     pub(crate) fn record_approved_agent_target(
         &self,
         call: &ToolCallId,
@@ -258,7 +287,9 @@ impl TurnCapability {
         let access = self.access()?;
         Ok(CallerContext::internal(
             &access,
-            Arc::clone(&self.authority) as Arc<dyn InternalAuthority>,
+            self.invocation
+                .clone()
+                .unwrap_or_else(|| self.authority.clone()),
         ))
     }
     fn host(&self) -> Result<Arc<Host>, Fault> {

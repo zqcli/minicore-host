@@ -44,10 +44,11 @@ impl ToolBinder {
         id: &ToolId,
         spec: &ToolSpec,
         ctx: super::ToolBindContext,
+        capability: Option<crate::TurnCapability>,
     ) -> Result<Arc<dyn minicore_host_runtime::tools::Tool>, Fault> {
         match self {
             Self::Builtin(provider) => provider.bind(id, ctx),
-            Self::Process(provider) => provider.bind(spec, ctx),
+            Self::Process(provider) => provider.bind(spec, ctx, capability),
         }
     }
 }

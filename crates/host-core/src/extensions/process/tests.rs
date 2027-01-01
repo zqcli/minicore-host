@@ -273,6 +273,7 @@ fn tool(package: &PackageContributions) -> Arc<dyn Tool> {
                 cancel: Default::default(),
                 diagnostics: Default::default(),
             },
+            None,
         )
         .unwrap()
 }

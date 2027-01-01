@@ -1,5 +1,6 @@
 mod automation;
 mod cancel;
+mod delegate;
 mod io;
 mod model;
 mod route;
@@ -95,6 +96,7 @@ struct RequestContext {
     activate_route: Option<Activation>,
     on_dispatch: Option<OnDispatch>,
     model: Option<model::Window>,
+    delegation: Option<delegate::InvocationLease>,
 }
 
 struct Pending {
@@ -104,6 +106,7 @@ struct Pending {
     reply: oneshot::Sender<Reply>,
     _permit: OwnedSemaphorePermit,
     output: Option<ToolContext>,
+    delegation: Option<delegate::InvocationLease>,
     started: bool,
     cancel_deadline: Option<Instant>,
 }
@@ -175,7 +178,7 @@ impl Shared {
                 method,
                 params,
                 size,
-            } => return self.automation.admit(id, method, params, size),
+            } => return self.automation.admit(id, method, params, size, Some(self)),
             Incoming::HostRpc { id: None, .. } => (),
             Incoming::Log(params) => {
                 if let (Some(logger), Some(raw)) = (logger, params) {
@@ -361,6 +364,32 @@ impl ProcessTransport {
         .await
     }
 
+    pub(super) async fn tool_request<P: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        params: &P,
+        output: ToolContext,
+        origin: Option<(crate::TurnCapability, minicore_host_protocol::ToolCallRef)>,
+    ) -> Result<R, Failure> {
+        let delegation = origin
+            .map(|(turn, origin)| delegate::InvocationLease::new(turn, origin, output.clone()));
+        timeout(
+            self.call_timeout,
+            self.send_call(
+                "tools.call",
+                params,
+                RequestContext {
+                    output: Some(output),
+                    delegation,
+                    ..Default::default()
+                },
+                SHORT_CANCEL_GRACE,
+                None,
+            ),
+        )
+        .await
+        .map_err(|_| Failure::Timeout)?
+    }
+
     pub(super) fn reserve_request_id(&self) -> ReservedRequestId {
         ReservedRequestId(self.next.fetch_add(1, Ordering::Relaxed))
     }
@@ -403,6 +432,7 @@ impl ProcessTransport {
                 activate_route,
                 on_dispatch,
                 model: None,
+                delegation: None,
             },
             cancel.grace,
             Some(&cancel.token),
@@ -427,6 +457,7 @@ impl ProcessTransport {
                 activate_route: None,
                 on_dispatch: None,
                 model: None,
+                delegation: None,
             },
             cancel_grace,
             None,
@@ -520,6 +551,7 @@ impl ProcessTransport {
                         reply,
                         _permit: permit,
                         output: context.output,
+                        delegation: context.delegation,
                         started: false,
                         cancel_deadline: None,
                     },

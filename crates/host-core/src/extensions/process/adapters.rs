@@ -290,6 +290,7 @@ impl ProcessToolProvider {
         &self,
         spec: &ToolSpec,
         ctx: ToolBindContext,
+        capability: Option<crate::TurnCapability>,
     ) -> Result<Arc<dyn Tool>, Fault> {
         let workspace = ctx
             .workspace
@@ -313,6 +314,7 @@ impl ProcessToolProvider {
             transport: self.transport.clone(),
             workspace,
             cancel: ctx.cancel,
+            capability,
         }))
     }
 }
@@ -324,6 +326,7 @@ struct ProcessTool {
     transport: Arc<ProcessTransport>,
     workspace: Option<String>,
     cancel: CancellationToken,
+    capability: Option<crate::TurnCapability>,
 }
 
 impl Tool for ProcessTool {
@@ -347,13 +350,19 @@ impl Tool for ProcessTool {
                 arguments: invocation.arguments(),
                 workspace: self.workspace.clone(),
             };
-            let output = Some(context.clone());
+            let capability = self.capability.clone().map(|turn| {
+                let origin = minicore_host_protocol::ToolCallRef {
+                    turn_id: turn.source().turn.turn_id.clone(),
+                    tool_call_id: invocation.tool_call_id.clone(),
+                };
+                (turn, origin)
+            });
             let result: ToolsCallResult = tokio::select! {
                 biased;
                 _ = context.cancellation.cancelled() => return Err(ToolError::Cancelled),
                 _ = self.cancel.cancelled() => return Err(ToolError::Cancelled),
                 _ = tokio::time::sleep_until(context.deadline.into()) => return Err(ToolError::TimedOut),
-                response = self.transport.short_request("tools.call", &params, output) =>
+                response = self.transport.tool_request(&params, context.clone(), capability) =>
                     response.map_err(|e| tool_error(self.extension.as_str(), e))?,
             };
             let body = ToolOutput::new(result.output)

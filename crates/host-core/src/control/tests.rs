@@ -20,6 +20,7 @@ fn policy_for(agents: Vec<AgentId>) -> Arc<AutomationPolicy> {
         &AutomationGrant {
             agents,
             allow_steer: false,
+            allow_delegate: false,
             allow_message_events: true,
             allow_output_events: false,
         },

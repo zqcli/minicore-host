@@ -1,5 +1,5 @@
 //! Reverse RPC is independent of driver callback windows and forward call slots.
-use super::{Failure, ProcessTransport, encode, fault};
+use super::{Failure, ProcessTransport, Shared, delegate, encode, fault};
 use crate::{
     CallerContext, ConnectionHandle, EventSubscription, Host, ObservationNotification,
     extensions::process::{automation::*, protocol::RpcId},
@@ -248,6 +248,7 @@ impl Automation {
         method: String,
         params: Option<Box<RawValue>>,
         size: usize,
+        shared: Option<&Shared>,
     ) -> Result<Option<Vec<u8>>, Failure> {
         let key = match &id {
             RpcId::String(key) if !key.is_empty() && key.len() <= 128 => key,
@@ -310,12 +311,19 @@ impl Automation {
             id: key.clone(),
             _permit: permit,
         };
+        let delegation = (method == "turn.delegate").then(|| {
+            shared
+                .ok_or_else(|| fault("no live tool invocation"))
+                .and_then(|shared| {
+                    delegate::Call::capture(shared, &binding.caller, params.as_deref())
+                })
+        });
         let auto = self.clone();
         tokio::spawn(async move {
             tokio::select! {
                 biased;
                 _ = auto.binding_cancel.cancelled() => (),
-                _ = auto.execute(request, binding, method, params, sub_permit) => (),
+                _ = auto.execute(request, binding, method, params, sub_permit, delegation) => (),
             }
         });
         Ok(None)
@@ -328,6 +336,7 @@ impl Automation {
         method: String,
         params: Option<Box<RawValue>>,
         sub_permit: Option<OwnedSemaphorePermit>,
+        delegation: Option<Result<delegate::Call, Fault>>,
     ) {
         let id = &request.id;
         let error = |error: RpcError| {
@@ -347,6 +356,23 @@ impl Automation {
             (_, None) => AutomationRpcOutcome::Response(error(RpcError::business(fault(
                 "automation host unavailable",
             )))),
+            (Ok(_), Some(host)) if delegation.is_some() => {
+                let result = match delegation.expect("delegation route") {
+                    Ok(call) => call.execute(&host, &binding.caller).await,
+                    Err(fault) => Ok(delegate::rejected(fault)),
+                };
+                let bytes = match result {
+                    Ok(result) => encode(&minicore_host_protocol::RpcResponse::success(
+                        minicore_host_protocol::RpcId::String(id.clone()),
+                        result,
+                    ))
+                    .unwrap_or_else(|_| {
+                        error(protocol_error(-32603, "Invalid automation response"))
+                    }),
+                    Err(fault) => error(RpcError::business(fault.ensure_diagnostic_id())),
+                };
+                AutomationRpcOutcome::Response(bytes)
+            }
             (Ok(params), Some(host)) => {
                 binding
                     .dispatcher

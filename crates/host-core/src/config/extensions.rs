@@ -194,6 +194,8 @@ pub struct AutomationGrant {
     #[serde(default)]
     pub allow_steer: bool,
     #[serde(default)]
+    pub allow_delegate: bool,
+    #[serde(default)]
     pub allow_message_events: bool,
     #[serde(default)]
     pub allow_output_events: bool,
@@ -452,7 +454,12 @@ mod tests {
         let grants = &entry.backend.as_ref().unwrap().grants;
         assert_eq!(grants.names(), ["automation"]);
         let grant = grants.automation.as_ref().unwrap();
-        assert!(!grant.allow_steer && !grant.allow_message_events && !grant.allow_output_events);
+        assert!(
+            !grant.allow_steer
+                && !grant.allow_delegate
+                && !grant.allow_message_events
+                && !grant.allow_output_events
+        );
         let mut config = HostConfig::default();
         for index in 0..=MAX_AUTOMATION_EXTENSIONS {
             config

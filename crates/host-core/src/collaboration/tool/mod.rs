@@ -37,6 +37,34 @@ pub struct AgentTool {
     collaboration: Arc<CollaborationRegistry>,
 }
 
+/// Shared native create/delegation of an already resolved exact Agent.
+pub(crate) async fn create_for_agent(
+    cap: &TurnCapability,
+    action: CreateAction,
+    target: AgentRef,
+    origin: ToolCallRef,
+) -> Result<(SessionCreateReceipt, Option<DelegationSnapshot>), Fault> {
+    let own = AgentRef {
+        host_id: cap.source().host_id.clone(),
+        agent_id: cap.source().session.agent_id.clone(),
+    };
+    let patch = build_create_patch(cap, &action, &target, &own)?;
+    cap.create_session_for_collaboration(
+        SessionCreate {
+            operation_id: OperationId::new().map_err(id_fault)?,
+            target,
+            mode: action.mode.or(Some(StorageMode::Memory)),
+            overrides: (!patch.is_empty()).then_some(SessionOverrides(patch)),
+            initial_message: None,
+        },
+        action.alias,
+        action.text,
+        action.allow_delegation,
+        origin,
+    )
+    .await
+}
+
 fn resolve_session(
     turn: &TurnCapability,
     registry: &CollaborationRegistry,
@@ -220,23 +248,7 @@ impl AgentTool {
             },
             None => own.clone(),
         };
-        let patch = build_create_patch(cap, &action, &target, &own)?;
-        let req = SessionCreate {
-            operation_id: OperationId::new().map_err(id_fault)?,
-            target,
-            mode: action.mode.or(Some(StorageMode::Memory)),
-            overrides: (!patch.is_empty()).then_some(SessionOverrides(patch)),
-            initial_message: None,
-        };
-        let (receipt, snapshot) = cap
-            .create_session_for_collaboration(
-                req,
-                action.alias,
-                action.text,
-                action.allow_delegation,
-                origin,
-            )
-            .await?;
+        let (receipt, snapshot) = create_for_agent(cap, action, target, origin).await?;
         let mut result = encoded(receipt)?;
         if let Some(snapshot) = snapshot {
             result["task_message_id"] = json!(snapshot.task_message_id);

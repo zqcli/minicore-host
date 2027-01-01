@@ -95,7 +95,7 @@ fn value(frame: &Frame) -> Value {
 
 fn admit(auto: &Arc<Automation>, id: &str, method: &str) {
     assert!(
-        auto.admit(RpcId::String(id.into()), method.into(), None, 80)
+        auto.admit(RpcId::String(id.into()), method.into(), None, 80, None)
             .unwrap()
             .is_none()
     );
@@ -196,7 +196,13 @@ async fn stalled_stdin_bounds_the_overflow_rejection_wait() {
         admit(&auto, "burst", "turn.result");
     }
     let overflow = auto
-        .admit(RpcId::String("last".into()), "turn.result".into(), None, 80)
+        .admit(
+            RpcId::String("last".into()),
+            "turn.result".into(),
+            None,
+            80,
+            None,
+        )
         .unwrap()
         .unwrap();
     let wait = auto.send_rejection(overflow);
@@ -252,4 +258,16 @@ async fn queued_replies_reserve_ids_and_slots_until_written_or_discarded() {
     );
     assert!(auto.in_flight_ids.lock().unwrap().is_empty());
     auto.deactivate();
+}
+
+#[tokio::test]
+async fn delegation_cannot_be_requested_by_an_autonomous_automation() {
+    let (_host, _registry, auto, mut out) = activated();
+    out.recv(&auto).await.unwrap().on_written.unwrap()();
+    admit(&auto, "delegate", "turn.delegate");
+    let response = out.recv(&auto).await.unwrap();
+    let value = value(&response);
+    assert_eq!(value["result"]["status"], "rejected");
+    assert!(value["result"].get("snapshot").is_none());
+    assert!(value["result"]["fault"]["diagnostic_id"].is_string());
 }

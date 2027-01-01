@@ -157,6 +157,7 @@ impl ProductionResources {
                             ..Default::default()
                         },
                     },
+                    Some(binding.capability()),
                 )?;
                 builder
                     .register_arc_checked(tool, spec)
