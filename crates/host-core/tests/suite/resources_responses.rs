@@ -710,3 +710,105 @@ async fn subagent_inherits_web_search_on_responses_overrides_and_omits_on_chat()
         "subagent must inherit caller web_search=live on Responses model: {inherited_req}"
     );
 }
+
+/// Ordinary operator delegation and an extension's native reverse delegation
+/// reach this same resource-preparation path.
+#[tokio::test]
+async fn delegated_model_override_respects_web_search_off_and_rejects_active_search() {
+    let mut responses =
+        Server::start(vec![(response("default", "ordinary follow-up"), None)]).await;
+    let mut chat = Server::start(vec![(answer("override complete"), None)]).await;
+    let config = with_chat_model(responses_config(&responses.endpoint), &chat.endpoint);
+    let builder = HostResourceBuilder::builtins().unwrap();
+    let host = Host::memory_configured(prepare(&builder, config).await).unwrap();
+    let connection = host.connect().unwrap();
+    let caller = connection.caller();
+    for mode in [
+        WebSearchMode::Off,
+        WebSearchMode::Live,
+        WebSearchMode::Cached,
+    ] {
+        let mut create = request(vec![], None);
+        create.config.session_defaults.web_search = Some(mode);
+        let receipt = host.create_agent_async(&caller, create).await.unwrap();
+        let target = SessionRef {
+            agent_id: receipt.agent_id.unwrap(),
+            session_id: receipt.session_id.unwrap(),
+        };
+        let delegation = host
+            .session_delegate(
+                &caller,
+                SessionDelegateRequest {
+                    target: (&target).into(),
+                    binding: BindingExpectation::Current {},
+                    operation_id: OperationId::new().unwrap(),
+                    message_id: None,
+                    text: "delegated to chat override".into(),
+                    model: Some("chat-model".parse().unwrap()),
+                    reasoning: Some(ReasoningPreference::Auto),
+                },
+            )
+            .unwrap();
+        let task_message_id = delegation.result.task_message_id;
+        if mode == WebSearchMode::Off {
+            let body = chat.request().await;
+            assert!(body["messages"].is_array());
+            assert!(body.to_string().contains("delegated to chat override"));
+            assert!(body.get("web_search").is_none());
+        }
+        let terminal = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let found = host
+                    .session_delegations(
+                        &caller,
+                        SessionDelegationsRequest {
+                            target: None,
+                            task_message_id: Some(task_message_id.clone()),
+                            operation_id: None,
+                        },
+                    )
+                    .unwrap();
+                let Some(DelegationLookupStatus::Found { delegation }) = found.lookup else {
+                    panic!("accepted task disappeared");
+                };
+                if delegation.execution.is_terminal() {
+                    break delegation;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let info = host.session_info(&caller, &(&target).into()).unwrap();
+        assert_eq!(info.config.web_search, Some(mode));
+        assert_eq!(info.config.model.as_str(), "custom/provider/chat");
+        if mode == WebSearchMode::Off {
+            assert!(matches!(
+                terminal.execution,
+                DelegationExecutionStatus::Completed { .. }
+            ));
+            send(&host, &caller, &target, "ordinary default after override");
+            let body = responses.request().await;
+            assert_responses_request(&body);
+            assert!(body.to_string().contains("ordinary default after override"));
+            assert!(
+                !body["tools"]
+                    .as_array()
+                    .is_some_and(|tools| tools.iter().any(|tool| tool["type"] == "web_search"))
+            );
+            assert_eq!(
+                settled(&host, &caller, &target, 2).await[1].outcome,
+                Some(TurnOutcome::Completed)
+            );
+        } else {
+            assert!(matches!(
+                terminal.execution,
+                DelegationExecutionStatus::NotExecuted {}
+            ));
+            assert_eq!(
+                terminal.fault.as_ref().and_then(Fault::kind),
+                Some(FaultKind::SessionConfigInvalid)
+            );
+        }
+    }
+}

@@ -437,7 +437,10 @@ impl SessionController {
                     }
                 };
                 if prep.overridden
-                    && prep.config.web_search.is_some()
+                    && matches!(
+                        prep.config.web_search,
+                        Some(WebSearchMode::Live | WebSearchMode::Cached)
+                    )
                     && snapshot
                         .config
                         .models
