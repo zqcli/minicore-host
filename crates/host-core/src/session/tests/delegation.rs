@@ -1,5 +1,5 @@
 use super::*;
-use crate::{DelegationContext, Host, QueuedDelegation, SessionSubscription};
+use crate::{DelegationContext, Host, QueuedDelegation, SessionSubscription, StateEvent};
 use std::time::Duration;
 
 fn message(text: &str, mode: MessageMode) -> MessageInput {
@@ -241,10 +241,23 @@ async fn message_and_completion_subscriptions_skip_retained_history_but_validate
             assert!(sub.result().initial_states.is_empty());
             assert!(sub.result().output_positions.is_empty());
         }
-        assert_eq!(
-            subscribe(scope, EventCategory::State).err().unwrap().kind(),
-            Some(FaultKind::SessionHistoryLoadFailed)
-        );
+        if matches!(
+            scope,
+            SubscriptionScope::Host { .. } | SubscriptionScope::Agent { .. }
+        ) {
+            // Broad current-work observations must not depend on an old
+            // completed Turn's retained identity. Precise reads still do.
+            let sub = subscribe(scope, EventCategory::State).unwrap();
+            assert!(sub.result().initial_states.iter().all(|event| !matches!(
+                event,
+                StateEvent::Turn { .. } | StateEvent::Toolcall { .. }
+            )));
+        } else {
+            assert_eq!(
+                subscribe(scope, EventCategory::State).err().unwrap().kind(),
+                Some(FaultKind::SessionHistoryLoadFailed)
+            );
+        }
     }
     for category in [EventCategory::Message, EventCategory::Completion] {
         let missing = turn(TurnId::new().unwrap());
