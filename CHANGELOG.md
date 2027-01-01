@@ -16,6 +16,8 @@ All notable changes to `minicore-host` are documented in this file.
   one native delegation within a live, approved process-tool invocation. Both
   source and target Agents must be authorized; the effect retains its genuine
   parent Session, Turn and ToolCall association without a second model call.
+  Existing-Session delegation forwards optional native nested-delegation
+  permission, model and reasoning selections without altering Session defaults.
 - Reuse native existing-Session delegation and delegated memory-Session
   creation, including Host admission, limit and ancestry checks, receipt
   handling, completion delivery and reclamation. Reject stale or consumed

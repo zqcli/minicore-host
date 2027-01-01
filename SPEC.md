@@ -1186,7 +1186,7 @@ Automation 请求 ID 为非空字符串（最多 128 字节），双向帧各限
 
 `turn.delegate` 仅属于 Automation 反向协议，不是 Operator RPC。需配置显式 `allow_delegate: true`，使用本进程当前尚未完成、已通过原生工具审批的 `tools.call` 信封数字 ID（`invocation_id`）；同一调用至多受理一次派发。请求仅接受以下两种对象：
 
-- `{"invocation_id":42,"action":"delegate","target":{"session_id":"<SessionId>"},"binding":{"mode":"revision","binding_revision":0},"text":"任务"}`：委派给已存在、绑定版本匹配的可见 Session。
+- `{"invocation_id":42,"action":"delegate","target":{"session_id":"<SessionId>"},"binding":{"mode":"revision","binding_revision":0},"text":"任务"}`：委派给已存在、绑定版本匹配的可见 Session。可选 `allow_delegation`（默认原生 false）、`model` 和 `reasoning` 复用原生委派权限及单 Turn 模型覆盖；省略覆盖则使用目标会话当前配置。
 - `{"invocation_id":42,"action":"create","agent":"<AgentId>","alias":"helper","mode":"memory","allow_delegation":false,"text":"任务"}`：复用原生 `agent(create)` 的工作区/执行配置继承及 memory Session 创建、委派和回收。
 
 Host 从真实在途调用取得 TurnCapability 和 ToolCallRef，校验授权的源及目标 Agent、会话可见性、绑定、调用生命周期及配置代；不信任请求中自称的父 Session 或 ToolCall ID。只使用该业务工具原本的审批，不再次进入 `agent` 工具 Hook/审批（避免嵌套回调死锁），仍经原生委派受理、深度/额度/祖先检查及结果通知路径。成功返回 `{task_message_id,accepted,snapshot}`（`accepted` 为完整 `MessageAccepted`）；确认未委派返回 `{status:"rejected",fault}`，未收回执或无法确认的错误不表示未执行，禁止据此自动重派。取消、完成或授权代失效关闭尚未获准的调用权；已受理的原生操作可独立完成，不保证撤销已受理的副作用。绑定的真实原始工具保持委派关联，不生成虚拟工具调用。无授权的扩展不能用此方法代替任意父 Session 派发；普通 `session.delegate` 仍仅限 Operator。

@@ -59,6 +59,12 @@ enum Request {
         target: SessionTarget,
         binding: BindingExpectation,
         text: String,
+        #[serde(default, deserialize_with = "crate::present")]
+        allow_delegation: Option<bool>,
+        #[serde(default, deserialize_with = "crate::present")]
+        model: Option<ModelRef>,
+        #[serde(default, deserialize_with = "crate::present")]
+        reasoning: Option<ReasoningPreference>,
     },
     Create {
         invocation_id: u64,
@@ -179,6 +185,9 @@ impl Call {
                 target,
                 binding,
                 text,
+                allow_delegation,
+                model,
+                reasoning,
                 ..
             } => {
                 let BindingExpectation::Revision { binding_revision } = binding else {
@@ -191,6 +200,7 @@ impl Call {
                 if revision != binding_revision {
                     return Err(forbidden("delegation target binding changed"));
                 }
+                let selection = TurnModelOverride { model, reasoning };
                 turn.delegate_resolved(
                     ResolvedTarget {
                         session,
@@ -198,8 +208,8 @@ impl Call {
                     },
                     text,
                     None,
-                    None,
-                    None,
+                    (!selection.is_empty()).then_some(selection),
+                    allow_delegation,
                     self.origin,
                 )?
             }
@@ -275,5 +285,51 @@ impl Call {
         Ok(
             json!({"task_message_id":snapshot.task_message_id,"accepted":accepted,"snapshot":snapshot}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_native_delegation_selection_is_explicit_and_turn_local() {
+        let mut value = json!({
+            "invocation_id": 1,
+            "action": "delegate",
+            "target": {"session_id": SessionId::new().unwrap()},
+            "binding": {"mode":"revision","binding_revision":0},
+            "text": "task",
+        });
+        let parse = |v: &Value| serde_json::from_value::<Request>(v.clone());
+        assert!(matches!(
+            parse(&value).unwrap(),
+            Request::Delegate {
+                allow_delegation: None,
+                model: None,
+                reasoning: None,
+                ..
+            }
+        ));
+        value["allow_delegation"] = json!(true);
+        value["model"] = json!("demo/model");
+        value["reasoning"] = json!("high");
+        let Request::Delegate {
+            allow_delegation,
+            model,
+            reasoning,
+            ..
+        } = parse(&value).unwrap()
+        else {
+            panic!("wrong action")
+        };
+        assert_eq!(allow_delegation, Some(true));
+        assert_eq!(model.unwrap().as_str(), "demo/model");
+        assert_eq!(reasoning, Some(ReasoningPreference::High));
+        for key in ["allow_delegation", "model", "reasoning"] {
+            let mut invalid = value.clone();
+            invalid[key] = Value::Null;
+            assert!(parse(&invalid).is_err());
+        }
     }
 }

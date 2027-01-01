@@ -188,7 +188,9 @@ default to `false`. Opt in to `allow_delegate: true` only for a trusted tool
 which needs to delegate while handling an approved `tools.call`. Both the
 source and target Agents must be granted. This performs one native delegation
 using a live forward invocation, not arbitrary Session impersonation or a
-second tool approval. See the [wire contract](../SPEC.md#本机进程协议与权限).
+second tool approval. Existing-Session delegation optionally passes native
+`allow_delegation`, `model` and `reasoning` for child-task authorization and
+a single-Turn selection; omitted values retain native defaults. See the [wire contract](../SPEC.md#本机进程协议与权限).
 The process declares `"automation": {}` in its `ext.initialize` result and waits
 for the `ext.host_ready` notification before calling [allowed methods](../SPEC.md#本机进程协议与权限).
 This shares direct RPC access to the listed Agents' Sessions, including those
