@@ -268,6 +268,7 @@ async fn delegation_cannot_be_requested_by_an_autonomous_automation() {
     let response = out.recv(&auto).await.unwrap();
     let value = value(&response);
     assert_eq!(value["result"]["status"], "rejected");
+    assert_eq!(value["result"]["fault"]["code"], 1004);
     assert!(value["result"].get("snapshot").is_none());
     assert!(value["result"]["fault"]["diagnostic_id"].is_string());
 }

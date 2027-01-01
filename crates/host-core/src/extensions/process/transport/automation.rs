@@ -311,13 +311,8 @@ impl Automation {
             id: key.clone(),
             _permit: permit,
         };
-        let delegation = (method == "turn.delegate").then(|| {
-            shared
-                .ok_or_else(|| fault("no live tool invocation"))
-                .and_then(|shared| {
-                    delegate::Call::capture(shared, &binding.caller, params.as_deref())
-                })
-        });
+        let delegation = (method == "turn.delegate")
+            .then(|| delegate::Call::capture(shared, &binding.caller, params.as_deref()));
         let auto = self.clone();
         tokio::spawn(async move {
             tokio::select! {
@@ -347,17 +342,12 @@ impl Automation {
             })
             .expect("bounded automation error")
         };
-        let params = params.map_or_else(|| Ok(json!({})), |raw| serde_json::from_str(raw.get()));
-        let outcome = match (params, binding.host.upgrade()) {
-            (Err(_), _) => AutomationRpcOutcome::Response(error(protocol_error(
-                -32602,
-                "Invalid method parameters",
-            ))),
-            (_, None) => AutomationRpcOutcome::Response(error(RpcError::business(fault(
+        let outcome = match (binding.host.upgrade(), delegation) {
+            (None, _) => AutomationRpcOutcome::Response(error(RpcError::business(fault(
                 "automation host unavailable",
             )))),
-            (Ok(_), Some(host)) if delegation.is_some() => {
-                let result = match delegation.expect("delegation route") {
+            (Some(host), Some(delegation)) => {
+                let result = match delegation {
                     Ok(call) => call.execute(&host, &binding.caller).await,
                     Err(fault) => Ok(delegate::rejected(fault)),
                 };
@@ -369,22 +359,30 @@ impl Automation {
                     .unwrap_or_else(|_| {
                         error(protocol_error(-32603, "Invalid automation response"))
                     }),
-                    Err(fault) => error(RpcError::business(fault.ensure_diagnostic_id())),
+                    Err(fault) => error(RpcError::business(delegate::diagnostic(fault))),
                 };
                 AutomationRpcOutcome::Response(bytes)
             }
-            (Ok(params), Some(host)) => {
-                binding
-                    .dispatcher
-                    .dispatch(
-                        host,
-                        binding.caller.clone(),
-                        id.clone(),
-                        method,
-                        params,
-                        MAX_AUTOMATION_OUTBOUND_BYTES,
-                    )
-                    .await
+            (Some(host), None) => {
+                match params.map_or_else(|| Ok(json!({})), |raw| serde_json::from_str(raw.get())) {
+                    Err(_) => AutomationRpcOutcome::Response(error(protocol_error(
+                        -32602,
+                        "Invalid method parameters",
+                    ))),
+                    Ok(params) => {
+                        binding
+                            .dispatcher
+                            .dispatch(
+                                host,
+                                binding.caller.clone(),
+                                id.clone(),
+                                method,
+                                params,
+                                MAX_AUTOMATION_OUTBOUND_BYTES,
+                            )
+                            .await
+                    }
+                }
             }
         };
         let (mut bytes, mut stream) = match outcome {

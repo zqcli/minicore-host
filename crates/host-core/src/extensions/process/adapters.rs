@@ -157,6 +157,10 @@ impl ProcessExtensionInstance {
                 ToolBinder::Process(Arc::new(ProcessToolProvider {
                     extension: self.extension.clone(),
                     transport: self.transport.clone(),
+                    allow_delegate: self
+                        .automation_grant
+                        .as_ref()
+                        .is_some_and(|grant| grant.allow_delegate),
                 })),
             )?;
         }
@@ -283,6 +287,7 @@ impl CommandProvider for ProcessCommandProvider {
 pub struct ProcessToolProvider {
     extension: ExtensionId,
     transport: Arc<ProcessTransport>,
+    allow_delegate: bool,
 }
 
 impl ProcessToolProvider {
@@ -314,7 +319,7 @@ impl ProcessToolProvider {
             transport: self.transport.clone(),
             workspace,
             cancel: ctx.cancel,
-            capability,
+            capability: capability.filter(|_| self.allow_delegate),
         }))
     }
 }

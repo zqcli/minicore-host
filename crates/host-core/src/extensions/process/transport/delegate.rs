@@ -8,7 +8,15 @@ use crate::{
     turn_binding::ResolvedTarget,
 };
 use minicore_host_protocol::*;
-use minicore_host_runtime::tools::ToolContext;
+use minicore_host_runtime::{
+    diagnostics::{EventData, Scope, diagnostic_events},
+    tools::ToolContext,
+};
+use tracing::Level;
+
+diagnostic_events! {
+    const REVERSE_DELEGATION_FAILED: (Level::WARN, Scope::Host, "extension.automation", "automation.delegation_failed", "Extension delegation failed");
+}
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -71,8 +79,14 @@ impl Request {
     }
 }
 
+pub(super) fn diagnostic(fault: Fault) -> Fault {
+    let fault = fault.ensure_diagnostic_id();
+    REVERSE_DELEGATION_FAILED.emit(|| EventData::default().fault(&fault));
+    fault
+}
+
 pub(super) fn rejected(fault: Fault) -> Value {
-    json!({"status":"rejected","fault":fault.ensure_diagnostic_id()})
+    json!({"status":"rejected","fault":diagnostic(fault)})
 }
 
 pub(super) struct Call {
@@ -82,7 +96,7 @@ pub(super) struct Call {
 }
 impl Call {
     pub(super) fn capture(
-        shared: &Shared,
+        shared: Option<&Shared>,
         caller: &CallerContext,
         raw: Option<&serde_json::value::RawValue>,
     ) -> Result<Self, Fault> {
@@ -98,6 +112,8 @@ impl Call {
                     "invalid turn.delegate parameters",
                 )
             })?;
+        let shared =
+            shared.ok_or_else(|| forbidden("delegation requires a live tool invocation"))?;
         let mut state = shared.state.lock().unwrap();
         let window = state
             .pending
