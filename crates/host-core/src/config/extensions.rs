@@ -196,6 +196,8 @@ pub struct AutomationGrant {
     #[serde(default)]
     pub allow_delegate: bool,
     #[serde(default)]
+    pub allow_root_delegate: bool,
+    #[serde(default)]
     pub allow_message_events: bool,
     #[serde(default)]
     pub allow_output_events: bool,
@@ -457,6 +459,7 @@ mod tests {
         assert!(
             !grant.allow_steer
                 && !grant.allow_delegate
+                && !grant.allow_root_delegate
                 && !grant.allow_message_events
                 && !grant.allow_output_events
         );

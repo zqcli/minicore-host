@@ -1082,6 +1082,7 @@ async fn process_tool_and_gate_share_only_the_current_native_or_external_task() 
                     text: "echo".into(),
                     model: None,
                     reasoning: None,
+                    allow_delegation: None,
                 },
             )
             .unwrap()

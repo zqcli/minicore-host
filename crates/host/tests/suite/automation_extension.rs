@@ -167,6 +167,10 @@ def exercise(setup):
         return target
     memory, saved = create('memory'), create('persistent')
     forbidden('session.delegate', target=saved, binding=revision, operation_id=uid(), text='task')
+    root = setup.get('root_delegate', False)
+    params = dict(target=saved, binding=revision, operation_id=uid(), message_id=uid(), text='task')
+    if not root:
+        forbidden('session.delegate', **params)
     rejected = rpc('turn.delegate', invocation_id=12345, action='delegate', target=saved, binding=revision, text='task')
     assert rejected['status'] == 'rejected' and rejected['fault']['code'] == 1004, rejected
     empty = rpc('session.delegations', target=saved)
@@ -186,6 +190,44 @@ def exercise(setup):
     for sid in (visible, setup['orphan'], memory['session_id'], saved['session_id']):
         assert rpc('session.state', target=dict(session_id=sid))['data']['status'] == 'idle'
 
+    if root:
+        root_target = create('memory')
+        root_params = dict(target=root_target, binding=revision, operation_id=uid(), message_id=uid(), text='native root')
+        grant = rpc('session.delegate', **dict(root_params, allow_delegation=True, model='fixture/root', reasoning='high'))
+        snap = grant['result']['snapshot']
+        assert grant['operation_id'] == root_params['operation_id']
+        assert grant['result']['accepted']['delivery'] == 'accepted'
+        assert snap['task_message_id'] == root_params['message_id'] and snap['automation_id'] == 'fixture'
+        assert 'caller' not in snap and 'origin' not in snap and snap['delivery']['status'] == 'not_applicable'
+        rpc('session.delegate', (3204, 'SESSION_INPUT_INVALID'), **root_params)
+        # Different message ID with the same authorized operation must not enqueue a second root.
+        rpc('session.delegate', (3204, 'SESSION_INPUT_INVALID'), **dict(root_params, message_id=uid()))
+        while model is None:
+            dispatch(read())
+        assert model['params']['model'] == 'root' and model['params']['request']['reasoning'] == 'high', model
+        bound = event('message.bound')
+        assert bound['message_id'] == root_params['message_id'] and bound['data']['source'] == source
+        actual = rpc('session.delegations', task_message_id=root_params['message_id'])['lookup']['delegation']
+        assert actual['execution']['status'] == 'running' and actual['execution']['turn_id'] == bound['turn_id']
+        finish_model()
+        completed = event('turn.finished')
+        final = event('delegation.state')
+        while final['task_message_id'] != root_params['message_id'] or final['execution']['status'] != 'completed':
+            final = event('delegation.state')
+        exact = rpc('session.delegations', operation_id=root_params['operation_id'])['lookup']['delegation']
+        assert exact['task_message_id'] == root_params['message_id'] and exact['execution']['status'] == 'completed'
+        assert exact['automation_id'] == 'fixture' and exact['delivery']['status'] == 'not_applicable'
+        # Consume previous acceptance, leaving only the next normal input for the baseline.
+        assert event('message.accepted')['message_id'] == root_params['message_id']
+        history = rpc('turn.result', target=root_target, turn_id=completed['turn_id'])
+        inputs = [row for row in history['records'] if row['kind'] == 'user']
+        assert inputs[0]['message_id'] == root_params['message_id'] and inputs[0]['source'] == source
+        assert rpc('session.get', target=root_target)['config']['model'] == 'fixture/model'
+        assert rpc('session.get', target=root_target)['config']['reasoning'] == 'auto'
+        rpc('session.close', target=root_target, operation_id=uid(), binding=revision)
+        assert event('session.closed')['session_id'] == root_target['session_id']
+        # Drain this independent root's delegation events before existing Operator checks.
+        events[:] = [e for e in events if e.get('task_message_id') != root_params['message_id']]
     mid = start(saved)
     accepted = event('message.accepted')
     assert accepted['message_id'] == mid and accepted['data']['source'] == source
@@ -210,6 +252,8 @@ def exercise(setup):
         dispatch(read())
     task = barrier('observed', memory=memory['session_id'], persistent=saved['session_id'])
     queued = event('delegation.state')
+    while queued['task_message_id'] != task['task_message_id']:
+        queued = event('delegation.state')
     assert queued['task_message_id'] == task['task_message_id'] and 'caller' not in queued, queued
     ordinary = dict(session_id=visible)
     listed = rpc('session.delegations', target=ordinary)
@@ -422,13 +466,15 @@ impl Child {
         self.0.get_mut().write_all(line.as_bytes()).await.unwrap();
     }
 
-    async fn ready(&mut self, client: &HostClient, a: &AgentRef) {
+    async fn ready(&mut self, client: &HostClient, a: &AgentRef, root_delegate: bool) {
         let ready = self.expect("ready").await;
+        let mut expected = permissions();
+        expected["allow_root_delegate"] = json!(root_delegate);
         assert_eq!(
             ready["params"],
             json!({
                 "host_id": a.host_id, "host_incarnation": client.initial_info().host_incarnation,
-                "automation": {"id":"fixture", "agents":[a.agent_id], "permissions": permissions()}
+                "automation": {"id":"fixture", "agents":[a.agent_id], "permissions": expected}
             })
         );
     }
@@ -440,7 +486,7 @@ impl Child {
 }
 
 fn permissions() -> Value {
-    json!({"allow_steer":false,"allow_delegate":false,"allow_message_events":true,"allow_output_events":false})
+    json!({"allow_steer":false,"allow_delegate":false,"allow_root_delegate":false,"allow_message_events":true,"allow_output_events":false})
 }
 
 fn write(path: impl AsRef<Path>, value: &Value) {
@@ -479,12 +525,19 @@ async fn rebind(session: &SessionClient, to: &AgentRef) {
 
 #[tokio::test]
 async fn process_automation_obeys_session_visibility_and_generation_lifetimes() {
-    timeout(Duration::from_secs(45), scenario())
+    timeout(Duration::from_secs(45), scenario(false))
         .await
         .expect("automation fixture stalled");
 }
 
-async fn scenario() {
+#[tokio::test]
+async fn granted_automation_uses_native_root_delegation_over_process_rpc() {
+    timeout(Duration::from_secs(45), scenario(true))
+        .await
+        .expect("root delegation fixture stalled");
+}
+
+async fn scenario(root_delegate: bool) {
     let root = tempfile::tempdir().unwrap();
     let config = root.path().join("config");
     fs::create_dir_all(config.join("agents")).unwrap();
@@ -505,8 +558,12 @@ async fn scenario() {
     agent_file("b", "B");
     let mut file = config_file::declaration(&HostConfig::default());
     file["providers"] = json!({"fixture":{"api":{"kind":"extension","extension_id":"fixture"}}});
-    file["models"] = json!([{"name":"fixture/model","provider":"fixture","model":"test",
-        "reasoning":["auto"],"context_window":128000,"supports_tools":true}]);
+    file["models"] = json!([
+        {"name":"fixture/model","provider":"fixture","model":"test",
+         "reasoning":["auto"],"context_window":128000,"supports_tools":true},
+        {"name":"fixture/root","provider":"fixture","model":"root",
+         "reasoning":["high"],"context_window":128000,"supports_tools":true}
+    ]);
     file["model_retries"] = json!(0);
     write(config.join("host.json"), &file);
     let python = python();
@@ -516,6 +573,7 @@ async fn scenario() {
         let mut grants = json!({"model_provider":true});
         if !agents.is_empty() {
             grants["automation"] = permissions();
+            grants["automation"]["allow_root_delegate"] = json!(root_delegate);
             grants["automation"]["agents"] = json!(agents);
         }
         write(
@@ -573,7 +631,7 @@ async fn scenario() {
     let human = HostClient::in_process(host.clone()).unwrap();
     assert!(human.initial_info().can_operate);
     let mut old = Child::initialized(&listener).await;
-    old.ready(&human, &a).await;
+    old.ready(&human, &a, root_delegate).await;
     let info = human.session(&orphan).info(options()).await.unwrap();
     assert!(info.origin.is_agent());
     assert_eq!(info.created_by_session_id.as_ref(), Some(&incoming));
@@ -606,7 +664,7 @@ async fn scenario() {
         .await
         .unwrap();
     old.proceed(json!({
-        "visible":visible,"b":b.agent_id,"unknown_agent":AgentId::new().unwrap(),
+        "visible":visible,"b":b.agent_id,"root_delegate":root_delegate,"unknown_agent":AgentId::new().unwrap(),
         "orphan":orphan,"hidden":[incoming, fork.data.session.session_id, SessionId::new().unwrap()],
         "human_subscription":sub.result().subscription_id
     }))
@@ -768,7 +826,7 @@ async fn scenario() {
     old.proceed(json!({})).await;
     old.stopped().await;
     let mut new = Child::initialized(&listener).await;
-    new.ready(&human, &a).await;
+    new.ready(&human, &a, root_delegate).await;
     new.proceed(json!({"session_id":sessions["persistent"], "orphan":orphan}))
         .await;
     new.expect("leased").await;

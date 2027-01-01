@@ -168,6 +168,7 @@ fn automation(registry: &Arc<ConnectionRegistry>, agent: &AgentId) -> Connection
         agents: BTreeSet::from([agent.clone()]),
         allow_steer: false,
         allow_delegate: false,
+        allow_root_delegate: false,
         allow_message_events: false,
         allow_output_events: true,
     };

@@ -1,7 +1,7 @@
 # Host Configuration & Tool Approval Guide
 
 > - **Purpose**: Operator and user reference for the Host JSON configuration directory, `default_model` fallback, instruction layers, explicit reload, and built-in tool approval.
-> - **Baseline**: `0.28.2` · **Updated**: `2027-01-01`
+> - **Baseline**: `0.28.3` · **Updated**: `2027-01-01`
 > - **Update when**: Changing `host.json`/`extensions.json`/`agents/*.json`/`roles/*.json` schemas, CLI startup flags, fallback rules, or tool approval policies. Keep protocol semantics in `SPEC.md`.
 
 ## Table of Contents
@@ -183,7 +183,7 @@ candidate. Remove requirements when disabling a package.
 
 For a trusted process, set `backend.grants.automation` in `extensions.json` to
 `{"agents":["<AgentId>"]}` using real, distinct Agent IDs. Omit it to deny access.
-`allow_steer`, `allow_delegate`, `allow_message_events` and `allow_output_events`
+`allow_steer`, `allow_delegate`, `allow_root_delegate`, `allow_message_events` and `allow_output_events`
 default to `false`. Opt in to `allow_delegate: true` only for a trusted tool
 which needs to delegate while handling an approved `tools.call`. Both the
 source and target Agents must be granted. This performs one native delegation
@@ -191,6 +191,15 @@ using a live forward invocation, not arbitrary Session impersonation or a
 second tool approval. Existing-Session delegation optionally passes native
 `allow_delegation`, `model` and `reasoning` for child-task authorization and
 a single-Turn selection; omitted values retain native defaults. See the [wire contract](../SPEC.md#本机进程协议与权限).
+Use the distinct `allow_root_delegate: true` grant only for trusted processes
+that own independent work scheduling. It enables `session.delegate` on a granted
+Session with explicit `message_id`, `operation_id` and a revision binding.
+This is a native root task with a Host-authored `automation_id`, no parent Turn,
+optional one-Turn model/reasoning and opt-in `allow_delegation`. It consumes the
+same native capacity and automation queue budget. Missing receipts require exact
+`session.delegations` reconciliation, not replay. Existing `allow_delegate` keeps
+its tool-invocation-only meaning.
+
 The process declares `"automation": {}` in its `ext.initialize` result and waits
 for the `ext.host_ready` notification before calling [allowed methods](../SPEC.md#本机进程协议与权限).
 This shares direct RPC access to the listed Agents' Sessions, including those

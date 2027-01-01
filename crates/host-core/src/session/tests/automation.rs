@@ -107,6 +107,7 @@ async fn oversized_list() -> ListFixture {
                 agents: BTreeSet::from([agent.agent_id.clone()]),
                 allow_steer: false,
                 allow_delegate: false,
+                allow_root_delegate: false,
                 allow_message_events: false,
                 allow_output_events: false,
             }),
@@ -215,6 +216,7 @@ async fn agent_origin_preserves_visibility_guards_and_hides_creator() {
                 agents: [creator.agent_id].into(),
                 allow_steer: false,
                 allow_delegate: false,
+                allow_root_delegate: false,
                 allow_message_events: true,
                 allow_output_events: true,
             }),
@@ -310,6 +312,7 @@ async fn initial_task_acceptance_is_published_once_at_session_publication() {
                     task_message_id: id.clone(),
                     caller: Some(parent),
                     operation_id: None,
+                    automation_id: None,
                     origin: None,
                     label: None,
                     ancestor_tasks: vec![],
@@ -319,6 +322,7 @@ async fn initial_task_acceptance_is_published_once_at_session_publication() {
                 turn_override: None,
             },
             true,
+            None,
         )
         .unwrap();
     assert_eq!(accepted.message_id, id);

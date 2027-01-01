@@ -21,6 +21,7 @@ fn policy_for(agents: Vec<AgentId>) -> Arc<AutomationPolicy> {
             agents,
             allow_steer: false,
             allow_delegate: false,
+            allow_root_delegate: false,
             allow_message_events: true,
             allow_output_events: false,
         },
@@ -273,6 +274,7 @@ fn automation_delegation_selectors_only_search_visible_records() {
             .reserve(ReserveParams {
                 task_message_id: MessageId::new().unwrap(),
                 operation_id: Some(operation.clone()),
+                automation_id: None,
                 caller,
                 caller_context: None,
                 target_session_id: Some(target.session_id.clone()),

@@ -91,6 +91,7 @@ fn operator_request(target: &SessionRef) -> SessionDelegateRequest {
         text: "operator task".into(),
         model: None,
         reasoning: None,
+        allow_delegation: None,
     }
 }
 fn lookup(f: &Fixture, id: &MessageId) -> DelegationSnapshot {

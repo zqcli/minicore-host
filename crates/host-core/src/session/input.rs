@@ -196,7 +196,10 @@ impl SessionController {
         Ok(())
     }
 
-    fn check_automation_queue(state: &SessionState, message: &MessageInput) -> Result<(), Fault> {
+    pub(super) fn check_automation_queue(
+        state: &SessionState,
+        message: &MessageInput,
+    ) -> Result<(), Fault> {
         let (mut count, mut bytes) = (1, message.text.len());
         for lanes in [&state.inbox.user, &state.inbox.agent] {
             for queued in lanes.next_step.iter().chain(&lanes.next_turn) {

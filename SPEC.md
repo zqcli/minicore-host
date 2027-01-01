@@ -1,8 +1,8 @@
 > - **Purpose**: Normative backend, object-ownership, execution, and protocol specification (single source of truth for Host semantics).
-> - **Baseline**: `0.28.2` · **Updated**: `2027-01-01`
+> - **Baseline**: `0.28.3` · **Updated**: `2027-01-01`
 > - **Update when**: Changing any protocol schema, ownership boundary, Turn/delegation/tree rule, persistence semantics, or acceptance invariant. Keep operational config details in `docs/guide.md`.
 
-**设计基线：0.28.2｜2027-01-01。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。Host 原生支持跨 Session 通讯与单 Turn 委派，委派受理、执行和结果投递分别表达。所有 Session 遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `agent_name`、`role`、`relation` 与 `message_kind`（不再包含已废弃的 `member` 字段），Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
+**设计基线：0.28.3｜2027-01-01。** Host 管理自身与直属对象，其他 Host 的连接与调用归工具。对象按直接归属标识，会话内操作复用已有 Session 调用上下文；普通消息正文仅为 text。Host 原生支持跨 Session 通讯与单 Turn 委派，委派受理、执行和结果投递分别表达。所有 Session 遵循统一的权威运行生命周期状态 `SessionStatus`（`idle`／`running`／`waiting_input`／`paused`／`compacting`／`blocked`／`closing`／`closed`）与正交的 `last_outcome`（`completed`／`failed`／`cancelled`）：每轮 Turn 结束后会话回到 `idle` 并保留完整上下文，随时可接受后续消息；仅显式关闭（`closed`）或内存 LRU 回收（`released`）后不可再投递。SessionController 通过可复用的 `InputLanes` 抽象分别持有独立的 User 队列（`next_step` / `next_turn`）与 Agent 队列（`agent_next_step` / `agent_next_turn`），由既有任务唯一驱动完整 Turn，并保持人工优先消费顺序；同 workspace 的内部 Runtime 提供模型调用和工具执行原语。`MessageSource::Agent` 由 Host 权威补齐 `agent_name`、`role`、`relation` 与 `message_kind`（不再包含已废弃的 `member` 字段），Agent 来源的 `Input context` 额外附带 `mode` 与 `received_at`。`AgentSummary` 与 `SessionSummary` 暴露 `role`、`status`、`last_outcome` 与双通道排队计数。模型响应结束、Turn 结束和子执行结束分别表达。核心流程保留明确的状态、交接与竞争边界；辅助接口首版提供实际对接所需的基本功能。回执、事件、状态、读取、持久记录、执行交接、配置、错误与交互共用已有身份和类型定义，各自表达对应事实。
 
 阅读主线：先确定对象和直接所有者，再看创建、输入、执行、工具结果交接与关闭，最后核对接口、观察、错误和验收。每类规则在对应章节集中定义，接口目录只维护一份；验收章节保留用于验证这些规则的场景。
 
@@ -1164,7 +1164,7 @@ Host 运行环境的装配代码登记可用工具模块，复用同一声明供
 
 `backend.grants` 指定能力上限，显式 `null` 无效。省略整个对象时内置包默认允许 `tools`、`commands`、`hooks_before_prompt`、`hooks_before_toolcall`、`hooks_observe`、`driver`，进程包默认全拒绝。`hooks_observe_payload`、`driver_approval`、`model_provider` 均须独立显式授权；显式对象中的布尔授权仅在值为 true 时生效。`backend.required` 指定必须实际登记的工具名、命令名、各类 Hook ID 数组及驱动布尔要求，观察负载仅作授权。禁用包不得保留非空要求。超权、缺项、握手失败均使候选配置整体失败，保留原发布结果。
 
-仅进程包可配置 `backend.grants.automation` 对象，`agents` 必须为非空、无重复的 AgentId 数组。`allow_steer`、`allow_delegate`、`allow_message_events`、`allow_output_events` 默认均为 false。最多同时启用 16 个带此授权的包。
+仅进程包可配置 `backend.grants.automation` 对象，`agents` 必须为非空、无重复的 AgentId 数组。`allow_steer`、`allow_delegate`、`allow_root_delegate`、`allow_message_events`、`allow_output_events` 默认均为 false。最多同时启用 16 个带此授权的包。
 
 `host.reload` 可切换已静态登记包的启用状态、装配进程包，并将资源和 Hook 一起发布。Turn 固定使用接纳时取得的一代资源，命令与外部压缩也持有代际租约。旧代停止接纳后等待在途工作结束，各代在自身租约排空后回收该代进程实例；强制关闭先发取消再等待回收。禁用包仍可发现，贡献不再供新工作使用。目录中禁用来源的 Agent 可保留，不能启动该驱动执行。已知的停用工具可保留选择但不参与执行；进程工具名称只在本次 Host 运行中记忆，禁用后冷启动须同步清理 `tools` 引用。未知工具仍报错。包市场、安装更新与客户端代码分发不属于 Host 职责。
 
@@ -1182,14 +1182,16 @@ Automation 分两阶段激活：经授权的进程在 `ext.initialize` 结果中
 
 Automation 请求 ID 为非空字符串（最多 128 字节），双向帧各限 1 MiB。每连接最多 8 个在途请求和 4 个订阅；每个订阅待处理队列上限 128 项／2 MiB，每个进程共享出站事件队列上限 128 项。出站事件队列满时终止受影响的订阅并通知 `events.resync_required`。
 
-允许的方法仅为 `agent.get`、`session.list`、`session.get`、`session.state`、`session.context`、`session.history.read`、`session.delegations`、`turn.result`、`session.create`、`message.send`、`turn.cancel`、`session.close`、`events.subscribe`、`events.unsubscribe`；另外 `turn.delegate` 仅允许下述受限的工具调用内派发。可见会话覆盖授权 Agent 下的 `user`/`agent`/`automation` 创建来源（Automation 投影省略 `created_by_session_id`，保留五项可见性护栏：排除发生过重绑、`forked_from`、带继承历史、待对账或已回收会话）；`agent(create)` 初始任务的消息受理事件延迟至会话注册后发布。事件允许状态（含 `StateEvent::Delegation`）与完成，支持 `SubscriptionScope::Host` 与授权 `Agent` 作用域（`Host` 作用域按授权 Agent 集合做来源过滤并纳入重同步）；消息与输出须分别授权，禁止交互事件。结构化委派 DTO（`DelegationSnapshot`、`DelegationAssociation` 与 `StateEvent::Delegation`）按整条记录冻结端点全部落在授权 Agent 内判定放行或隐藏，并按投影后内容计入出站字节预算；获授权会话自身的历史正文、消息来源（`MessageSource::Agent`）及内置 `agent` 工具输出属于会话原始内容，不因端点过滤而被重写。Host 以扩展 ID 填写 `MessageSource::Automation`，输入与 User 共用队列，受 Session 输入限额约束；`steer` 须单独授权。
+允许的方法仅为 `agent.get`、`session.list`、`session.get`、`session.state`、`session.context`、`session.history.read`、`session.delegations`、`turn.result`、`session.create`、`message.send`、`turn.cancel`、`session.close`、`events.subscribe`、`events.unsubscribe`；另外 `session.delegate` 仅在显式 `allow_root_delegate: true` 时开放自动化根委派，`turn.delegate` 仅允许下述受限的工具调用内派发。可见会话覆盖授权 Agent 下的 `user`/`agent`/`automation` 创建来源（Automation 投影省略 `created_by_session_id`，保留五项可见性护栏：排除发生过重绑、`forked_from`、带继承历史、待对账或已回收会话）；`agent(create)` 初始任务的消息受理事件延迟至会话注册后发布。事件允许状态（含 `StateEvent::Delegation`）与完成，支持 `SubscriptionScope::Host` 与授权 `Agent` 作用域（`Host` 作用域按授权 Agent 集合做来源过滤并纳入重同步）；消息与输出须分别授权，禁止交互事件。结构化委派 DTO（`DelegationSnapshot`、`DelegationAssociation` 与 `StateEvent::Delegation`）按整条记录冻结端点全部落在授权 Agent 内判定放行或隐藏，并按投影后内容计入出站字节预算；获授权会话自身的历史正文、消息来源（`MessageSource::Agent`）及内置 `agent` 工具输出属于会话原始内容，不因端点过滤而被重写。Host 以扩展 ID 填写 `MessageSource::Automation`，输入与 User 共用队列，受 Session 输入限额约束；`steer` 须单独授权。
 
 `turn.delegate` 仅属于 Automation 反向协议，不是 Operator RPC。需配置显式 `allow_delegate: true`，使用本进程当前尚未完成、已通过原生工具审批的 `tools.call` 信封数字 ID（`invocation_id`）；同一调用至多受理一次派发。请求仅接受以下两种对象：
 
 - `{"invocation_id":42,"action":"delegate","target":{"session_id":"<SessionId>"},"binding":{"mode":"revision","binding_revision":0},"text":"任务"}`：委派给已存在、绑定版本匹配的可见 Session。可选 `allow_delegation`（默认原生 false）、`model` 和 `reasoning` 复用原生委派权限及单 Turn 模型覆盖；省略覆盖则使用目标会话当前配置。
 - `{"invocation_id":42,"action":"create","agent":"<AgentId>","alias":"helper","mode":"memory","allow_delegation":false,"text":"任务"}`：复用原生 `agent(create)` 的工作区/执行配置继承及 memory Session 创建、委派和回收。
 
-Host 从真实在途调用取得 TurnCapability 和 ToolCallRef，校验授权的源及目标 Agent、会话可见性、绑定、调用生命周期及配置代；不信任请求中自称的父 Session 或 ToolCall ID。只使用该业务工具原本的审批，不再次进入 `agent` 工具 Hook/审批（避免嵌套回调死锁），仍经原生委派受理、深度/额度/祖先检查及结果通知路径。成功返回 `{task_message_id,accepted,snapshot}`（`accepted` 为完整 `MessageAccepted`）；确认未委派返回 `{status:"rejected",fault}`，未收回执或无法确认的错误不表示未执行，禁止据此自动重派。取消、完成或授权代失效关闭尚未获准的调用权；已受理的原生操作可独立完成，不保证撤销已受理的副作用。绑定的真实原始工具保持委派关联，不生成虚拟工具调用。无授权的扩展不能用此方法代替任意父 Session 派发；普通 `session.delegate` 仍仅限 Operator。
+Host 从真实在途调用取得 TurnCapability 和 ToolCallRef，校验授权的源及目标 Agent、会话可见性、绑定、调用生命周期及配置代；不信任请求中自称的父 Session 或 ToolCall ID。只使用该业务工具原本的审批，不再次进入 `agent` 工具 Hook/审批（避免嵌套回调死锁），仍经原生委派受理、深度/额度/祖先检查及结果通知路径。成功返回 `{task_message_id,accepted,snapshot}`（`accepted` 为完整 `MessageAccepted`）；确认未委派返回 `{status:"rejected",fault}`，未收回执或无法确认的错误不表示未执行，禁止据此自动重派。取消、完成或授权代失效关闭尚未获准的调用权；已受理的原生操作可独立完成，不保证撤销已受理的副作用。绑定的真实原始工具保持委派关联，不生成虚拟工具调用。无授权的扩展不能用此方法代替任意父 Session 派发。
+
+已授权 Automation 可通过普通 `session.delegate` 独立发起原生根委派，不要求或伪造活跃父 Turn。需显式 `allow_root_delegate: true`、已授权可见目标 Session、冻结绑定版本、调用者预先分配的 `message_id` 与 `operation_id`。可选 `allow_delegation`（默认 false）、`model`、`reasoning`；保持单 Turn 覆盖，不写 Session 默认值。Host 在真实受理锁内复核授权代、目标绑定、自动化队列限额与原生委派额度，并从调用身份生成 Automation 消息来源与快照 `automation_id`；`caller`、`origin` 和父任务 ID 均不捏造。结果投递状态为 `not_applicable`（没有原生父 Session）。原生子委派仍关联该根 `task_message_id`；当前根本身没有 `parent`。单一生效代中已保留的消息或 Automation 操作 ID 不得重复受理。确认拒绝不代表先前尝试未受理；丢失回执使用 `session.delegations` 精确核对，不自动重发。Operator 原有权限及 `turn.delegate` 真实调用权保持不变。
 
 仅运行可信程序：进程继承宿主账号权限，Host 排除已知凭据环境变量并禁止经 `env` 重注入，不提供 OS 沙箱。`backend.process.logging` 为对象，`kind` 取 `none`（默认关闭）、`own`（插件自管）或 `host`；三者的子进程 stderr 均接 null。仅 `host` 模式接受限速的 `ext.log` 通知，参数限标准 `level`、有符号 64 位整数 `event_code` 与可选同类型 `detail_code`。Host 补齐包和实例身份后复用标准诊断管线，非法或超额日志丢弃。
 
@@ -1358,7 +1360,7 @@ Host 按调用场景校验 `error.data.fault_kind`，上游详情和重试提示
 | session.rebind.preview | Q | 预览模型兼容性、工具与审批差异、历史范围、容量、跨后端披露与阻塞原因；未加载历史时 `history_coverage` 为 `unknown` |
 | session.rebind | C | 依预览校验运行实例、配置、绑定、路线和历史位置；预览未加载历史时，提交前加载并复核容量，估算超限则要求重新预览 |
 | session.reconcile | C | 对账尚未确认的绑定变更 |
-| session.delegate | C，带 D | 指定 `target`、`binding`、`operation_id`、非空 `text`，可传 `message_id`、`model`、`reasoning`；返回 `task_message_id`、受理事实和快照 |
+| session.delegate | C，带 D | 指定 `target`、`binding`、`operation_id`、非空 `text`，可传 `message_id`、`model`、`reasoning`、`allow_delegation`；返回 `task_message_id`、受理事实和快照 |
 | session.delegations | Q | 用 `target` 查询 `outgoing`／`incoming`，或按 `task_message_id`、`operation_id` 二选一查找，可同时指定目标。`not_retained` 表示在调用方可见的保留记录中未找到（对 Automation 连接不区分未保留与无权查看，防止探测越权记录） |
 | session.get | Q | 身份、归属、mode、元数据与仍可读取的有效配置 |
 | session.list | Q | 查询指定 Agent 的会话摘要，提供实际需要的简单筛选与分页 |

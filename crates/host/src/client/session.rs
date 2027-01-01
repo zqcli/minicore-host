@@ -135,6 +135,7 @@ impl SessionClient {
                 text: text.into(),
                 model,
                 reasoning,
+                allow_delegation: None,
             },
             options,
         )

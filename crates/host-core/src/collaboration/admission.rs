@@ -169,6 +169,14 @@ impl CollaborationRegistry {
         {
             return Err(invalid("task_message_id already in use"));
         }
+        if params.automation_id.is_some()
+            && state.tasks.iter().any(|t| {
+                t.context.automation_id == params.automation_id
+                    && t.context.operation_id == params.operation_id
+            })
+        {
+            return Err(invalid("automation delegation operation_id already in use"));
+        }
         let caller = params.caller.as_ref().map(|s| &s.session_id);
         let target = params.target_session_id.as_ref();
         self.check_create_authority(params.caller_context.as_ref(), params.max_depth)?;
@@ -204,6 +212,7 @@ impl CollaborationRegistry {
         let context = Arc::new(DelegationContext {
             task_message_id: params.task_message_id,
             operation_id: params.operation_id,
+            automation_id: params.automation_id,
             caller: params.caller,
             origin: params.origin,
             label: params.label,

@@ -95,6 +95,7 @@ async fn external_four_turns_keep_live_sender_and_do_not_pin_any_parent() {
         let req = SessionDelegateRequest {
             model,
             reasoning,
+            allow_delegation: None,
             ..operator_request(&b)
         };
         assert_eq!(

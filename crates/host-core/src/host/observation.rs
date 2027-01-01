@@ -255,6 +255,7 @@ mod baseline_race_tests {
                     text: "queued task".into(),
                     model: None,
                     reasoning: None,
+                    allow_delegation: None,
                 },
             )
             .unwrap();
@@ -266,6 +267,7 @@ mod baseline_race_tests {
                     agents: [agent_id.clone()].into(),
                     allow_steer: false,
                     allow_delegate: false,
+                    allow_root_delegate: false,
                     allow_message_events: false,
                     allow_output_events: false,
                 }),

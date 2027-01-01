@@ -1,12 +1,16 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.28.2` · **Updated**: `2027-01-01`
+> - **Baseline**: `0.28.3` · **Updated**: `2027-01-01`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## [Unreleased]
+
+## [0.28.3] - 2027-01-01
+- Permit explicitly granted Automation processes to start independent native root delegations via `session.delegate`, using exact operation/message identities, per-Turn model selection, and the shared native admission/settlement path.
+- Keep live `turn.delegate` invocations and default-denied root authority distinct, with exact source attribution and native child-team lineage.
 
 ## [0.28.2] - 2027-01-01
 

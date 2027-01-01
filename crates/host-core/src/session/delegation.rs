@@ -49,13 +49,17 @@ impl SessionController {
         source: MessageSource,
         delegation: QueuedDelegation,
         initial: bool,
+        automation: Option<&crate::control::AutomationPolicy>,
     ) -> Result<(MessageAccepted, Timestamp, Record), Fault> {
         self.ensure_executor()?;
         let runtime = UserInput::text(&message.text)
             .map_err(|_| err(FaultKind::SessionInputInvalid, "task must not be empty"))?;
         let mut s = self.lock();
         Self::check_binding(&s, binding)?;
-        if !initial {
+        if let Some(policy) = automation {
+            Self::check_automation_control_locked(&s, policy)?;
+            Self::check_automation_queue(&s, &message)?;
+        } else if !initial {
             Self::check_initial_delivery(&s)?;
         }
         if delegation.turn_override.is_some() && s.info.config.source.is_external() {

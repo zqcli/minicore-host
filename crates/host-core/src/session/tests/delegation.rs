@@ -42,6 +42,7 @@ async fn task_claims_are_isolated_and_match_preparation_order() {
         let context = DelegationContext {
             task_message_id: id.clone(),
             operation_id: None,
+            automation_id: None,
             caller: (!user).then(|| parent.clone()),
             origin: None,
             label: None,
@@ -63,6 +64,7 @@ async fn task_claims_are_isolated_and_match_preparation_order() {
                     turn_override: None,
                 },
                 initial,
+                None,
             )
             .unwrap();
         record.emit();
@@ -165,6 +167,7 @@ fn delegate(target: &SessionTarget, text: &str) -> SessionDelegateRequest {
         text: text.into(),
         model: None,
         reasoning: None,
+        allow_delegation: None,
     }
 }
 async fn settled(mut updates: SessionSubscription) {
@@ -382,6 +385,7 @@ async fn handoff_during_rebind_probe_blocks_promotion_and_runs_after_release() {
         .reserve(crate::collaboration::ReserveParams {
             task_message_id: task.clone(),
             operation_id: None,
+            automation_id: None,
             caller: Some(parent.session_ref()),
             caller_context: None,
             target_session_id: Some(child.id.clone()),
@@ -407,6 +411,7 @@ async fn handoff_during_rebind_probe_blocks_promotion_and_runs_after_release() {
                 turn_override: None,
             },
             false,
+            None,
         )
         .unwrap();
     host.confirm_delegation(reservation, child.session_ref(), at);
@@ -775,4 +780,220 @@ async fn removing_task_during_preparation_discards_stale_rejection() {
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].config, owner.info(&caller).unwrap().config);
     assert_eq!(turns[0].outcome, Some(TurnOutcome::Completed));
+}
+
+#[tokio::test]
+async fn automation_root_delegation_has_real_team_and_exact_cancellation() {
+    let consumed = Arc::new(Semaphore::new(0));
+    let resources = Arc::new(CaptureCaller {
+        caller: Resources {
+            model: Arc::new(PartialUntilCancelled {
+                descriptor: model(vec![]).descriptor.clone(),
+                consumed_delta: consumed.clone(),
+            }),
+            tools: ToolSet::default(),
+        },
+        child: Resources {
+            model: model(vec![
+                final_events("child result"),
+                final_events("ordinary inbox continuation"),
+            ]),
+            tools: ToolSet::default(),
+        },
+        capability: Mutex::new(None),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::open_persistent(
+        dir.path(),
+        crate::HostSettings {
+            name: "root delegation".into(),
+        },
+        resources.clone(),
+    )
+    .await
+    .unwrap();
+    let human = host.connect().unwrap();
+    let caller = human.caller();
+    let created = host
+        .create_agent_async(
+            &caller,
+            AgentCreate {
+                operation_id: OperationId::new().unwrap(),
+                name: "root worker".into(),
+                mode: StorageMode::Persistent,
+                config: AgentConfig::default(),
+                initial_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    let agent = created.agent_id.unwrap();
+    let target: SessionTarget = created.session_id.unwrap().into();
+    let session = host.session(&caller, &target).unwrap();
+    let base = session.info(&caller).unwrap().config;
+    let connection = |allow_root_delegate, instance| {
+        session
+            .access
+            .connect_automation(
+                Arc::new(crate::control::AutomationPolicy {
+                    id: "scheduler".parse().unwrap(),
+                    agents: BTreeSet::from([agent.clone()]),
+                    allow_steer: false,
+                    allow_delegate: false,
+                    allow_root_delegate,
+                    allow_message_events: true,
+                    allow_output_events: false,
+                }),
+                0,
+                crate::extensions::ExtensionInstanceId(instance),
+            )
+            .unwrap()
+    };
+    let denied = connection(false, 1);
+    let granted = connection(true, 2);
+    let auto = granted.caller();
+    let mut req = delegate(&target, "check occurrence");
+    req.binding = BindingExpectation::Revision {
+        binding_revision: 0,
+    };
+    req.message_id = Some(MessageId::new().unwrap());
+    req.allow_delegation = Some(true);
+    req.model = Some("test/model".parse().unwrap());
+    req.reasoning = Some(ReasoningPreference::High);
+    assert_eq!(
+        host.session_delegate(&denied.caller(), req.clone())
+            .unwrap_err()
+            .kind(),
+        Some(FaultKind::HostAccessForbidden)
+    );
+    let mut invalid = req.clone();
+    invalid.target = SessionId::new().unwrap().into();
+    assert_eq!(
+        host.session_delegate(&auto, invalid).unwrap_err().kind(),
+        Some(FaultKind::HostAccessForbidden)
+    );
+    let receipt = host.session_delegate(&auto, req.clone()).unwrap();
+    let mid = receipt.result.task_message_id.clone();
+    assert_eq!(
+        receipt
+            .result
+            .snapshot
+            .automation_id
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        "scheduler"
+    );
+    assert!(receipt.result.snapshot.caller.is_none() && receipt.result.snapshot.origin.is_none());
+    assert!(receipt.result.snapshot.parent_task_message_id.is_none());
+    assert_eq!(
+        receipt.result.snapshot.delivery,
+        DelegationDeliveryStatus::NotApplicable {}
+    );
+    assert_eq!(
+        host.session_delegate(&auto, req.clone())
+            .unwrap_err()
+            .kind(),
+        Some(FaultKind::SessionInputInvalid)
+    );
+    let mut duplicate = req.clone();
+    duplicate.message_id = Some(MessageId::new().unwrap());
+    assert_eq!(
+        host.session_delegate(&auto, duplicate).unwrap_err().kind(),
+        Some(FaultKind::SessionInputInvalid)
+    );
+    tokio::time::timeout(Duration::from_secs(5), consumed.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let cap = resources.capability.lock().unwrap().clone().unwrap();
+    let root = host.collaboration.task_snapshot(&mid).unwrap();
+    let turn = root.execution.turn_id().unwrap().clone();
+    assert_eq!(
+        root.execution,
+        DelegationExecutionStatus::Running {
+            turn_id: turn.clone()
+        }
+    );
+    let selected = session.turn_info(&caller, &turn).unwrap().config;
+    assert_eq!(selected.model, req.model.unwrap());
+    assert_eq!(selected.reasoning, ReasoningPreference::High);
+    assert_eq!(session.info(&caller).unwrap().config, base);
+    let (child_receipt, child) = cap
+        .create_session_for_collaboration(
+            SessionCreate {
+                operation_id: OperationId::new().unwrap(),
+                target: AgentRef {
+                    host_id: cap.source().host_id.clone(),
+                    agent_id: agent.clone(),
+                },
+                mode: Some(StorageMode::Memory),
+                overrides: None,
+                initial_message: None,
+            },
+            None,
+            Some("inspect one leaf".into()),
+            Some(false),
+            ToolCallRef {
+                turn_id: turn.clone(),
+                tool_call_id: ToolCallId::new("leaf-call").unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    let child = child.unwrap();
+    assert_eq!(child.parent_task_message_id.as_ref(), Some(&mid));
+    assert_eq!(child.caller.as_ref().unwrap().session_id, target.session_id);
+    assert!(child.automation_id.is_none());
+    settled(
+        cap.subscribe_session_for_wait(&child_receipt.session_id.unwrap())
+            .unwrap(),
+    )
+    .await;
+    let leaf = host
+        .collaboration
+        .task_snapshot(&child.task_message_id)
+        .unwrap();
+    assert!(matches!(
+        leaf.execution,
+        DelegationExecutionStatus::Completed { .. }
+    ));
+    assert!(matches!(
+        leaf.delivery,
+        DelegationDeliveryStatus::Accepted { .. }
+    ));
+    let updates = host.session_states(&caller, &target).unwrap();
+    let cancel = host
+        .turn_cancel(
+            &auto,
+            TurnCancelRequest {
+                target: target.clone(),
+                binding: BindingExpectation::Revision {
+                    binding_revision: 0,
+                },
+                operation_id: OperationId::new().unwrap(),
+                turn_id: turn,
+                keep_inbox: true,
+            },
+        )
+        .unwrap();
+    assert!(cancel.result.cancel_claimed);
+    settled(updates).await;
+    let root = host.collaboration.task_snapshot(&mid).unwrap();
+    assert!(matches!(
+        root.execution,
+        DelegationExecutionStatus::Cancelled { .. }
+    ));
+    assert_eq!(root.delivery, DelegationDeliveryStatus::NotApplicable {});
+    assert_eq!(session.info(&caller).unwrap().config, base);
+    session
+        .access
+        .revoke_automation_instance(0, crate::extensions::ExtensionInstanceId(2));
+    let mut revoked = delegate(&target, "new occurrence");
+    revoked.binding = BindingExpectation::Revision {
+        binding_revision: 0,
+    };
+    revoked.message_id = Some(MessageId::new().unwrap());
+    assert!(host.session_delegate(&auto, revoked).is_err());
 }

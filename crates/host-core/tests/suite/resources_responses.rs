@@ -746,6 +746,7 @@ async fn delegated_model_override_respects_web_search_off_and_rejects_active_sea
                     text: "delegated to chat override".into(),
                     model: Some("chat-model".parse().unwrap()),
                     reasoning: Some(ReasoningPreference::Auto),
+                    allow_delegation: None,
                 },
             )
             .unwrap();

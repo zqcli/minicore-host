@@ -29,12 +29,27 @@ impl Host {
         caller: &CallerContext,
         request: SessionDelegateRequest,
     ) -> Result<SessionDelegateReceipt, Fault> {
-        if !caller.source().is_user() {
-            return Err(forbidden("session.delegate requires an Operator"));
+        let method = AutomationMethod::SessionDelegate;
+        let source = caller.source();
+        let automation = caller.automation_policy();
+        if let Some(policy) = automation {
+            if !policy.allow_root_delegate
+                || !matches!(request.binding, BindingExpectation::Revision { .. })
+                || request.message_id.is_none()
+            {
+                return Err(forbidden(
+                    "root delegation requires an explicit grant, message_id and frozen binding",
+                ));
+            }
+        } else if !source.is_user() {
+            return Err(forbidden(
+                "session.delegate requires an Operator or authorized automation",
+            ));
         }
-        self.access.accept_business(caller, || Ok(()))?;
+        self.access
+            .accept_business_allowed(caller, method, || Ok(()))?;
         request.validate().map_err(|e| invalid(e.to_string()))?;
-        let target = self.session(caller, &request.target)?;
+        let target = self.session_allowed(caller, method, &request.target)?;
         let input = task_input(request.message_id, request.text)?;
         let selection = TurnModelOverride {
             model: request.model,
@@ -47,7 +62,8 @@ impl Host {
             Some(request.operation_id.clone()),
             Some(target.id.clone()),
             None,
-            None,
+            request.allow_delegation,
+            automation.map(|p| p.id.clone()),
         )?;
         let (accepted, snapshot) = self.enqueue_delegation(
             caller,
@@ -55,7 +71,7 @@ impl Host {
             request.binding,
             InitialDelegation {
                 input,
-                source: MessageSource::User {},
+                source,
                 delegation: QueuedDelegation {
                     context: reservation.context().clone(),
                     turn_override: (!selection.is_empty()).then_some(selection),
@@ -103,6 +119,7 @@ impl Host {
         target_session_id: Option<SessionId>,
         alias: Option<String>,
         allow_delegation: Option<bool>,
+        automation_id: Option<ExtensionId>,
     ) -> Result<DelegationReservation, Fault> {
         if let Some(turn) = turn
             && origin
@@ -117,6 +134,7 @@ impl Host {
         self.collaboration.reserve(ReserveParams {
             task_message_id: input.message_id.clone(),
             operation_id,
+            automation_id,
             caller: turn.map(|t| t.source().session.clone()),
             caller_context: turn.and_then(TurnCapability::active_delegation_context),
             target_session_id,
@@ -143,15 +161,20 @@ impl Host {
             delegation,
             reservation,
         } = task;
-        let (accepted, at, record) = self.access.accept_business(caller, || {
-            session.enqueue_delegation_owned(
-                BindingExpectation::Revision { binding_revision },
-                input,
-                source,
-                delegation,
-                false,
-            )
-        })?;
+        let (accepted, at, record) = self.access.accept_business_allowed(
+            caller,
+            AutomationMethod::SessionDelegate,
+            || {
+                session.enqueue_delegation_owned(
+                    BindingExpectation::Revision { binding_revision },
+                    input,
+                    source,
+                    delegation,
+                    false,
+                    caller.automation_policy().map(AsRef::as_ref),
+                )
+            },
+        )?;
         let snapshot = self.confirm_delegation(reservation, accepted.receiver(), at);
         record.emit();
         session.touch_memory_owned();
@@ -268,6 +291,7 @@ impl Host {
                 None,
                 alias.clone(),
                 allow_delegation,
+                None,
             )?;
             let source = self.enrich_agent_source_with(
                 parent,
@@ -322,6 +346,7 @@ impl Host {
             Some(target.session.session_id.clone()),
             alias,
             allow_delegation,
+            None,
         )?;
         let source = self.enrich_agent_source_with(
             &turn.source().session,

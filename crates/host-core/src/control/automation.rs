@@ -13,6 +13,7 @@ pub(crate) struct AutomationPolicy {
     pub agents: BTreeSet<AgentId>,
     pub allow_steer: bool,
     pub allow_delegate: bool,
+    pub allow_root_delegate: bool,
     pub allow_message_events: bool,
     pub allow_output_events: bool,
 }
@@ -24,6 +25,7 @@ impl AutomationPolicy {
             agents: grant.agents.iter().cloned().collect(),
             allow_steer: grant.allow_steer,
             allow_delegate: grant.allow_delegate,
+            allow_root_delegate: grant.allow_root_delegate,
             allow_message_events: grant.allow_message_events,
             allow_output_events: grant.allow_output_events,
         }
@@ -75,6 +77,7 @@ pub(crate) enum AutomationMethod {
     SessionState,
     SessionDelegations,
     TurnDelegate,
+    SessionDelegate,
     SessionContext,
     SessionHistoryRead,
     TurnResult,

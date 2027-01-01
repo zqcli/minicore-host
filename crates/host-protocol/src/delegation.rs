@@ -129,6 +129,8 @@ pub struct DelegationSnapshot {
     pub revision: Revision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller: Option<SessionRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<ExtensionId>,
     pub target: SessionRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<ToolCallRef>,
@@ -200,6 +202,8 @@ validated_dto!(SessionDelegateRequest, SessionDelegateRequestWire {
     model: Option<ModelRef>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
     reasoning: Option<ReasoningPreference>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::present")]
+    allow_delegation: Option<bool>,
 });
 impl SessionDelegateRequest {
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -279,7 +283,14 @@ mod tests {
         request.text = " \t\n".into();
         assert!(request.validate().is_err());
         assert!(serde_json::from_value::<SessionDelegateRequest>(json!(request)).is_err());
-        for key in ["message_id", "model", "reasoning", "caller"] {
+        for key in [
+            "message_id",
+            "model",
+            "reasoning",
+            "allow_delegation",
+            "caller",
+            "automation_id",
+        ] {
             let mut invalid = wire.clone();
             invalid[key] = Value::Null;
             assert!(serde_json::from_value::<SessionDelegateRequest>(invalid).is_err());
@@ -287,6 +298,7 @@ mod tests {
         wire["message_id"] = json!(ID);
         wire["model"] = json!("demo/model");
         wire["reasoning"] = json!("high");
+        wire["allow_delegation"] = json!(true);
         let request: SessionDelegateRequest = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(json!(request), wire);
         wire.as_object_mut().unwrap().remove("binding");

@@ -235,6 +235,7 @@ fn delegate(host: &Host, caller: &CallerContext, target: &SessionRef) -> Message
             message_id: None,
             model: None,
             reasoning: None,
+            allow_delegation: None,
         },
     )
     .unwrap()

@@ -47,6 +47,7 @@ impl Host {
                         "permissions": {
                             "allow_steer": grant.allow_steer,
                             "allow_delegate": grant.allow_delegate,
+                            "allow_root_delegate": grant.allow_root_delegate,
                             "allow_message_events": grant.allow_message_events,
                             "allow_output_events": grant.allow_output_events,
                         }

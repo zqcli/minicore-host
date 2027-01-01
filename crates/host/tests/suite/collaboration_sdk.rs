@@ -86,6 +86,7 @@ async fn stdio_delegate_uses_one_turn_selection_and_preserves_the_persistent_ses
                 text: "first delegated Turn".into(),
                 model: Some(selection.clone()),
                 reasoning: Some(ReasoningPreference::High),
+                allow_delegation: None,
             },
             options(),
         )

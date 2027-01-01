@@ -19,6 +19,7 @@ pub type OwnerFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Fault>> + Se
 pub struct DelegationContext {
     pub task_message_id: MessageId,
     pub operation_id: Option<OperationId>,
+    pub automation_id: Option<ExtensionId>,
     pub caller: Option<SessionRef>,
     pub origin: Option<ToolCallRef>,
     pub label: Option<String>,
@@ -76,6 +77,7 @@ pub enum InternalCollabOp {
 pub struct ReserveParams {
     pub task_message_id: MessageId,
     pub operation_id: Option<OperationId>,
+    pub automation_id: Option<ExtensionId>,
     pub caller: Option<SessionRef>,
     pub caller_context: Option<DelegationContext>,
     pub target_session_id: Option<SessionId>,
