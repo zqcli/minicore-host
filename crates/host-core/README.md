@@ -1,7 +1,7 @@
 # In-process owners
 
 > - **Purpose**: Internal architecture and contracts for `minicore-host-core` (`Host -> {AgentOwner, SessionController, CollaborationRegistry}`).
-> - **Baseline**: `0.28.0` · **Updated**: `2026-12-30`
+> - **Baseline**: `0.28.1` · **Updated**: `2027-01-01`
 > - **Update when**: Changing direct owner modules, extension/hook contracts, persistence/rollback rules, cross-Session collaboration, or usage ledger contracts.
 
 `minicore-host-core` implements Host-owned Agent and Session registries. The existing Session task drives a whole Turn and calls the internal `host-runtime` model and tool primitives directly. Memory and persistent Sessions share the same queues, configuration binding and result handling. A connection grants access; it never replaces the target's direct owner.

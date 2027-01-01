@@ -1,7 +1,7 @@
 # minicore-host-provider
 
 > - **Purpose**: OpenAI-compatible provider transport, streaming and history projection contracts.
-> - **Baseline**: `0.28.0` · **Updated**: `2026-12-30`
+> - **Baseline**: `0.28.1` · **Updated**: `2027-01-01`
 > - **Update when**: Provider wire behavior, replay formats or model request boundaries change.
 
 A `minicore_host_runtime::model::Model` adapter for OpenAI-compatible

@@ -1,7 +1,7 @@
 # MiniCore Host executable and transports
 
 > - **Purpose**: Standalone Host startup, built-ins and transport ownership.
-> - **Baseline**: `0.28.0` · **Updated**: `2026-12-30`
+> - **Baseline**: `0.28.1` · **Updated**: `2027-01-01`
 > - **Update when**: Changing the executable, built-ins or transport behavior.
 
 `minicore-host` assembles the existing Host owners, canonical persistent storage,

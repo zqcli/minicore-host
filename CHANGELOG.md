@@ -1,12 +1,27 @@
 # Changelog
 
 > - **Purpose**: Versioned release history of user- and frontend-visible changes in `minicore-host`.
-> - **Baseline**: `0.28.0` · **Updated**: `2026-12-30`
+> - **Baseline**: `0.28.1` · **Updated**: `2027-01-01`
 > - **Update when**: Prepend a new version section before tagging or bumping `Cargo.toml`; never rewrite historical release entries.
 
 All notable changes to `minicore-host` are documented in this file.
 
 ## [Unreleased]
+
+## [0.28.1] - 2027-01-01
+
+### Invocation-scoped Extension delegation
+
+- Add the explicitly granted Automation reverse method `turn.delegate` for
+  one native delegation within a live, approved process-tool invocation. Both
+  source and target Agents must be authorized; the effect retains its genuine
+  parent Session, Turn and ToolCall association without a second model call.
+- Reuse native existing-Session delegation and delegated memory-Session
+  creation, including Host admission, limit and ancestry checks, receipt
+  handling, completion delivery and reclamation. Reject stale or consumed
+  invocations and revoked grants; distinguish definite non-acceptance from
+  delivery uncertainty. Existing Operator RPC `session.delegate` remains
+  Operator-only.
 
 ## [0.28.0] - 2026-12-30
 
